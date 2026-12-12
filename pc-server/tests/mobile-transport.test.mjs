@@ -1,0 +1,89 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createMobileTransport, mobileBase } from "../public/mobile-transport.js";
+
+const ok = (value, status = 200) => Response.json(value, { status });
+function harness(fn, inst = "line1", storageMap = new Map()) {
+  const requests = [];
+  const base = mobileBase("/i/" + inst + "/m");
+  const api = createMobileTransport({
+    base, wait: async () => {}, storage: () => ({ getItem: (k) => storageMap.get(k), setItem: (k, v) => storageMap.set(k, v) }),
+    fetchImpl: async (path, opts) => {
+      assert.equal(opts.credentials, "same-origin");
+      assert.ok(opts.signal instanceof AbortSignal);
+      const item = [path, opts.body ? JSON.parse(opts.body) : undefined];
+      requests.push(item);
+      return fn(...item);
+    },
+  });
+  return { api, requests, storageMap };
+}
+
+test("direct and relayed mobile reads, posts and status queries keep the selected instance", async () => {
+  assert.equal(mobileBase("/m"), "");
+  assert.equal(mobileBase("/i/abc-123/m/"), "/i/abc-123");
+  const t = harness((path) => ok({ path }));
+  assert.equal((await t.api.get("/api/threads")).path, "/i/line1/api/threads");
+  await t.api.post("/api/turn", { text: "same" });
+  await t.api.post("/api/turn", { text: "same" });
+  assert.notEqual(t.requests[1][1].clientRequestId, t.requests[2][1].clientRequestId);
+  assert.equal(t.requests[2][0], "/i/line1/api/turn");
+  assert.equal([...t.storageMap.values()][0], "[]");
+});
+
+test("dropped POST responses and transient gateways only retry status, never the command", async () => {
+  for (const route of ["/api/thread/new", "/api/turn", "/api/thread/queue"]) {
+    for (const status of [0, 408, 502, 503, 504, 530]) {
+      let count = 0;
+      const t = harness(() => {
+        if (++count === 1) {
+          if (!status) throw new TypeError("offline");
+          return new Response("gateway", { status });
+        }
+        return ok(count === 2 ? { state: "pending" } : { state: "accepted", result: { threadId: "test" } });
+      });
+      const reply = await t.api.post(route, { text: "private" });
+      assert.equal(reply.threadId, "test");
+      assert.equal(reply.recovered, true);
+      assert.deepEqual(t.requests.map(([path]) => path), [route, "/api/delivery/status", "/api/delivery/status"].map(p => "/i/line1" + p));
+      assert.equal(new Set(t.requests.map(([, b]) => b.clientRequestId)).size, 1);
+    }
+  }
+});
+
+test("unconfirmed requests survive a reload without saving prompts, crossing instances or replaying", async () => {
+  const t = harness(() => { throw new TypeError("offline"); });
+  await assert.rejects(t.api.post("/api/thread/new", { text: "private", images: ["secret"] }), { uncertain: true });
+  assert.equal(t.requests.length, 4);
+  assert.doesNotMatch([...t.storageMap.values()].join(""), /private|secret/);
+  const other = harness(() => ok({ state: "accepted" }), "line2", t.storageMap);
+  await other.api.recover(assert.fail);
+  assert.equal(other.requests.length, 0);
+  const back = harness(() => ok({ state: "accepted" }), "line1", t.storageMap);
+  const found = [];
+  await Promise.all([back.api.recover(x => found.push(x)), back.api.recover(assert.fail)]);
+  await back.api.recover(assert.fail);
+  assert.equal(found.length, 1);
+  assert.equal(back.requests.length, 1);
+  assert.equal(back.requests[0][0], "/i/line1/api/delivery/status");
+});
+
+test("rejected commands, rate limits and HTML responses do not turn into successful empty results", async () => {
+  const t = harness(() => ok({ error: { code: "slow_down", message: "later" } }, 429));
+  await assert.rejects(t.api.post("/api/turn", {}), { status: 429, code: "slow_down", message: "later" });
+  assert.equal(t.requests.length, 1);
+  const bad = harness(() => new Response("<title>Please pair</title>"));
+  await assert.rejects(bad.api.get("/api/threads"), { code: "invalid_response" });
+});
+
+test("only a committed image reference travels over the wire while the pending UI keeps its preview", async () => {
+  for (const route of ["/api/thread/new", "/api/turn", "/api/thread/queue"]) {
+    const t = harness(() => ok({ ok: true }));
+    const uploadRef = { id: "fixture", index: 1 };
+    const preview = { name: "图.png", dataUrl: "data:image/png;base64,YQ==", uploadRef };
+    const inline = { name: "小图.png", dataUrl: "data:image/png;base64,Yg==" };
+    await t.api.post(route, { text: "图", images: [preview, inline] });
+    assert.deepEqual(t.requests[0][1].images, [{ name: "图.png", uploadRef }, inline]);
+    assert.ok(preview.dataUrl);
+  }
+});

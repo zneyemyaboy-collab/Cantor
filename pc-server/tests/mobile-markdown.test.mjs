@@ -4,7 +4,7 @@ import fs from "node:fs";
 import vm from "node:vm";
 import { resolve } from "node:path";
 
-function loadMobileMarkdownHelpers() {
+function loadMobileMarkdownHelpers(connectionBase = "") {
   const mobileJsPath = resolve(process.cwd(), "public", "mobile.js");
   const src = fs.readFileSync(mobileJsPath, "utf8");
   const constEnd = src.indexOf("const PERMISSION_OPTIONS");
@@ -20,7 +20,7 @@ function loadMobileMarkdownHelpers() {
     "globalThis.__exports = { renderMarkdown, renderInlineMarkdown, formatBreakableCodeHtml, hasLongUnbrokenToken, splitMdTableCells, parseMdTableAlignments, extractMediaFromText, buildPromotedMediaPathSet, renderMediaCardsHtml, renderUserMediaGridHtml, extractUserMessageParts, getFileTypeMeta, parseDelimitedTableRows };",
   ].join("\n");
 
-  const sandbox = { globalThis: {} };
+  const sandbox = { globalThis: {}, connectionBase };
   sandbox.globalThis = sandbox;
   vm.runInNewContext(snippet, sandbox);
   return sandbox.__exports;
@@ -274,4 +274,19 @@ test("mobile CSS avoids text-wrap balance/pretty on CJK headings, paragraphs, li
   const css = fs.readFileSync(resolve(process.cwd(), "public", "mobile.css"), "utf8");
   assert.doesNotMatch(css, /text-wrap:\s*balance\b/, "headings must not use text-wrap: balance (breaks Chinese titles at ~50% width)");
   assert.doesNotMatch(css, /text-wrap:\s*pretty\b/, "paragraphs/lists/bubbles must not use text-wrap: pretty (pulls CJK chars early to avoid short last lines)");
+});
+
+test("mobile skips incidental binary names, ambiguous previews and fenced examples but keeps deliberate links", () => {
+  const { extractMediaFromText } = loadMobileMarkdownHelpers();
+  const tid = "codex:fixture:one";
+  const input = [
+    "工具为 `C:\\tools\\setup.exe`，检查 `helper.msi` 和 C:\\work\\bin\\android.apk",
+    "旧项目 `preview.png`、`01.jpg`、`图1.png` 和 `output.pdf` 只在正文出现。",
+    "```text", "C:\\tools\\example\\guide.pdf", "```",
+    "[下载调试包](file:///C:/release/trial.apk)",
+    "[项目预览](file:///C:/release/preview.png)",
+    "[完整文档](file:///C:/release/guide.pdf)",
+  ].join("\n");
+  const files = Array.from(extractMediaFromText(input, tid), f => f.name);
+  assert.deepEqual(files, ["trial.apk", "preview.png", "guide.pdf"]);
 });

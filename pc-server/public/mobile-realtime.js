@@ -16,13 +16,18 @@ export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync
   let alerted = false;
   let healthRequest;
   let resuming = false;
+  let networkChanged = false;
+  let lifecycle = 0;
+  let activityVersion = 0;
 
   const isVisible = () => document.visibilityState !== "hidden";
   const checkHealth = () => {
-    healthRequest ??= Promise.resolve().then(probe).catch(() => null).finally(() => {
-      healthRequest = undefined;
+    if (healthRequest) return healthRequest;
+    const pending = Promise.resolve().then(probe).catch(() => null).finally(() => {
+      if (healthRequest === pending) healthRequest = undefined;
     });
-    return healthRequest;
+    healthRequest = pending;
+    return pending;
   };
 
   function closeSource() {
@@ -36,15 +41,18 @@ export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync
     clearTimer(graceTimer);
     graceTimer = setTimer(async () => {
       const outage = outageSince;
+      const epoch = lifecycle;
       if (!isVisible() || outage === undefined) return;
       const result = await checkHealth();
-      if (!isVisible() || outageSince !== outage) return;
+      if (epoch !== lifecycle || !isVisible() || outageSince !== outage) return;
       if (!result && !alerted) {
         alerted = true;
         onState("error");
         onOffline();
       } else if (result && alerted) {
         recoveredHttp();
+      } else if (result) {
+        onSync({ httpOnly: true });
       }
       startGraceTimer(graceMs);
     }, delay);
@@ -70,6 +78,8 @@ export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync
   }
 
   function activity(id) {
+    activityVersion++;
+    networkChanged = false;
     const restarted = Boolean(id && bootId && id !== bootId);
     if (id) bootId = id;
     lastActivity = now();
@@ -133,15 +143,22 @@ export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync
     if (!isVisible() || resuming) return;
     resuming = true;
     const current = source;
+    const epoch = lifecycle;
+    const seen = activityVersion;
     const result = await checkHealth();
+    if (epoch !== lifecycle) return;
     resuming = false;
     if (!isVisible() || current !== source) return;
+    if (seen !== activityVersion && connected) {
+      onSync();
+      return;
+    }
     if (!result) {
       if (current || outageSince === undefined) disconnect();
     } else {
       if (alerted) recoveredHttp();
       const newBoot = Boolean(result.bootId && bootId && result.bootId !== bootId);
-      const needsStream = !connected || !source || now() - lastActivity >= heartbeatMs || newBoot;
+      const needsStream = !connected || !source || networkChanged || now() - lastActivity >= heartbeatMs || newBoot;
       if (needsStream) {
         if (!alerted) onState("reconnecting");
         connected = false;
@@ -155,8 +172,28 @@ export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync
     }
   }
 
-  document.addEventListener("visibilitychange", resume);
-  window.addEventListener("online", resume);
+  function invalidateProbe() {
+    lifecycle++;
+    healthRequest = undefined;
+    resuming = false;
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (!isVisible()) {
+      invalidateProbe();
+      clearTimer(graceTimer);
+    } else void resume();
+  });
+  window.addEventListener("offline", () => {
+    invalidateProbe();
+    networkChanged = true;
+    disconnect();
+  });
+  window.addEventListener("online", () => {
+    // A previous TCP connection may remain half open after a handoff.
+    if (now() - lastActivity >= 1_000) networkChanged = true;
+    void resume();
+  });
   window.addEventListener("pageshow", resume);
   open();
 }
@@ -174,6 +211,7 @@ export function isWeChatCaptureNetworkError(err) {
 }
 
 export async function recoverWeChatCaptureResult({
+  captureRequestId = "",
   baselineId = "",
   baselineCreatedAtMs = 0,
   fetchInbox,
@@ -194,12 +232,13 @@ export async function recoverWeChatCaptureResult({
       if (inbox && typeof inbox === "object") {
         lastInbox = inbox;
         const items = Array.isArray(inbox.items) ? inbox.items : [];
-        const top = items[0] || null;
+        const top = captureRequestId
+          ? items.find(item => item.captureRequestId === captureRequestId) : items[0];
         if (top && top.id) {
           const topCreated = Number(top.createdAtMs || 0);
-          const isNewAfterBaseline = baselineId
-            ? (top.id !== baselineId && (baselineCreatedAtMs <= 0 || topCreated >= baselineCreatedAtMs))
-            : Boolean(top.text || (Array.isArray(top.files) && top.files.length));
+          const isNewAfterBaseline = captureRequestId
+            ? top.captureRequestId === captureRequestId
+            : baselineId && top.id !== baselineId && (baselineCreatedAtMs <= 0 || topCreated >= baselineCreatedAtMs);
           if (isNewAfterBaseline) {
             return {
               recovered: true,
@@ -217,7 +256,7 @@ export async function recoverWeChatCaptureResult({
     if (now() >= deadline) {
       return { recovered: false, attempts: attempt, lastInbox };
     }
-    const waitMs = Math.min(intervalMs, Math.max(0, deadline - now()));
+    const waitMs = Math.min(Math.max(1, intervalMs), Math.max(0, deadline - now()));
     if (waitMs > 0) await sleep(waitMs);
   }
 }

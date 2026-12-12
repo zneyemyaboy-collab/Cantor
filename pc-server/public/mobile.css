@@ -24,9 +24,9 @@
   --shadow-fab: 0 8px 24px rgba(31, 30, 28, 0.14);
   --font-sans: "Google Sans Flex", "Google Sans", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: "Google Sans Code", ui-monospace, "Cascadia Mono", "SF Mono", Consolas, monospace;
-  --brand-codex: url("/brands/codex-for-light.png?v=20261208");
-  --brand-antigravity: url("/brands/antigravity.png?v=20261208");
-  --brand-deepseek: url("/brands/deepseek.png?v=20261208");
+  --brand-codex: url("./brands/codex-for-light.png?v=20261208");
+  --brand-antigravity: url("./brands/antigravity.png?v=20261208");
+  --brand-deepseek: url("./brands/deepseek.png?v=20261208");
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
 }
@@ -53,7 +53,7 @@
   --chat-bg: var(--bg);
   --code-bg: #1c1b19;
   --shadow-fab: 0 10px 28px rgba(0, 0, 0, 0.45);
-  --brand-codex: url("/brands/codex-for-dark.png?v=20261208");
+  --brand-codex: url("./brands/codex-for-dark.png?v=20261208");
 }
 
 * {
@@ -612,6 +612,79 @@ button, input, textarea, select {
   background-size: cover;
   background-repeat: no-repeat;
   background-attachment: local;
+}
+
+.progress-log {
+  color: var(--text-secondary);
+  font-size: 13px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.progress-log > summary {
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  min-height: 38px;
+  font-weight: 500;
+  list-style: none;
+  gap: 8px;
+}
+
+.progress-log > summary::-webkit-details-marker { display: none; }
+.progress-log > summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  margin: 0 4px 1px 2px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
+}
+
+.progress-log[open] > summary::before { transform: rotate(45deg); }
+.progress-count { font-size: 12px; font-variant-numeric: tabular-nums; }
+.progress-count::before { content: "·"; margin-right: 8px; }
+.progress-timeline {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 15px;
+  margin: 6px 0 8px 5px;
+  padding: 2px 0 4px 16px;
+  border-left: 1px solid var(--border);
+}
+.progress-timeline .progress-update {
+  position: relative;
+  color: var(--text-secondary);
+  font-size: 14px;
+}
+.progress-timeline .progress-update::before {
+  content: "";
+  position: absolute;
+  left: -20px;
+  top: 8px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  box-shadow: 0 0 0 3px var(--chat-bg);
+}
+.progress-log + .progress-latest { margin-top: -12px; }
+.progress-label {
+  display: block;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  margin-bottom: 5px;
+}
+.progress-label::before {
+  display: inline-block;
+  content: "";
+  width: 6px;
+  height: 6px;
+  margin: 0 7px 2px 2px;
+  background: var(--accent);
+  border-radius: 50%;
 }
 
 .chat-stream {
@@ -2334,7 +2407,22 @@ button, input, textarea, select {
 }
 
 /* 排队提示条 */
+.queued-review {
+  border-radius: 12px;
+  padding: 8px 12px;
+  font-size: 13px;
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+.queued-review summary { cursor: pointer; }
+.queued-review strong, .queued-review .retry { color: var(--accent); }
+.queued-review p { margin: 6px 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.queued-review div { display: flex; align-items: center; justify-content: space-between; }
+.queued-review button { min-height: 40px; font-size: 13px; }
 .queued-strip {
+  max-height: 32vh;
+  overflow-y: auto;
   padding: 6px 16px 0;
   display: flex;
   flex-direction: column;
@@ -4569,4 +4657,13 @@ button, input, textarea, select {
 
 .wx-submit-row > button {
   flex: 1;
+}
+
+#earlierMessages:not([hidden]) {
+  display: block;
+  margin: 4px auto 18px;
+  min-height: 40px;
+  color: var(--text-secondary, inherit);
+  font-size: 13px;
+  font-weight: 500;
 }

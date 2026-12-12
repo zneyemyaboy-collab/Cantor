@@ -21,7 +21,7 @@ test("会话行提供独立的触屏菜单按钮，多选模式保留原选择�
 });
 
 test("点击省略号打开对应会话菜单，不切换会话；点击标题仍打开会话", async () => {
-  const source = await readFile(new URL("../public/app.js", import.meta.url), "utf8");
+  const source = (await readFile(new URL("../public/app.js", import.meta.url), "utf8")).replace(/\r\n/g, "\n");
   const start = source.indexOf('$("threadList").addEventListener("click", (e) => {');
   const end = source.indexOf('\n\n  bindLongPressMultiSelect($("threadList")', start);
   assert.ok(start > 0 && end > start);

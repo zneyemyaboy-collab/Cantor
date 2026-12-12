@@ -207,3 +207,93 @@ test("recoverWeChatCaptureResult returns recovered=false on timeout without retu
   assert.equal(result.recovered, false);
   assert.equal(result.attempts, 3);
 });
+
+test("20 cycles each of explicit and silent loss ignore old streams and resume the next event", async () => {
+  const t = createHarness();
+  t.setHealth({ bootId: "mobile" });
+  t.created[0].emit("ready", { bootId: "mobile" });
+  for (let cycle = 0; cycle < 20; cycle++) {
+    for (const silent of [false, true]) {
+      const before = t.created.length;
+      const old = t.created.at(-1);
+      if (silent) await t.advance(35_000);
+      else old.emit(cycle % 2 ? "host_offline" : "error");
+      assert.equal(old.closed, true);
+      await t.advance(999);
+      assert.equal(t.created.length, before);
+      await t.advance(1);
+      assert.equal(t.created.length, before + 1);
+      old.emit("ready", { bootId: "late" });
+      assert.equal(t.states.at(-1), "reconnecting");
+      t.created.at(-1).emit("ready", { bootId: "mobile" });
+      old.emit("error");
+      t.created.at(-1).emit("provider_event", { cycle, silent });
+      assert.equal(t.states.at(-1), "online");
+    }
+  }
+  assert.equal(t.syncs.length, 40);
+  assert.equal(t.notices.length, 0);
+});
+
+test("a stale foreground probe cannot close a stream that just delivered a fresh event", async () => {
+  const t = createHarness();
+  let finish;
+  t.created[0].emit("ready", { bootId: "A" });
+  t.setHealth(new Promise(done => { finish = done; }));
+  t.window.dispatchEvent(new Event("pageshow"));
+  await t.flush();
+  t.created[0].emit("ping", { bootId: "A" });
+  finish(null);
+  await t.flush();
+  assert.equal(t.created[0].closed, false);
+  assert.equal(t.states.at(-1), "online");
+});
+
+test("healthy HTTP keeps data fresh during a stream outage without spurious offline warnings", async () => {
+  const t = createHarness();
+  t.setHealth({ bootId: "A" });
+  t.created[0].emit("ready", { bootId: "A" });
+  t.created[0].emit("error");
+  await t.advance(24_000);
+  assert.equal(t.syncs.length, 2);
+  assert.equal(t.notices.length, 0);
+  t.created.at(-1).emit("ready", { bootId: "A" });
+  await t.advance(13_000);
+  assert.equal(t.syncs.length, 3);
+});
+
+test("mobile network transitions replace silent old streams, including hidden offline/online", async () => {
+  const t = createHarness();
+  t.setHealth({ bootId: "A" });
+  t.created[0].emit("ready", { bootId: "A" });
+  for (let i = 0; i < 20; ++i) {
+    await t.advance(3_000);
+    const old = t.created.at(-1);
+    if (i % 2) {
+      t.document.visibilityState = "hidden";
+      t.document.dispatchEvent(new Event("visibilitychange"));
+      t.window.dispatchEvent(new Event("offline"));
+      t.window.dispatchEvent(new Event("online"));
+      t.document.visibilityState = "visible";
+      t.document.dispatchEvent(new Event("visibilitychange"));
+    } else {
+      t.window.dispatchEvent(new Event("online"));
+    }
+    await t.flush();
+    assert.equal(old.closed, true);
+    assert.equal(t.created.length, i + 2);
+    t.created.at(-1).emit("ready", { bootId: "A" });
+    assert.equal(t.states.at(-1), "online");
+  }
+  assert.equal(t.notices.length, 0);
+});
+
+test("capture recovery refuses old or unrelated items and locates the exact completed batch", async () => {
+  const items = [{ id: "wx_other", text: "earlier", captureRequestId: "other" },
+    { id: "wx_new", text: "just captured", captureRequestId: "mine" }];
+  const opts = { maxWaitMs: 0, fetchInbox: async () => ({ items }) };
+  assert.equal((await recoverWeChatCaptureResult(opts)).recovered, false);
+  assert.equal((await recoverWeChatCaptureResult({ ...opts, captureRequestId: "no-such" })).recovered, false);
+  const res = await recoverWeChatCaptureResult({ ...opts, captureRequestId: "mine" });
+  assert.equal(res.res.id, "wx_new");
+});

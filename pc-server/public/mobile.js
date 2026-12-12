@@ -1,3 +1,7 @@
+import { createHistory, createReads, createRefreshTimer, quotaFor, retainQuota, sameDraft, canQueueAfterSteer } from "./mobile-sync.js";
+import { fitsShare, unpackShare } from "./mobile-share.js";
+import { uploadAttachments } from "./mobile-upload.js";
+import { createMobileTransport, mobileBase, createId } from "./mobile-transport.js";
 import { bindMobileRealtime, isWeChatCaptureNetworkError, recoverWeChatCaptureResult } from "./mobile-realtime.js";
 
 const ALLOWED_PROVIDERS = new Set(["codex", "antigravity", "deepseek"]);
@@ -92,8 +96,11 @@ const DEFAULT_SKIN = {
   bgMask: 72,
 };
 
-const NOTIFY_STORAGE_KEY = "ar-notify-v1";
-const NOTIFY_RECENT_KEY = "ar-notify-recent-v1";
+const connectionBase = mobileBase();
+const THREADS_CACHE_KEY = "ar-threads-cache-v1" + connectionBase;
+const mobileApi = createMobileTransport({ base: connectionBase });
+const NOTIFY_STORAGE_KEY = "ar-notify-v1" + connectionBase;
+const NOTIFY_RECENT_KEY = "ar-notify-recent-v1" + connectionBase;
 const DEFAULT_NOTIFY_PREFS = {
   enabled: false,
   onTaskCompleted: true,
@@ -189,12 +196,13 @@ const state = {
   liveStartedAtByThread: new Map(),
   liveFalseStreakByThread: new Map(),
   livePlanByThread: new Map(),
-  sendingThreadId: "",
   planDockExpanded: null,
   planDockDismissedSig: "",
   streamingText: "",
   streamingThought: "",
   streamingTurnId: "",
+  streamingItemId: "",
+  streamingItemPhase: "",
   retiringLiveText: false,
   retiringLiveThought: false,
   activityCursor: "",
@@ -221,7 +229,7 @@ const state = {
   lightboxFileName: "",
   filePreview: null,
   fileProbeCache: new Map(),
-  fileProbeInFlight: new Set(),
+  fileProbeInFlight: new Map(),
   skin: { ...DEFAULT_SKIN },
   notifyPrefs: {
     ...DEFAULT_NOTIFY_PREFS,
@@ -250,13 +258,40 @@ const state = {
     unreadCount: 0,
   },
   wxTarget: "new",
+  wxTargetThread: "",
   wxAutoFormat: true,
-  sending: false,
   autoScroll: true,
 };
 
-let reloadActiveTimer = null;
-let refreshListTimer = null;
+const reloadActiveTimer = createRefreshTimer();
+const refreshListTimer = createRefreshTimer();
+const profileReads = createReads();
+let viewVersion = 0;
+let chatHistory = createHistory();
+let snapshotVersion = 0;
+let pickerVersion = 0;
+let threadListRead = null;
+let listReadPending = false;
+
+function invalidateSnapshot(threadId) {
+  if (!threadId) return;
+  if (threadId === state.activeThreadId) snapshotVersion++;
+  state.threadCache.delete(threadId);
+  state.prefetchInFlight.delete(threadId);
+  if (threadListRead) listReadPending = true;
+}
+
+function activeProfile(provider, thread = state.activeThread) {
+  if (thread?.provider === provider) return thread.profileId || thread.id?.split(":")[1] || "";
+  return state.profiles.find((p) => p.provider === provider && p.installed !== false && !p.health?.disabled)?.id || "";
+}
+
+function refreshProfiles() {
+  return profileReads.run("profiles", false, async (current) => {
+    const data = await apiGet("/api/providers");
+    if (current() && Array.isArray(data.profiles)) state.profiles = data.profiles.filter((p) => ALLOWED_PROVIDERS.has(p.provider));
+  }).catch(() => {});
+}
 let toastTimer = null;
 let noticeBannerTimer = null;
 let notifyAudioCtx = null;
@@ -383,7 +418,6 @@ function formatResetCountdown(resetsAtSec) {
   return h > 0 ? `${d} 天 ${h} 小时后重置 · ${clockStr}` : `${d} 天后重置 · ${clockStr}`;
 }
 
-const THREADS_CACHE_KEY = "ar-threads-cache-v1";
 const THREAD_CACHE_MAX = 24;
 let pendingMsgSeq = 0;
 let mobiusLoaderRaf = 0;
@@ -739,8 +773,8 @@ function clearLiveTrackingForThread(threadId) {
 }
 
 function isThreadSendProtected(threadId, { windowMs = 45_000 } = {}) {
-  if (!threadId) return false;
-  if (state.sending && state.sendingThreadId === threadId) return true;
+  if (!threadId || state.liveFalseStreakByThread.get(threadId) === 99) return false;
+  if (chatSends.has(threadId)) return true;
   const list = state.pendingUserMessages.get(threadId) || [];
   if (!list.length) return false;
   const lastPending = list[list.length - 1];
@@ -1030,81 +1064,64 @@ function initTheme() {
   $("themeBtn")?.addEventListener("click", openSkinSheet);
 }
 
-async function apiGet(path) {
-  const res = await fetch(path, { credentials: "same-origin" });
-  const text = await res.text();
-  let data = {};
-  try {
-    data = JSON.parse(text);
-  } catch {
-    data = { raw: text };
-  }
-  if (!res.ok) {
-    const msg = data?.error?.message || data?.message || `HTTP ${res.status}`;
-    throw Object.assign(new Error(msg), { status: res.status, data });
-  }
-  return data;
+function apiGet(path) {
+  return mobileApi.get(path);
 }
 
-async function apiPost(path, body = {}) {
-  const res = await fetch(path, {
-    method: "POST",
-    credentials: "same-origin",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
+function apiPost(path, body = {}) {
+  return mobileApi.post(path, body);
+}
+
+function recoverPendingCommands() {
+  void mobileApi.recover((receipt) => {
+    if (receipt.state === "accepted") {
+      showToast("已确认电脑收到先前的指令");
+      scheduleRefreshThreads(100);
+      if (state.activeThreadId === receipt.result?.threadId) scheduleActiveThreadReload(100, { force: true });
+    } else {
+      showToast("先前的指令未被接受，请核对会话后重新发送");
+    }
   });
-  const text = await res.text();
-  let data = {};
-  try {
-    data = JSON.parse(text);
-  } catch {
-    data = { raw: text };
-  }
-  if (!res.ok) {
-    const msg = data?.error?.message || data?.message || `HTTP ${res.status}`;
-    throw Object.assign(new Error(msg), { status: res.status, data });
-  }
-  return data;
 }
 
 /* 模型与额度加载 */
 const MODELS_CACHE_TTL_MS = 60_000;
 
-async function ensureModelsLoaded(provider, { force = false } = {}) {
-  const key = String(provider || "").trim();
-  if (!key || !ALLOWED_PROVIDERS.has(key)) return [];
-  const cached = state.modelsByProvider.get(key);
+async function ensureModelsLoaded(provider, { force = false, profileId = activeProfile(provider) } = {}) {
+  if (!provider || !ALLOWED_PROVIDERS.has(provider)) return [];
+  const key = provider + ":" + profileId;
+  const cached = state.modelsByProvider.get(key) || [];
   const fetchedAt = state.modelsFetchedAt.get(key) || 0;
-  if (!force && Array.isArray(cached) && cached.length && Date.now() - fetchedAt < MODELS_CACHE_TTL_MS) {
-    return cached;
-  }
-  try {
-    const query = `/api/models?provider=${encodeURIComponent(key)}${force ? "&refresh=1" : ""}`;
-    const res = await apiGet(query);
-    const list = Array.isArray(res?.data) ? res.data : (Array.isArray(res) ? res : []);
-    if (list.length || !Array.isArray(cached) || !cached.length) {
-      state.modelsByProvider.set(key, list);
-      state.modelsFetchedAt.set(key, Date.now());
-      return list;
-    }
-    return cached;
-  } catch {
-    return Array.isArray(cached) ? cached : [];
-  }
+  if (!force && cached.length && Date.now() - fetchedAt < MODELS_CACHE_TTL_MS) return cached;
+  return profileReads.run("models:" + key, force, async (current) => {
+    try {
+      const query = new URLSearchParams({ provider });
+      if (profileId) query.set("profileId", profileId);
+      if (force) query.set("refresh", "1");
+      const res = await apiGet("/api/models?" + query);
+      const list = Array.isArray(res?.data) ? res.data : Array.isArray(res) ? res : [];
+      if (current() && (list.length || !cached.length)) {
+        state.modelsByProvider.set(key, list);
+        state.modelsFetchedAt.set(key, Date.now());
+      }
+    } catch {}
+    return state.modelsByProvider.get(key) || [];
+  });
 }
 
-function findModelEntry(provider, modelId) {
-  const list = state.modelsByProvider.get(provider) || [];
+function findModelEntry(provider, modelId, profileId = activeProfile(provider)) {
+  const list = state.modelsByProvider.get(provider + ":" + profileId) || [];
   if (!list.length) return null;
   if (modelId) {
     const exact = list.find((m) => m.id === modelId || m.model === modelId || m.baseModel === modelId);
     if (exact) return exact;
+    if (modelId !== "auto" && modelId !== "default") return null;
   }
   return list.find((m) => m.isDefault) || list[0] || null;
 }
 
-function shortModelDisplay(provider, modelId) {
-  const hit = findModelEntry(provider, modelId);
+function shortModelDisplay(provider, modelId, profileId) {
+  const hit = findModelEntry(provider, modelId, profileId);
   if (hit?.displayName) return hit.displayName;
   if (!modelId || modelId === "default" || modelId === "auto") return "默认模型";
   try {
@@ -1115,40 +1132,17 @@ function shortModelDisplay(provider, modelId) {
 }
 
 async function refreshQuotas({ force = false } = {}) {
-  try {
-    const data = force
-      ? await apiPost("/api/quotas/refresh", {})
-      : await apiGet("/api/quotas");
-    const list = Array.isArray(data?.quotas) ? data.quotas : [];
-    const prevByKey = new Map(
-      (state.quotas || []).map((q) => [`${q.provider}:${q.profileId || "default"}`, q]),
-    );
-    const hasQuotaData = (q) => Boolean(
-      q && (
-        (Array.isArray(q.buckets) && q.buckets.length > 0)
-        || q.credits
-        || q.statusTone === "exhausted"
-        || Boolean(String(q.summaryText || "").trim())
-      ),
-    );
-    state.quotas = list
-      .filter((q) => ALLOWED_PROVIDERS.has(q.provider))
-      .map((q) => {
-        if (hasQuotaData(q)) return q;
-        const prev = prevByKey.get(`${q.provider}:${q.profileId || "default"}`)
-          || (state.quotas || []).find((item) => item.provider === q.provider && hasQuotaData(item));
-        if (prev && q?.workspaceId && prev.workspaceId && q.workspaceId !== prev.workspaceId) {
-          return q;
-        }
-        return prev || q;
-      });
+  return profileReads.run("quota", force, async (current) => {
+    const data = force ? await apiPost("/api/quotas/refresh", {}) : await apiGet("/api/quotas");
+    if (!current() || !Array.isArray(data?.quotas)) return;
+    state.quotas = data.quotas
+      .filter((q) => ALLOWED_PROVIDERS.has(q?.provider))
+      .map((q) => retainQuota(state.quotas, q));
     state.quotasUpdatedAt = Number(data?.updatedAt || Math.floor(Date.now() / 1000));
     renderQuotaTrigger();
-    checkClientQuotaLowAlerts(state.quotas);
+    checkClientQuotaLowAlerts(state.quotas.filter((q) => !q.stale));
     if (!$("quotaSheetBackdrop").hidden) renderQuotaSheet();
-  } catch {
-    // Keep silent if quota telemetry unavailable.
-  }
+  }).catch(() => {});
 }
 
 function renderQuotaTrigger() {
@@ -1182,13 +1176,16 @@ function renderQuotaTrigger() {
   const chatDot = $("chatQuotaAlertDot");
   if (chatBtn && chatLabel && chatDot) {
     const activeProv = state.activeThread?.provider || "";
-    const curQ = (activeProv && state.quotas.find((item) => item.provider === activeProv)) || state.quotas[0] || null;
+    const curQ = quotaFor(state.quotas, activeProv, activeProfile(activeProv));
     let labelText = "额度";
     let tone = "";
     if (curQ?.credits?.formatted) {
       labelText = String(curQ.credits.formatted).trim();
       if (curQ.statusTone === "low" || curQ.statusTone === "exhausted") tone = "is-low";
       else if (curQ.statusTone === "warn") tone = "is-warn";
+    } else if (curQ?.usageRestricted) {
+      labelText = "受限";
+      tone = "is-warn";
     } else if (curQ?.statusTone === "exhausted") {
       const rem = typeof curQ?.primary?.remainingPercent === "number" && Number.isFinite(curQ.primary.remainingPercent)
         ? Math.round(curQ.primary.remainingPercent)
@@ -1201,7 +1198,7 @@ function renderQuotaTrigger() {
       if (rem <= 15) tone = "is-low";
       else if (rem <= 35) tone = "is-warn";
     }
-    chatLabel.textContent = labelText;
+    chatLabel.textContent = curQ?.stale ? labelText + " · 旧" : labelText;
     chatBtn.classList.remove("is-warn", "is-low");
     if (tone) {
       chatBtn.classList.add(tone);
@@ -1212,8 +1209,8 @@ function renderQuotaTrigger() {
   }
 }
 
-function providerQuotaSummaryLine(provider) {
-  const q = state.quotas.find((item) => item.provider === provider);
+function providerQuotaSummaryLine(provider, profileId) {
+  const q = quotaFor(state.quotas, provider, profileId);
   if (!q) return "";
   if (q.credits?.formatted) {
     return `DeepSeek 账户可用余额：${q.credits.formatted}`;
@@ -1233,12 +1230,13 @@ function renderQuotaSheet() {
   if (!root) return;
   const orderedProviders = ["codex", "antigravity", "deepseek"];
   const cards = orderedProviders.map((prov) => {
-    const q = state.quotas.find((item) => item.provider === prov);
+    const profileId = activeProfile(prov);
+    const q = quotaFor(state.quotas, prov, profileId);
     const hasCardData = Boolean(
       q && (q.buckets?.length || q.credits || q.statusTone === "exhausted" || q.statusDetail),
     );
     if (!hasCardData) {
-      const prof = state.profiles.find((p) => p.provider === prov);
+      const prof = state.profiles.find((p) => p.provider === prov && (!profileId || p.id === profileId));
       const wsShort = q?.workspaceId ? String(q.workspaceId).trim().slice(0, 6) : "";
       const fallbackBadge = [q?.planLabel || (prof?.online ? "在线" : "就绪"), wsShort ? `WS ${wsShort}` : ""].filter(Boolean).join(" · ");
       const statusText = prof?.online ? "本机 CLI 已接入（暂无余额快照）" : "未检测到额度信息";
@@ -1282,8 +1280,8 @@ function renderQuotaSheet() {
       `;
     }).join("");
     const wsShort = q.workspaceId ? String(q.workspaceId).trim().slice(0, 6) : "";
-    const planBadgeText = [q.planLabel, wsShort ? `WS ${wsShort}` : ""].filter(Boolean).join(" · ");
-    const depletedBannerHtml = q.statusTone === "exhausted" && (q.statusDetail || !buckets.length)
+    const planBadgeText = [q.stale ? "上次同步" : "", q.planLabel, wsShort ? `WS ${wsShort}` : ""].filter(Boolean).join(" · ");
+    const depletedBannerHtml = (q.usageRestricted || q.statusTone === "exhausted") && (q.statusDetail || !buckets.length)
       ? `<div class="quota-reset-line is-low">${escapeHtml(q.statusDetail || "当前工作空间额度已耗尽")}</div>`
       : "";
     return `
@@ -1385,6 +1383,11 @@ function isLikelyLocalFileRef(rawTarget) {
   return /\.[a-zA-Z0-9][a-zA-Z0-9_-]{0,11}$/.test(base);
 }
 
+function isGenericBareName(name) {
+  const stem = name.replace(/\.[^.]+$/, "").normalize("NFKC").trim();
+  return stem.length < 4 || /^(?:\d+|(?:p(?:age)?|slide|image|picture|img|file|thumb(?:nail)?|preview|screenshot|output|sample|test|result|final|cover|index|download|export|demo|预览图?|截图|水印|封面|第?\d+页|样例|图片|总览|成品|文件|未命名)[\s._-]*(?:v?\d+)?)$/i.test(stem);
+}
+
 function shouldAutoPromoteFileCard(rawTarget, { label = "", explicit = false } = {}) {
   if (explicit) return true;
   const { cleanTarget, lineAnchor } = splitLocalFileAnchor(rawTarget);
@@ -1393,6 +1396,10 @@ function shouldAutoPromoteFileCard(rawTarget, { label = "", explicit = false } =
   if (/[\\/]$/.test(cleanTarget)) return false;
   const localPath = normalizeLocalMediaPath(cleanTarget);
   if (!localPath || BLOCKED_LOCAL_FILE_RE.test(localPath)) return false;
+  if (!/[\\/]/.test(localPath) && isGenericBareName(localPath)) return false;
+  if (/\.(?:apk|hap|ipa|exe|msi|dmg|deb|rpm|dll|bat|cmd|ps1|sys)$/i.test(localPath)) {
+    return EXPLICIT_ATTACHMENT_LABEL_RE.test(String(label).trim()) && isLikelyLocalFileRef(cleanTarget);
+  }
   if (MEDIA_EXT_RE.test(localPath)) {
     if (/\.ico$/i.test(localPath)) return false;
     if (/\.svg$/i.test(localPath) && SOURCE_HTML_DIR_RE.test(localPath)) return false;
@@ -1457,11 +1464,11 @@ function buildMediaUrls(rawTarget, threadId, opts = {}) {
   const name = String(opts.name || "").trim() || shortenLocalPathLabel(localPath) || "download";
   const qThread = encodeURIComponent(threadId);
   const qPath = encodeURIComponent(localPath);
-  const rawUrl = `/api/thread/file?threadId=${qThread}&path=${qPath}&mode=raw`;
+  const rawUrl = `${connectionBase}/api/thread/file?threadId=${qThread}&path=${qPath}&mode=raw`;
   const downloadUrl = `${rawUrl}&download=1`;
   const isRasterThumb = meta.kind === "image" && /\.(?:png|jpe?g|webp|gif)$/i.test(localPath);
   const previewUrl = isRasterThumb
-    ? `/api/thread/image?threadId=${qThread}&path=${qPath}&w=1280`
+    ? `${connectionBase}/api/thread/image?threadId=${qThread}&path=${qPath}&w=1280`
     : rawUrl;
   const normKeyPath = localPath.replace(/\\/g, "/").toLowerCase();
   return {
@@ -1517,7 +1524,15 @@ function extractMediaFromText(rawText, threadId) {
 
   // 0. 用户上传的附件记录：[附件文件] 需求.docx (1.2 MB) -> C:\...\需求.docx
   const nonUploadLines = [];
+  let fence = "";
   for (const line of text.split(/\r?\n/)) {
+    const marker = line.trimStart().match(/^(`{3,}|~{3,})/);
+    if (marker) {
+      if (!fence) fence = marker[1];
+      else if (marker[1].startsWith(fence)) fence = "";
+      continue;
+    }
+    if (fence) continue;
     const um = line.trim().match(UPLOAD_NOTE_LINE_RE);
     if (um) {
       push(um[3].trim(), { name: um[1].trim(), sizeLabel: um[2].trim() });
@@ -1682,7 +1697,7 @@ function renderMediaCardsHtml(mediaItems) {
   if (audioItems.length) {
     const cards = audioItems.map((item) => {
       const probeUrl = item.probeUrl || "";
-      const cached = probeUrl ? state.fileProbeCache.get(probeUrl) : null;
+      const cached = probeUrl ? cachedFileProbe(probeUrl) : null;
       if (cached && !cached.ok && item.verifyRequired) return "";
       const title = item.caption || item.name || "音频";
       const safeName = escapeHtml(item.name || "audio");
@@ -1718,7 +1733,7 @@ function renderMediaCardsHtml(mediaItems) {
   if (fileItems.length) {
     const cards = fileItems.map((item) => {
       const probeUrl = item.probeUrl || "";
-      const cached = probeUrl ? state.fileProbeCache.get(probeUrl) : null;
+      const cached = probeUrl ? cachedFileProbe(probeUrl) : null;
       if (cached && !cached.ok && item.verifyRequired) return "";
       const title = item.name || item.caption || "附件";
       const safeName = escapeHtml(item.name || "download");
@@ -1778,6 +1793,45 @@ function triggerMediaDownload(url, fileName) {
   showToast(`开始下载：${cleanName}`);
 }
 
+function cachedFileProbe(url) {
+  const cached = state.fileProbeCache.get(url);
+  if (!cached || cached.expiresAt > Date.now()) return cached;
+  state.fileProbeCache.delete(url);
+  return null;
+}
+
+// Keep a backlog of preview checks from starving the active turn and SSE.
+const probeWaiters = [];
+let probeCount = 0;
+function probeFile(url) {
+  const existing = state.fileProbeInFlight.get(url);
+  if (existing) return existing;
+  const job = (async () => {
+    if (probeCount >= 3) await new Promise(resolve => probeWaiters.push(resolve));
+    else probeCount++;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const resp = await fetch(url, { method: "HEAD", credentials: "same-origin", signal: controller.signal });
+      const size = Number(resp.headers.get("content-length") || NaN);
+      if (!resp.ok && ![403, 404, 410].includes(resp.status)) return null;
+      const result = { ok: resp.ok, size, expiresAt: Date.now() + (resp.ok ? 120000 : 15000) };
+      if (state.fileProbeCache.size >= 200) state.fileProbeCache.delete(state.fileProbeCache.keys().next().value);
+      state.fileProbeCache.set(url, result);
+      return result;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+      const next = probeWaiters.shift();
+      if (next) next();
+      else probeCount--;
+    }
+  })().finally(() => state.fileProbeInFlight.delete(url));
+  state.fileProbeInFlight.set(url, job);
+  return job;
+}
+
 function hydrateAttachmentCards(root) {
   if (!root || typeof fetch !== "function") return;
   const nodes = Array.from(root.querySelectorAll("[data-probe-url]"));
@@ -1809,31 +1863,14 @@ function hydrateAttachmentCards(root) {
     if (el.dataset.probed === "1") continue;
     const probeUrl = el.dataset.probeUrl || "";
     if (!probeUrl) continue;
-    const cached = state.fileProbeCache.get(probeUrl);
+    const cached = cachedFileProbe(probeUrl);
     if (cached) {
       applyProbeResult(el, cached);
       continue;
     }
-    if (state.fileProbeInFlight.has(probeUrl)) continue;
-    state.fileProbeInFlight.add(probeUrl);
-    fetch(probeUrl, { method: "HEAD", credentials: "same-origin" })
-      .then((resp) => {
-        const lenHeader = resp.headers.get("content-length");
-        const size = lenHeader !== null && lenHeader !== "" ? Number(lenHeader) : NaN;
-        const result = { ok: resp.ok, size };
-        if (state.fileProbeCache.size > 200) {
-          const oldest = state.fileProbeCache.keys().next().value;
-          state.fileProbeCache.delete(oldest);
-        }
-        state.fileProbeCache.set(probeUrl, result);
-        for (const matchEl of document.querySelectorAll(`[data-probe-url="${CSS.escape(probeUrl)}"]`)) {
-          applyProbeResult(matchEl, result);
-        }
-      })
-      .catch(() => {})
-      .finally(() => {
-        state.fileProbeInFlight.delete(probeUrl);
-      });
+    void probeFile(probeUrl).then(result => {
+      if (result && el.isConnected) applyProbeResult(el, result);
+    });
   }
 }
 
@@ -2099,13 +2136,13 @@ async function openFilePreviewModal(rawPath, { name = "", lineAnchor = null, thr
   const metaGuess = getFileTypeMeta(localPath);
   const qThread = encodeURIComponent(cleanThreadId);
   const qPath = encodeURIComponent(localPath);
-  const rawUrl = `/api/thread/file?threadId=${qThread}&path=${qPath}&mode=raw`;
+  const rawUrl = `${connectionBase}/api/thread/file?threadId=${qThread}&path=${qPath}&mode=raw`;
   const downloadUrl = `${rawUrl}&download=1`;
   const displayName = String(name || "").trim() || shortenLocalPathLabel(localPath) || "附件";
 
   if (metaGuess.kind === "image") {
     const isRaster = /\.(?:png|jpe?g|webp|gif)$/i.test(localPath);
-    const prevUrl = isRaster ? `/api/thread/image?threadId=${qThread}&path=${qPath}&w=1280` : rawUrl;
+    const prevUrl = isRaster ? `${connectionBase}/api/thread/image?threadId=${qThread}&path=${qPath}&w=1280` : rawUrl;
     openLightbox(prevUrl, downloadUrl, displayName);
     return;
   }
@@ -3872,6 +3909,68 @@ function buildClaudeTraceSummary(traces) {
   return `完成了 ${stepItems.length} 项操作`;
 }
 
+// Lazy trace pages are scoped to a single visit. Changing A → B → A must
+// invalidate old promises even when both views have identical turn ids.
+const tracePages = new Map();
+function renderDeferredCommands(item, turnId) {
+  const count = Number(item.count);
+  if (!turnId || !Number.isSafeInteger(count) || count < 3 || !item.key) return "";
+  const key = escapeHtml(item.key);
+  return `<details class="cc-trace-group" data-progress-key="cmd-${key}" data-trace-key="${key}"
+    data-turn-id="${escapeHtml(turnId)}" data-start="${Number(item.start)}" data-count="${count}">
+    <summary><span class="cc-trace-summary-text">${count} 个已完成的步骤</span>${renderClaudeChevronSvg()}</summary>
+    <div class="cc-timeline" aria-live="polite"></div></details>`;
+}
+
+async function loadTracePage(group, more = false) {
+  if (!group?.open) return;
+  const view = viewVersion;
+  const id = state.activeThreadId;
+  const { traceKey: key, turnId, start, count } = group.dataset;
+  const body = group.querySelector(".cc-timeline");
+  if (!id || !key || !body) return;
+  let entry = tracePages.get(key);
+  if (!entry) {
+    entry = { rows: [], pending: null };
+    tracePages.set(key, entry);
+    if (tracePages.size > 32) tracePages.delete(tracePages.keys().next().value);
+  }
+  const current = () => view === viewVersion && id === state.activeThreadId && group.isConnected;
+  const paint = (message = "") => {
+    if (!current()) return;
+    const left = Number(count) - entry.rows.length;
+    const rows = entry.rows.map(row => renderClaudeStepRowHtml(row, { inTimeline: true })).join("");
+    const next = message || (left > 0 ? `继续查看（剩余 ${left} 步）` : "");
+    body.innerHTML = rows + (next ? `<button type="button" class="inline-retry-btn" data-load-steps
+      ${entry.pending ? "disabled" : ""}>${escapeHtml(next)}</button>` : "");
+  };
+  const offset = entry.rows.length;
+  if (!entry.pending && offset && (!more || offset >= Number(count))) {
+    paint();
+    return;
+  }
+  if (!entry.pending) {
+    const query = new URLSearchParams({ id, turnId, traceKey: key, start, count, offset: String(offset) });
+    entry.pending = apiGet("/api/thread/turn?" + query).then(page => {
+      if (view !== viewVersion || id !== state.activeThreadId) return;
+      if (page.threadId !== id || page.turnId !== turnId || page.key !== key || page.offset !== offset ||
+          page.count !== Number(count) || !Array.isArray(page.items) || !page.items.length ||
+          page.items.length > 32 || offset + page.items.length > Number(count)) throw Error("执行记录已变化");
+      const rows = page.items.map(item => item?.type === "commandExecution" && buildTraceItem(item, id));
+      if (rows.some(row => !row)) throw Error("读取执行记录失败");
+      entry.rows.push(...rows);
+    }).finally(() => { entry.pending = null; });
+  }
+  paint("正在读取步骤…");
+  try {
+    await entry.pending;
+    paint();
+  } catch (err) {
+    paint("重新读取步骤");
+    if (current()) showToast(err.message || "读取步骤失败");
+  }
+}
+
 function renderClaudeTraceGroupHtml(traces) {
   const list = Array.isArray(traces) ? traces : [];
   if (!list.length) return "";
@@ -4069,7 +4168,7 @@ function renderChatControlChips() {
 
 function renderNewControlChips() {
   const prov = state.newProvider;
-  const modelEntry = findModelEntry(prov, state.newModel);
+  const modelEntry = findModelEntry(prov, state.newModel, activeProfile(prov, null));
   if (!state.newModel && modelEntry?.id) state.newModel = modelEntry.id;
   const supportedEfforts = Array.isArray(modelEntry?.supportedReasoningEfforts)
     ? modelEntry.supportedReasoningEfforts
@@ -4080,7 +4179,7 @@ function renderNewControlChips() {
     state.newEffort = "";
   }
 
-  $("newModelLabel").textContent = shortModelDisplay(prov, state.newModel);
+  $("newModelLabel").textContent = shortModelDisplay(prov, state.newModel, activeProfile(prov, null));
   const effortChip = $("newEffortChip");
   if (supportedEfforts.length) {
     effortChip.hidden = false;
@@ -4143,11 +4242,17 @@ function addPendingUserMessage(threadId, text, currentTurns = [], extra = {}) {
   const media = Array.isArray(extra?.media) ? extra.media : [];
   if (!threadId || (!norm && !media.length)) return null;
   const list = state.pendingUserMessages.get(threadId) || [];
-  // 避免短时间内重复插入同一条待确认消息（如排队转正 + 手动发送重叠）
-  const dup = norm ? list.find((e) => e.normText === norm && (Date.now() - e.sentAt) < 1200) : null;
-  if (dup) return dup;
+  // Only a repeated notification for the same queue entry is a duplicate.
+  if (extra.queueId) {
+    const already = list.find((e) => e.queueId === extra.queueId);
+    if (already) return already;
+  }
   const turns = Array.isArray(currentTurns) ? currentTurns : [];
-  const samePending = norm ? list.filter((e) => e.normText === norm).length : 0;
+  const anchor = turns.at(-1);
+  const anchorId = anchor?.id || "";
+  const baseUsers = (anchor?.items || []).filter(item => item?.type === "userMessage").length;
+  const peers = list.filter(e => e.normText === norm && e.anchorId === anchorId && e.baseUsers === baseUsers);
+  const samePending = peers.reduce((n, e) => Math.max(n, e.skipMatches + 1), 0);
   const displayText = typeof extra?.displayText === "string" ? extra.displayText.trim() : clean;
   const entry = {
     id: `pm_${++pendingMsgSeq}_${Date.now()}`,
@@ -4158,6 +4263,9 @@ function addPendingUserMessage(threadId, text, currentTurns = [], extra = {}) {
     normText: norm,
     isSteer: Boolean(extra?.isSteer),
     sentAt: Date.now(),
+    anchorId, baseUsers, skipMatches: samePending,
+    queueId: extra.queueId || "",
+    turnId: extra.turnId || "",
     baseTurnCount: turns.length,
     baseMatchCount: norm ? (countMatchingUserMessages(turns, norm, threadId) + samePending) : 0,
   };
@@ -4181,9 +4289,9 @@ function matchesPendingUserItem(entry, item, threadId) {
   if (entry.normText && nt) {
     if (
       nt === entry.normText
-      || nt.startsWith(`${entry.normText} `)
+      || nt.startsWith(`${entry.normText} [附件`)
+      || nt.startsWith(`${entry.normText} --- `)
       || nt.startsWith(`${entry.normText}---`)
-      || (entry.normText.length >= 6 && (nt.includes(entry.normText) || entry.normText.includes(nt)))
     ) {
       return true;
     }
@@ -4200,6 +4308,16 @@ function matchesPendingUserItem(entry, item, threadId) {
   return false;
 }
 
+function pendingTurnIndex(entry, turns) {
+  if (entry.turnId) {
+    const located = turns.findIndex(t => t.id === entry.turnId);
+    if (located >= 0) return located;
+  }
+  const index = entry.anchorId ? turns.findIndex(t => t.id === entry.anchorId) : -1;
+  const next = index >= 0 ? index + 1 : entry.baseTurnCount;
+  return Math.max(0, next - (entry.isSteer ? 1 : 0));
+}
+
 function reconcilePendingUserMessages(thread, turns) {
   const tid = typeof thread === "string" ? thread : thread?.id;
   if (!tid) return [];
@@ -4214,29 +4332,25 @@ function reconcilePendingUserMessages(thread, turns) {
   const kept = [];
   for (const entry of list) {
     if ((now - entry.sentAt) >= maxAge) continue;
-    // 1. 总匹配次数严格大于发送前基线（完美兼容连续发送相同短句如“继续”）
-    if (entry.normText) {
-      const curCount = countMatchingUserMessages(turns, entry.normText, tid);
-      if (curCount > entry.baseMatchCount) continue;
-    }
-    // 2. 在发送后新增的 turn（或 steer 所在 turn 的后续 userMessage）中做前缀/包含/附件匹配
+    // A compact response can contain a rolling 30-turn window. A constant
+    // array length does not mean the newest message has not arrived.
+    const start = pendingTurnIndex(entry, turns);
+    const identified = entry.turnId && turns[start]?.id === entry.turnId;
+    if (!identified && !entry.anchorId && entry.normText && countMatchingUserMessages(turns, entry.normText, tid) > entry.baseMatchCount) continue;
+    let skip = identified && !entry.isSteer ? 0 : entry.skipMatches;
     let foundInNewTurn = false;
-    const startTurnIdx = entry.isSteer ? Math.max(0, entry.baseTurnCount - 1) : entry.baseTurnCount;
-    if (turns.length > startTurnIdx) {
-      for (let ti = startTurnIdx; ti < turns.length; ti += 1) {
-        const items = Array.isArray(turns[ti]?.items) ? turns[ti].items : [];
-        let seenUserInTurn = 0;
-        for (const item of items) {
-          if (item?.type !== "userMessage") continue;
-          seenUserInTurn += 1;
-          if (entry.isSteer && ti === entry.baseTurnCount - 1 && seenUserInTurn === 1) continue;
-          if (matchesPendingUserItem(entry, item, tid)) {
-            foundInNewTurn = true;
-            break;
-          }
+    for (let ti = start; ti < turns.length; ti++) {
+      if (identified && ti !== start) break;
+      const items = Array.isArray(turns[ti]?.items) ? turns[ti].items : [];
+      let prior = entry.isSteer && turns[ti]?.id === entry.anchorId ? entry.baseUsers : 0;
+      for (const item of items) {
+        if (item?.type !== "userMessage" || prior-- > 0) continue;
+        if (matchesPendingUserItem(entry, item, tid) && skip-- <= 0) {
+          foundInNewTurn = true;
+          break;
         }
-        if (foundInNewTurn) break;
       }
+      if (foundInNewTurn) break;
     }
     if (foundInNewTurn) continue;
     kept.push(entry);
@@ -4265,12 +4379,50 @@ function setThreadCache(threadId, data) {
   }
 }
 
+function updateHistoryControl() {
+  const btn = $("earlierMessages");
+  if (!btn) return;
+  btn.hidden = !chatHistory.cursor;
+  btn.disabled = chatHistory.pending;
+  btn.textContent = chatHistory.pending ? "正在加载…" : "查看更早消息";
+}
+
+async function loadEarlierMessages() {
+  const id = state.activeThreadId;
+  const history = chatHistory;
+  if (!id || history.pending || !history.cursor) return;
+  const scroller = $("chatScroll");
+  try {
+    const pending = history.load(async cursor => {
+      const query = new URLSearchParams({ id, cursor, compact: "1", limit: "30", trace: "lazy" });
+      const page = await apiGet("/api/thread?" + query);
+      if (page.thread?.id !== id) throw Error("历史会话编号不匹配");
+      return page;
+    });
+    updateHistoryControl();
+    if (!await pending || chatHistory !== history || id !== state.activeThreadId) return;
+    const gap = scroller.scrollHeight - scroller.scrollTop;
+    state.autoScroll = false;
+    const stream = $("chatStream");
+    const openKeys = collectOpenDetailKeys(stream);
+    updateHistoryControl();
+    renderChatStream();
+    if (openKeys.size) restoreOpenDetailKeys(stream, openKeys);
+    scroller.scrollTop = Math.max(0, scroller.scrollHeight - gap);
+  } catch (e) {
+    if (chatHistory === history) showToast(e.message || "历史记录加载失败，请重试");
+  } finally {
+    if (chatHistory === history) updateHistoryControl();
+  }
+}
+
 function fetchThreadCompact(threadId) {
   const existing = state.prefetchInFlight.get(threadId);
   if (existing) return existing;
-  const p = apiGet(`/api/thread?id=${encodeURIComponent(threadId)}&compact=1&limit=30`)
+  const p = apiGet(`/api/thread?id=${encodeURIComponent(threadId)}&compact=1&limit=30&trace=lazy`)
     .then((data) => {
-      setThreadCache(threadId, data);
+      if ((data?.thread || data)?.id !== threadId) throw new Error("会话编号不匹配，请重新加载");
+      if (state.prefetchInFlight.get(threadId) === p) setThreadCache(threadId, data);
       return data;
     })
     .finally(() => {
@@ -4410,6 +4562,7 @@ function collectOpenDetailKeys(root) {
   const detailsList = root.matches?.("details") ? [root, ...root.querySelectorAll("details")] : Array.from(root.querySelectorAll("details"));
   detailsList.forEach((d, idx) => {
     if (!d.open) return;
+    if (d.dataset.progressKey) openKeys.add("progress:" + d.dataset.progressKey);
     const sum = (d.querySelector(":scope > summary")?.textContent || "").replace(/\s+/g, " ").trim().slice(0, 64);
     openKeys.add(`${idx}::${sum}`);
     if (sum) openKeys.add(`s::${sum}`);
@@ -4422,7 +4575,8 @@ function restoreOpenDetailKeys(root, openKeys) {
   const detailsList = root.matches?.("details") ? [root, ...root.querySelectorAll("details")] : Array.from(root.querySelectorAll("details"));
   detailsList.forEach((d, idx) => {
     const sum = (d.querySelector(":scope > summary")?.textContent || "").replace(/\s+/g, " ").trim().slice(0, 64);
-    if (openKeys.has(`${idx}::${sum}`) || (sum && openKeys.has(`s::${sum}`))) {
+    if (d.dataset.progressKey ? openKeys.has("progress:" + d.dataset.progressKey)
+        : openKeys.has(`${idx}::${sum}`) || (sum && openKeys.has(`s::${sum}`))) {
       d.open = true;
     }
   });
@@ -4471,23 +4625,8 @@ function reconcileStreamBlocks(stream, threadId, parts, { forceDom = false } = {
 function prefetchProbeUrls(urls) {
   if (typeof fetch !== "function" || !Array.isArray(urls) || !urls.length) return;
   for (const probeUrl of urls) {
-    if (!probeUrl || state.fileProbeCache.has(probeUrl) || state.fileProbeInFlight.has(probeUrl)) continue;
-    state.fileProbeInFlight.add(probeUrl);
-    fetch(probeUrl, { method: "HEAD", credentials: "same-origin" })
-      .then((resp) => {
-        const lenHeader = resp.headers.get("content-length");
-        const size = lenHeader !== null && lenHeader !== "" ? Number(lenHeader) : NaN;
-        if (state.fileProbeCache.size > 200) {
-          const oldest = state.fileProbeCache.keys().next().value;
-          state.fileProbeCache.delete(oldest);
-        }
-        state.fileProbeCache.set(probeUrl, { ok: resp.ok, size });
-        if (resp.ok) scheduleLiveTurnRender(60);
-      })
-      .catch(() => {})
-      .finally(() => {
-        state.fileProbeInFlight.delete(probeUrl);
-      });
+    if (!probeUrl || cachedFileProbe(probeUrl) || state.fileProbeInFlight.has(probeUrl)) continue;
+    void probeFile(probeUrl).then(result => { if (result?.ok) scheduleLiveTurnRender(60); });
   }
 }
 
@@ -4496,8 +4635,10 @@ function renderChatStream({ forceDom = false } = {}) {
   const t = state.activeThread;
   if (!stream || !t) return;
 
-  const turns = dedupeSyntheticTrailingTurns(Array.isArray(t.turns) ? t.turns : [], t.id);
-  const pendingList = reconcilePendingUserMessages(t, turns);
+  const recent = dedupeSyntheticTrailingTurns(Array.isArray(t.turns) ? t.turns : [], t.id);
+  const pendingList = reconcilePendingUserMessages(t, recent);
+  const prefix = chatHistory.prefix;
+  const turns = prefix.length ? [...prefix, ...recent] : recent;
 
   if (!turns.length && !pendingList.length) {
     const runningNow = isThreadRunning(t);
@@ -4518,7 +4659,7 @@ function renderChatStream({ forceDom = false } = {}) {
   const trailingPending = [];
   for (const entry of pendingList) {
     if (entry.isSteer) {
-      const steerIdx = Math.max(0, Number(entry.baseTurnCount || 0) - 1);
+      const steerIdx = prefix.length + pendingTurnIndex(entry, recent);
       if (steerIdx < turns.length) {
         const bucket = afterTurnPending.get(steerIdx) || [];
         bucket.push(entry);
@@ -4527,7 +4668,7 @@ function renderChatStream({ forceDom = false } = {}) {
         trailingPending.push(entry);
       }
     } else {
-      const targetIdx = Math.max(0, Number(entry.baseTurnCount || 0));
+      const targetIdx = prefix.length + pendingTurnIndex(entry, recent);
       if (targetIdx < turns.length) {
         const bucket = beforeTurnPending.get(targetIdx) || [];
         bucket.push(entry);
@@ -4576,10 +4717,38 @@ function renderChatStream({ forceDom = false } = {}) {
       lastAgentNorm = "";
     };
 
+    let blockStart = parts.length;
+    let updates = 0;
+    let latest = -1;
+    let segment = 0;
+    const closeProgress = (atEnd = false) => {
+      flushTraces();
+      if (updates) {
+        const group = parts.splice(blockStart);
+        // A progress-only turn keeps its most recent update readable. Never
+        // put a final answer, question, user input or attachment in a summary.
+        const keepLatest = atEnd && latest >= blockStart;
+        const newest = keepLatest ? group.splice(latest - blockStart, 1)[0] : "";
+        const count = updates - (keepLatest ? 1 : 0);
+        if (group.length && (count || updates > 1)) {
+          const key = escapeHtml([t.id, turn.id || turnIdx, segment].join("/"));
+          const label = keepLatest ? "此前进度" : "执行过程";
+          parts.push(`<details class="progress-log" data-progress-key="${key}"><summary><span>${label}</span><span class="progress-count">${count} 条更新</span></summary><div class="progress-timeline">${group.join("")}</div></details>`);
+        } else {
+          parts.push(...group);
+        }
+        if (newest) parts.push(`<section class="progress-latest"><span class="progress-label">最新进度</span>${newest}</section>`);
+      }
+      blockStart = parts.length;
+      updates = 0;
+      latest = -1;
+      segment++;
+      lastAgentNorm = "";
+    };
+
     for (const item of items) {
       if (item.type === "userMessage") {
-        flushTraces();
-        lastAgentNorm = "";
+        closeProgress();
         const { text: uText, media: uMedia } = extractUserMessageParts(item, t.id);
         if (uText || uMedia.length) {
           const isPlaceholderOnly = uMedia.length > 0 && /^(?:请查看我上传的图片。|请查看我上传的附件。)$/.test(uText.trim());
@@ -4588,6 +4757,7 @@ function renderChatStream({ forceDom = false } = {}) {
             ? `<div class="msg-user"><div class="msg-user-text">${escapeHtml(uText)}</div></div>`
             : "";
           parts.push(`<div class="msg-user-wrap">${mediaHtml}${bubbleHtml}</div>`);
+          blockStart = parts.length;
         }
         continue;
       }
@@ -4595,18 +4765,33 @@ function renderChatStream({ forceDom = false } = {}) {
         const aText = stripAgentInternalMarkup(item.text || "", { allowIncomplete: false }).trim();
         if (aText) {
           const aNorm = normalizeMsgText(aText);
-          if (!pendingTraces.length && aNorm && aNorm === lastAgentNorm) {
+          if (!pendingTraces.length && aNorm && aNorm === lastAgentNorm && item.phase !== "final_answer") {
             continue;
           }
           const mediaItems = extractMediaFromText(aText, t.id);
           const promotedPaths = buildPromotedMediaPathSet(mediaItems);
           const renderedMd = renderMarkdown(aText, { isStreaming: false, promotedPaths });
           if (renderedMd || mediaItems.length) {
-            flushTraces();
+            const progress = item.phase === "commentary" && !item.questions?.length && !item.delivery && !mediaItems.length;
+            if (progress) {
+              flushTraces();
+              latest = parts.length;
+              updates++;
+            } else {
+              closeProgress();
+            }
             lastAgentNorm = aNorm;
-            parts.push(`<div class="msg-agent">${renderedMd ? `<div class="msg-agent-body">${renderedMd}</div>` : ""}${renderMediaCardsHtml(mediaItems)}</div>`);
+            const cls = progress ? "msg-agent progress-update" : "msg-agent";
+            parts.push(`<div class="${cls}">${renderedMd ? `<div class="msg-agent-body">${renderedMd}</div>` : ""}${renderMediaCardsHtml(mediaItems)}</div>`);
+            if (!progress) blockStart = parts.length;
           }
         }
+        continue;
+      }
+      if (item.type === "mobileTrace") {
+        flushTraces();
+        parts.push(renderDeferredCommands(item, turn.id));
+        lastAgentNorm = "";
         continue;
       }
       const trace = buildTraceItem(item, t.id);
@@ -4615,7 +4800,7 @@ function renderChatStream({ forceDom = false } = {}) {
         lastAgentNorm = "";
       }
     }
-    flushTraces();
+    closeProgress(true);
 
     if (turn.status === "failed" && turn.error) {
       const errMsg = typeof turn.error === "string" ? turn.error : (turn.error.shortError || turn.error.message || "执行失败");
@@ -4675,7 +4860,7 @@ function renderLiveTurn() {
     return;
   }
   const running = isThreadRunning(t);
-  const isSendingCurrent = Boolean(state.sending && state.sendingThreadId === t.id);
+  const isSendingCurrent = chatSends.has(t.id);
   const rawPhase = isSendingCurrent
     ? `${providerName(t.provider)} 正在载入会话并发送…`
     : (state.livePhaseByThread.get(t.id) || (running ? `${providerName(t.provider)} 正在处理…` : ""));
@@ -4725,7 +4910,7 @@ function renderLiveTurn() {
     const rawThoughtMedia = extractMediaFromText(thoughtTrim, t.id).filter((item) => item.kind === "image" || item.kind === "video");
     const liveThoughtMedia = rawThoughtMedia.filter((item) => {
       if (!item.probeUrl) return true;
-      const cached = state.fileProbeCache.get(item.probeUrl);
+      const cached = cachedFileProbe(item.probeUrl);
       if (cached) return Boolean(cached.ok);
       pendingProbeUrls.push(item.probeUrl);
       return false;
@@ -4764,7 +4949,7 @@ function renderLiveTurn() {
   const liveMediaItems = running
     ? rawLiveMedia.filter((item) => {
         if (!item.verifyRequired || !item.probeUrl) return true;
-        const cached = state.fileProbeCache.get(item.probeUrl);
+        const cached = cachedFileProbe(item.probeUrl);
         if (cached) return Boolean(cached.ok);
         pendingProbeUrls.push(item.probeUrl);
         return false;
@@ -4785,7 +4970,8 @@ function renderLiveTurn() {
       state.lastLiveMdHtml = "";
       state.lastLiveMediaHtml = "";
     }
-    const wrappedMd = liveRenderedMd ? `<div class="msg-agent-body">${liveRenderedMd}</div>` : "";
+    const progress = state.streamingItemPhase === "commentary" ? '<span class="progress-label">进度更新</span>' : "";
+    const wrappedMd = liveRenderedMd ? `${progress}<div class="msg-agent-body">${liveRenderedMd}</div>` : "";
     if (wrappedMd !== state.lastLiveMdHtml) {
       mdSlot.innerHTML = wrappedMd;
       state.lastLiveMdHtml = wrappedMd;
@@ -4847,10 +5033,31 @@ function decisionLabel(decision) {
   }
 }
 
+const approvalsInFlight = new Set();
+async function answerMobileRequest(element, route, input) {
+  const version = element.closest(".approval-card")?.dataset.requestVersion || "";
+  const entry = state.pendingRequests.find((item) => item.id === input.requestId && item.threadId === state.activeThreadId);
+  if (!entry || (entry.requestVersion || "") !== version) throw new Error("请求已更新，请核对最新内容");
+  const key = version || entry.id;
+  if (approvalsInFlight.has(key)) throw new Error("此项正在处理");
+  approvalsInFlight.add(key);
+  try {
+    await apiPost(route, { ...input, threadId: entry.threadId, requestVersion: version });
+    state.pendingRequests = state.pendingRequests.filter((item) => item.id !== entry.id || (item.requestVersion || "") !== version);
+    invalidateSnapshot(entry.threadId);
+  } finally {
+    approvalsInFlight.delete(key);
+  }
+}
+
+let approvalRenderKey = "";
 function renderApprovalDock() {
   const dock = $("approvalDock");
   if (!dock) return;
   const list = state.pendingRequests.filter((r) => r.threadId === state.activeThreadId);
+  const renderKey = JSON.stringify([state.activeThreadId, list.map((r) => r.requestVersion || r)]);
+  if (renderKey === approvalRenderKey) return;
+  approvalRenderKey = renderKey;
   if (!state.activeThreadId || !list.length) {
     dock.hidden = true;
     dock.innerHTML = "";
@@ -4879,7 +5086,7 @@ function renderApprovalDock() {
         `;
       }).join("");
       return `
-        <form class="approval-card" data-req-form="${id}">
+        <form class="approval-card" data-request-version="${escapeHtml(req.requestVersion || "")}" data-req-form="${id}">
           <div class="approval-title">${escapeHtml(req.title || "需要你的选择")}</div>
           ${qHtml}
           <div class="approval-actions">
@@ -4897,7 +5104,7 @@ function renderApprovalDock() {
         return `<button type="button" class="apr-btn ${isDeny ? "is-danger" : "is-primary"}" data-acp-req="${id}" data-opt-id="${optId}">${escapeHtml(opt.name || optId)}</button>`;
       }).join("");
       return `
-        <div class="approval-card">
+        <div class="approval-card" data-request-version="${escapeHtml(req.requestVersion || "")}">
           <div class="approval-title">${escapeHtml(req.title || "请求授权")}</div>
           ${req.command ? `<pre class="approval-cmd">${escapeHtml(req.command)}</pre>` : ""}
           ${req.reason ? `<p class="approval-reason">${escapeHtml(req.reason)}</p>` : ""}
@@ -4910,7 +5117,7 @@ function renderApprovalDock() {
       ? req.availableDecisions
       : ["accept", "acceptForSession", "decline"];
     return `
-      <div class="approval-card">
+      <div class="approval-card" data-request-version="${escapeHtml(req.requestVersion || "")}">
         <div class="approval-title">${escapeHtml(req.title || "请求执行权限")}</div>
         ${req.command ? `<pre class="approval-cmd">${escapeHtml(req.command)}</pre>` : ""}
         ${req.filePath ? `<p class="approval-reason">文件：${escapeHtml(shortenLocalPathLabel(req.filePath))}</p>` : ""}
@@ -4959,20 +5166,39 @@ function renderQueuedStrip() {
     strip.innerHTML = "";
     return;
   }
+  const opened = strip.querySelector("details[open]")?.dataset.reviewId;
   strip.hidden = false;
-  strip.innerHTML = state.queuedTurns.map((q) => `
-    <div class="queued-item">
-      <span class="queued-text">排队中：${escapeHtml(q.text || "")}</span>
-      <button type="button" class="queued-cancel" data-cancel-queue="${escapeHtml(q.id)}">取消</button>
-    </div>
-  `).join("");
+  strip.innerHTML = state.queuedTurns.map((q) => {
+    const cancel = q.canCancel === false ? "" :
+      `<button type="button" class="queued-cancel" data-cancel-queue="${escapeHtml(q.id)}">取消</button>`;
+    if (q.needsReview) {
+      const rejected = q.reviewKind === "rejected";
+      const title = rejected ? "电脑未接受" : "发送结果待核对";
+      const hint = rejected ? "请先处理拒绝原因，再重新排队。" : "请先查看会话。若已收到这条消息，请取消排队，避免重复执行。";
+      const resume = q.reviewId && q.canCancel !== false ?
+        `<button type="button" class="queued-cancel retry" data-review-queue="${escapeHtml(q.id)}">${rejected ? "重新排队" : "确认未收到，重新排队"}</button>` : "";
+      return `<details class="queued-review" data-review-id="${escapeHtml(q.reviewId || "")}" ${q.reviewId && opened === q.reviewId ? "open" : ""}>
+        <summary><strong>${title}</strong> · 队列已暂停</summary>
+        <p>${escapeHtml(q.text || "")}${q.imageCount ? " · " + escapeHtml(String(q.imageCount)) + " 张图" : ""}</p>
+        ${rejected && q.blockedReason ? `<p>${escapeHtml(q.blockedReason)}</p>` : ""}
+        <p>${hint}</p>
+        <div>${cancel}${resume}</div>
+      </details>`;
+    }
+    return `<div class="queued-item">
+      <span class="queued-text">${escapeHtml(q.blockedReason || q.sourceLabel || "排队中")} · ${escapeHtml(q.text || "")}</span>
+      ${cancel}
+    </div>`;
+  }).join("");
 }
 
 function scrollChatToBottomIfAuto(force = false) {
   const scroller = $("chatScroll");
   if (!scroller) return;
   if (!force && !state.autoScroll) return;
+  const view = viewVersion;
   requestAnimationFrame(() => {
+    if (view !== viewVersion || (!force && !state.autoScroll)) return;
     scroller.scrollTop = scroller.scrollHeight;
   });
 }
@@ -4984,7 +5210,8 @@ function updateComposerButtons() {
   const running = isThreadRunning(state.activeThread);
   input.placeholder = running ? "输入实时引导指令…" : "继续补充指令…";
   const hasContent = Boolean(input.value.trim()) || state.chatAttachments.length > 0;
-  sendBtn.disabled = state.sending || !hasContent;
+  sendBtn.disabled = chatSends.has(state.activeThreadId) || !hasContent || !state.activeThread ||
+    state.activeThread.id !== state.activeThreadId || Boolean(state.loadingThreadId);
 }
 
 /* 附件（图片 / 视频 / 音频 / 文档）选择、压缩与上传 */
@@ -4992,7 +5219,7 @@ function readFileAsDataUrl(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result || ""));
-    reader.onerror = () => reject(new Error(`读取文件失败：${file.name}`));
+    reader.onerror = reader.onabort = () => reject(new Error(`读取文件失败：${file.name || "附件"}`));
     reader.readAsDataURL(file);
   });
 }
@@ -5098,7 +5325,8 @@ async function addAttachments(target, fileList) {
       break;
     }
     const mime = String(file.type || "").toLowerCase();
-    const isImage = mime.startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp|heic)$/i.test(file.name);
+    const imageExtension = /\.(png|jpe?g|webp|gif|bmp|heic)$/i.exec(file.name)?.[1].toLowerCase().replace(/^jpg$/, "jpeg");
+    const isImage = file.size > 0 && (mime.startsWith("image/") || Boolean(imageExtension));
     const isVideo = mime.startsWith("video/") || /\.(mp4|mov|webm|mkv|avi|m4v)$/i.test(file.name);
     const isAudio = mime.startsWith("audio/") || /\.(mp3|wav|m4a|aac|ogg|flac)$/i.test(file.name);
     const previewUrl = isImage ? URL.createObjectURL(file) : "";
@@ -5106,7 +5334,7 @@ async function addAttachments(target, fileList) {
       id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       file,
       name: file.name || "未命名文件",
-      type: mime || "application/octet-stream",
+      type: isImage && !mime.startsWith("image/") ? "image/" + imageExtension : mime || "application/octet-stream",
       size: file.size || 0,
       isImage,
       isVideo,
@@ -5143,29 +5371,15 @@ function clearAttachments(target) {
 async function uploadAndPrepareAttachments(threadId, items) {
   if (!items.length) return { images: [], extraText: "", savedFiles: [] };
   showToast(items.length === 1 ? `正在上传 ${items[0].name}…` : `正在上传 ${items.length} 个附件…`, 2200);
-  const images = [];
-  const uploadPayload = [];
-
-  for (const item of items) {
-    const rawDataUrl = await readFileAsDataUrl(item.file);
-    const finalDataUrl = item.isImage ? await compressImageIfNeeded(item.file, rawDataUrl) : rawDataUrl;
-    const commaIdx = finalDataUrl.indexOf(",");
-    const base64 = commaIdx >= 0 ? finalDataUrl.slice(commaIdx + 1) : finalDataUrl;
-    uploadPayload.push({
-      name: item.name,
-      type: item.type,
-      dataBase64: base64,
-    });
-    if (item.isImage) {
-      images.push({ name: item.name, dataUrl: finalDataUrl });
-    }
-  }
-
-  const uploaded = await apiPost("/api/thread/upload", {
-    threadId: threadId || "",
-    files: uploadPayload,
+  const totalSize = items.reduce((size, item) => size + item.file.size, 0);
+  const { images, savedFiles } = await uploadAttachments(threadId || "", items, {
+    post: apiPost, read: readFileAsDataUrl, compress: compressImageIfNeeded,
+    progress: bytes => {
+      if (threadId && state.activeThread?.id === threadId && bytes < totalSize) {
+        showToast(`正在上传附件 ${Math.floor(100 * bytes / totalSize)}%`, 1600);
+      }
+    },
   });
-  const savedFiles = Array.isArray(uploaded?.files) ? uploaded.files : [];
   const fileNotes = [];
   const nonImageSaved = [];
   savedFiles.forEach((saved, idx) => {
@@ -5196,10 +5410,12 @@ function resizeTextarea(el) {
 
 /* 通用精简选择器（模型 / 思考强度 / 权限） */
 async function openPickerSheet(mode) {
+  const version = ++pickerVersion;
   state.pickerMode = mode;
   const isChat = mode.startsWith("chat-");
   const provider = isChat ? state.activeThread?.provider : state.newProvider;
   if (!provider) return;
+  const profileId = activeProfile(provider, isChat ? state.activeThread : null);
 
   const titleEl = $("pickerSheetTitle");
   const subEl = $("pickerSheetSub");
@@ -5209,17 +5425,18 @@ async function openPickerSheet(mode) {
 
   if (mode.endsWith("-model")) {
     titleEl.innerHTML = `${brandIconHtml(provider, "is-lg")}<span>选择 ${escapeHtml(providerName(provider))} 模型</span>`;
-    const quotaLine = providerQuotaSummaryLine(provider);
+    const quotaLine = providerQuotaSummaryLine(provider, profileId);
     if (quotaLine) {
       subEl.textContent = quotaLine;
       subEl.hidden = false;
     }
     listEl.innerHTML = `<div class="empty-state" style="padding:20px">加载模型列表…</div>`;
     $("pickerSheetBackdrop").hidden = false;
-    const models = await ensureModelsLoaded(provider, { force: true });
+    const models = await ensureModelsLoaded(provider, { force: true, profileId });
+    if (version !== pickerVersion) return;
     const currentId = isChat
-      ? (state.activeThread?.model || findModelEntry(provider, "")?.id || "")
-      : (state.newModel || findModelEntry(provider, "")?.id || "");
+      ? (state.activeThread?.model || findModelEntry(provider, "", profileId)?.id || "")
+      : (state.newModel || findModelEntry(provider, "", profileId)?.id || "");
     if (!models.length) {
       listEl.innerHTML = `<div class="empty-state" style="padding:20px">暂无可选模型</div>`;
       return;
@@ -5244,9 +5461,10 @@ async function openPickerSheet(mode) {
 
   if (mode.endsWith("-effort")) {
     titleEl.textContent = "思考强度";
-    await ensureModelsLoaded(provider);
+    await ensureModelsLoaded(provider, { profileId });
+    if (version !== pickerVersion) return;
     const modelId = isChat ? state.activeThread?.model : state.newModel;
-    const entry = findModelEntry(provider, modelId);
+    const entry = findModelEntry(provider, modelId, profileId);
     const efforts = Array.isArray(entry?.supportedReasoningEfforts) && entry.supportedReasoningEfforts.length
       ? entry.supportedReasoningEfforts
       : ["low", "medium", "high"];
@@ -5292,6 +5510,7 @@ async function openPickerSheet(mode) {
 }
 
 function closePickerSheet() {
+  pickerVersion++;
   $("pickerSheetBackdrop").hidden = true;
   state.pickerMode = "";
 }
@@ -5304,7 +5523,7 @@ async function applyPickerValue(value) {
   if (mode.startsWith("new-")) {
     if (mode === "new-model") {
       state.newModel = value;
-      const entry = findModelEntry(state.newProvider, value);
+      const entry = findModelEntry(state.newProvider, value, activeProfile(state.newProvider, null));
       const effs = Array.isArray(entry?.supportedReasoningEfforts) ? entry.supportedReasoningEfforts : [];
       if (effs.length && !effs.includes(state.newEffort)) {
         state.newEffort = entry.defaultReasoningEffort || effs[0];
@@ -5352,7 +5571,7 @@ async function applyPickerValue(value) {
 
 function applyLoadedThreadData(threadId, data, { forceScroll = false } = {}) {
   if (!data || threadId !== state.activeThreadId) return;
-  const threadObj = data.thread || data;
+  const threadObj = { ...(data.thread || data) };
   const turns = Array.isArray(threadObj?.turns) ? threadObj.turns : [];
   const lastTurn = turns.length ? turns[turns.length - 1] : null;
   const hasExplicitLiveFlag = typeof threadObj?.live === "boolean";
@@ -5418,6 +5637,8 @@ function applyLoadedThreadData(threadId, data, { forceScroll = false } = {}) {
     state.retiringLiveText = false;
     state.retiringLiveThought = false;
   }
+  chatHistory.sync(turns, data.nextCursor);
+  updateHistoryControl();
   state.activeThread = threadObj;
   state.loadingThreadId = "";
   if (typeof data.activityCursor === "string" && data.activityCursor) {
@@ -5448,8 +5669,82 @@ function applyLoadedThreadData(threadId, data, { forceScroll = false } = {}) {
 }
 
 /* 页面切换 */
+// Draft files stay in this page only. A response for A never clears the
+// editor or revokes object URLs belonging to B, even on a quick A-B-A switch.
+const chatDrafts = new Map();
+const heldDrafts = new Map();
+const chatSends = new Set();
+function currentDraft() {
+  return { text: $("promptInput")?.value || "", attachments: state.chatAttachments.slice() };
+}
+
+function showDraft(draft) {
+  const input = $("promptInput");
+  input.value = draft?.text || "";
+  state.chatAttachments = draft?.attachments || [];
+  resizeTextarea(input);
+  renderAttachStrip("chat");
+}
+
+function updateDraftRecovery(threadId) {
+  const button = $("recoverChatDraft");
+  if (button) button.hidden = !heldDrafts.get(threadId)?.length;
+}
+
+function switchDraft(threadId) {
+  const previous = state.activeThreadId;
+  if (previous === threadId) return;
+  const draft = currentDraft();
+  if (previous && (draft.text || draft.attachments.length)) chatDrafts.set(previous, draft);
+  showDraft(chatDrafts.get(threadId));
+  chatDrafts.delete(threadId);
+  updateDraftRecovery(threadId);
+}
+
+function restoreUnsentDraft(threadId, draft, uncertain = false) {
+  const active = state.activeThreadId === threadId;
+  const editor = active ? currentDraft() : chatDrafts.get(threadId);
+  if (!uncertain && !editor?.text && !editor?.attachments.length) {
+    if (active) showDraft(draft);
+    else chatDrafts.set(threadId, draft);
+    return;
+  }
+  const list = heldDrafts.get(threadId) || [];
+  list.push(draft);
+  heldDrafts.set(threadId, list);
+  if (active) updateDraftRecovery(threadId);
+}
+
+function releaseDraft(draft) {
+  for (const item of draft.attachments) {
+    if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+  }
+}
+
+function selectView(threadId) {
+  tracePages.clear();
+  chatHistory = createHistory();
+  updateHistoryControl();
+  viewVersion++;
+  snapshotVersion++;
+  reloadActiveTimer.cancel();
+  if (state.activeThreadId) state.prefetchInFlight.delete(state.activeThreadId);
+  if (state.pickerMode?.startsWith("chat-")) closePickerSheet();
+  switchDraft(threadId);
+  state.activeThreadId = threadId;
+  state.streamingItemId = "";
+  state.streamingItemPhase = "";
+  state.activeThread = null;
+  state.queuedTurns = [];
+  state.threadReloadInFlight = "";
+  state.pendingReloadAfterFlight = false;
+  state.loadingThreadId = "";
+  state.lastThreadReloadAt = 0;
+  updateComposerButtons();
+}
+
 function showHomeView({ pushState = false } = {}) {
-  state.activeThreadId = "";
+  selectView("");
   state.loadingThreadId = "";
   state.activeThread = null;
   state.queuedTurns = [];
@@ -5471,13 +5766,13 @@ function showHomeView({ pushState = false } = {}) {
   $("homeView").hidden = false;
   renderThreadList();
   if (pushState) {
-    history.pushState({ view: "home" }, "", "/m");
+    history.pushState({ view: "home" }, "", connectionBase + "/m");
   }
 }
 
 async function openThread(threadId, { pushState = true, seedThread = null } = {}) {
   if (!threadId) return;
-  state.activeThreadId = threadId;
+  selectView(threadId);
   state.streamingText = "";
   state.streamingThought = "";
   state.streamingTurnId = "";
@@ -5500,14 +5795,14 @@ async function openThread(threadId, { pushState = true, seedThread = null } = {}
   $("chatView").hidden = false;
 
   if (pushState) {
-    history.pushState({ view: "chat", threadId }, "", `/m?thread=${encodeURIComponent(threadId)}`);
+    history.pushState({ view: "chat", threadId }, "", `${connectionBase}/m?thread=${encodeURIComponent(threadId)}`);
   }
 
   if (cached) {
     // 命中内存缓存：0ms 秒开历史对话，随后静默后台同步最新 turn
     state.loadingThreadId = "";
     clearLiveTurnBox();
-    applyLoadedThreadData(threadId, cached, { forceScroll: true });
+    applyLoadedThreadData(threadId, { ...cached, pendingRequests: undefined }, { forceScroll: true });
     renderLockConflictDock();
     void loadActiveThread(threadId, { forceScroll: false, silent: true });
     return;
@@ -5555,16 +5850,22 @@ async function loadActiveThread(threadId, { forceScroll = false, silent = false 
     state.pendingReloadAfterFlight = true;
     return;
   }
+  const view = viewVersion;
+  const version = snapshotVersion;
   const wasInitialLoad = state.loadingThreadId === threadId;
   state.threadReloadInFlight = threadId;
   state.pendingReloadAfterFlight = false;
   state.lastThreadReloadAt = Date.now();
   try {
     const data = await fetchThreadCompact(threadId);
-    if (threadId !== state.activeThreadId) return;
+    if (view !== viewVersion || threadId !== state.activeThreadId) return;
+    if (version !== snapshotVersion) {
+      state.pendingReloadAfterFlight = true;
+      return;
+    }
     applyLoadedThreadData(threadId, data, { forceScroll });
   } catch (err) {
-    if (threadId === state.activeThreadId) {
+    if (view === viewVersion && threadId === state.activeThreadId) {
       if (wasInitialLoad) {
         state.loadingThreadId = "";
         clearLiveTurnBox();
@@ -5590,11 +5891,11 @@ async function loadActiveThread(threadId, { forceScroll = false, silent = false 
       }
     }
   } finally {
-    if (state.threadReloadInFlight === threadId) {
+    if (view === viewVersion && state.threadReloadInFlight === threadId) {
       state.threadReloadInFlight = "";
       if (state.pendingReloadAfterFlight && state.activeThreadId === threadId) {
         state.pendingReloadAfterFlight = false;
-        scheduleActiveThreadReload(420, { force: false });
+        scheduleActiveThreadReload(version !== snapshotVersion ? 50 : 420, { force: version !== snapshotVersion });
       }
     }
   }
@@ -5603,7 +5904,6 @@ async function loadActiveThread(threadId, { forceScroll = false, silent = false 
 function scheduleActiveThreadReload(delayMs = 300, { force = false } = {}) {
   if (!state.activeThreadId) return;
   const targetId = state.activeThreadId;
-  clearTimeout(reloadActiveTimer);
   let wait = delayMs;
   if (!force) {
     // 活跃工具调用高频触发时合并节流，兼顾实时同步与隧道吞吐
@@ -5611,9 +5911,9 @@ function scheduleActiveThreadReload(delayMs = 300, { force = false } = {}) {
     const minInterval = 700;
     if (elapsed < minInterval) wait = Math.max(delayMs, minInterval - elapsed);
   }
-  reloadActiveTimer = setTimeout(() => {
+  reloadActiveTimer.schedule(wait, () => {
     void loadActiveThread(targetId, { silent: true });
-  }, wait);
+  });
 }
 
 function hydrateCachedThreads() {
@@ -5632,17 +5932,28 @@ function hydrateCachedThreads() {
   return false;
 }
 
-async function refreshThreads({ silent = false } = {}) {
-  try {
-    if (!state.profiles.length) {
-      void apiGet("/health").then((h) => {
-        if (h?.profiles) state.profiles = h.profiles.filter((p) => ALLOWED_PROVIDERS.has(p.provider));
-      }).catch(() => {});
+function refreshThreads({ silent = false } = {}) {
+  if (threadListRead) {
+    listReadPending = true;
+    return threadListRead;
+  }
+  threadListRead = readThreadList(silent).finally(() => {
+    threadListRead = null;
+    if (listReadPending) {
+      listReadPending = false;
+      scheduleRefreshThreads(120);
     }
+  });
+  return threadListRead;
+}
+
+async function readThreadList(silent) {
+  try {
+    if (!state.profiles.length) void refreshProfiles();
     const thData = await apiGet("/api/threads?limit=80");
     state.threads = (Array.isArray(thData.threads) ? thData.threads : [])
       .filter((t) => ALLOWED_PROVIDERS.has(t.provider));
-    syncRunningThreadsFromList(state.threads);
+    if (!listReadPending) syncRunningThreadsFromList(state.threads);
     try {
       localStorage.setItem(THREADS_CACHE_KEY, JSON.stringify(state.threads.slice(0, 60)));
     } catch {}
@@ -5650,7 +5961,7 @@ async function refreshThreads({ silent = false } = {}) {
     renderThreadList();
     if (state.activeThreadId) {
       const updatedSummary = state.threads.find((t) => t.id === state.activeThreadId);
-      if (updatedSummary && state.activeThread) {
+      if (!listReadPending && updatedSummary && state.activeThread?.id === updatedSummary.id) {
         const protectActiveLive = isThreadSendProtected(state.activeThreadId, { windowMs: 45_000 })
           || state.livePhaseByThread.has(state.activeThreadId);
         const confirmedIdle = Number(state.liveFalseStreakByThread.get(state.activeThreadId) || 0) >= 2;
@@ -5669,202 +5980,176 @@ async function refreshThreads({ silent = false } = {}) {
 }
 
 function scheduleRefreshThreads(delayMs = 450) {
-  clearTimeout(refreshListTimer);
-  refreshListTimer = setTimeout(() => {
+  refreshListTimer.schedule(delayMs, () => {
     void refreshThreads({ silent: true });
-  }, delayMs);
+  });
 }
 
 /* 发送指令 / 排队 / 中止 */
+function currentTurnId(thread) {
+  if (!thread) return "";
+  const last = thread.turns?.at(-1);
+  return (thread.id === state.activeThreadId && state.streamingTurnId) || (last?.status === "inProgress" ? last.id : "") || "";
+}
+
+function appendLocalMessage(threadId, entry) {
+  const stream = $("chatStream");
+  if (stream && entry && state.loadingThreadId !== threadId) {
+    stream.querySelector(":scope > .empty-state")?.remove();
+    stream.appendChild(parseStreamBlockElement(renderOptimisticBubbleHtml(entry)));
+    state.lastRenderedStreamKey = "";
+    state.lastRenderedStreamThreadId = threadId;
+    renderLiveTurn();
+  } else {
+    renderChatStream({ forceDom: true });
+  }
+  scrollChatToBottomIfAuto(true);
+}
+
 async function handleSendPrompt() {
   const input = $("promptInput");
-  const rawText = String(input?.value || "").trim();
+  const draft = currentDraft();
+  const rawText = draft.text.trim();
   const thread = state.activeThread;
-  const attachSnapshot = state.chatAttachments.slice();
-  if ((!rawText && !attachSnapshot.length) || !thread || state.sending) return;
+  if ((!rawText && !draft.attachments.length) || !thread || thread.id !== state.activeThreadId ||
+      state.loadingThreadId || chatSends.has(thread.id)) return;
 
-  state.sending = true;
-  state.sendingThreadId = thread.id;
-  updateComposerButtons();
+  const tid = thread.id;
+  const view = viewVersion;
   const running = isThreadRunning(thread);
-
+  const expectedTurnId = running ? currentTurnId(thread) : "";
   const opts = {
     model: thread.model || "",
     effort: thread.reasoningEffort || "",
     permissionMode: thread.permissionMode || "workspace",
   };
-
+  let detached = false;
+  let pending = null;
+  let submitted = false;
+  let text = "", images = [];
+  chatSends.add(tid);
+  updateComposerButtons();
   try {
-    const { images, extraText, savedFiles } = await uploadAndPrepareAttachments(thread.id, attachSnapshot);
+    const uploaded = await uploadAndPrepareAttachments(tid, draft.attachments);
+    if (view !== viewVersion || state.activeThread?.id !== tid ||
+        !sameDraft(draft, input.value, state.chatAttachments) ||
+        (expectedTurnId && currentTurnId(state.activeThread) !== expectedTurnId)) {
+      showToast("输入或会话已变化，本次未发送，请核对草稿");
+      return;
+    }
+    const { extraText, savedFiles } = uploaded;
+    images = uploaded.images;
     const baseText = rawText || (images.length && !extraText ? "请查看我上传的图片。" : "请查看我上传的附件。");
-    const text = `${baseText}${extraText}`.trim();
-    const optimisticMedia = [
-      ...images.map((img) => ({
-        kind: "image",
-        previewUrl: img.dataUrl,
-        downloadUrl: img.dataUrl,
-        name: img.name || "image.jpg",
-      })),
-      ...savedFiles
-        .map((sf) => buildMediaUrls(sf.path, thread.id, { name: sf.name, sizeLabel: sf.sizeLabel }))
-        .filter(Boolean),
+    text = (baseText + extraText).trim();
+    const media = [
+      ...images.map(img => ({ kind: "image", previewUrl: img.dataUrl, downloadUrl: img.dataUrl, name: img.name || "image.jpg" })),
+      ...savedFiles.map(sf => buildMediaUrls(sf.path, tid, { name: sf.name, sizeLabel: sf.sizeLabel })).filter(Boolean),
     ];
-    const displayText = rawText;
 
-    if (running) {
-      // 运行中优先实时引导（steer: true），立即乐观上屏；若该智能体不支持实时引导则自动降级排队
-      const turns = Array.isArray(thread.turns) ? thread.turns : [];
-      const activeTurn = turns.length ? turns[turns.length - 1] : null;
-      input.value = "";
-      resizeTextarea(input);
-      clearAttachments("chat");
-      state.autoScroll = true;
-      const pendingEntry = addPendingUserMessage(thread.id, baseText, thread.turns, {
-        displayText: displayText || (optimisticMedia.length ? "" : baseText),
-        media: optimisticMedia,
-        isSteer: true,
-      });
-      const stream = $("chatStream");
-      if (stream && pendingEntry && state.loadingThreadId !== thread.id) {
-        stream.appendChild(parseStreamBlockElement(renderOptimisticBubbleHtml(pendingEntry)));
-        state.lastRenderedStreamKey = "";
-        renderLiveTurn();
-      }
-      scrollChatToBottomIfAuto(true);
-
-      try {
-        await apiPost("/api/turn", {
-          threadId: thread.id,
-          cwd: stripWinLongPrefix(thread.cwd),
-          text,
-          images,
-          steer: true,
-          expectedTurnId: activeTurn?.id || state.streamingTurnId || "",
-          ...opts,
-        });
-        showToast("已发送实时引导");
-        scheduleActiveThreadReload(650, { force: true });
-      } catch (steerErr) {
-        if (pendingEntry) removePendingUserMessage(thread.id, pendingEntry.id);
-        const errStatus = Number(steerErr?.status || 0);
-        const errMsg = String(steerErr?.message || "");
-        const canFallbackToQueue = (
-          errStatus === 400 || errStatus === 409 || errStatus === 422 || errStatus === 501
-          || /steer|实时引导|暂不支持|不支持引导|thread_busy|active writer|正在运行|占用/i.test(errMsg)
-        );
-        if (!canFallbackToQueue) {
-          input.value = rawText;
-          resizeTextarea(input);
-          renderChatStream({ forceDom: true });
-          scheduleActiveThreadReload(300, { force: true });
-          throw steerErr;
-        }
-        // 若不支持实时引导，自动降级加入队列，不丢消息
-        try {
-          const res = await apiPost("/api/thread/queue", {
-            threadId: thread.id,
-            text,
-            images,
-            ...opts,
-          });
-          if (Array.isArray(res?.queuedTurns)) {
-            state.queuedTurns = res.queuedTurns;
-            renderQueuedStrip();
-          }
-          renderChatStream({ forceDom: true });
-          showToast("暂不支持实时引导，已自动加入队列", 2600);
-        } catch {
-          input.value = rawText;
-          resizeTextarea(input);
-          renderChatStream({ forceDom: true });
-          throw steerErr;
-        }
-      }
-    } else {
-      // 乐观立即上屏：直接把用户消息气泡增量追加到 #chatStream 底部（零重排、不重解析旧 Markdown），再展示 3D 魔方处理状态
-      input.value = "";
-      resizeTextarea(input);
-      clearAttachments("chat");
-      state.autoScroll = true;
-      const pendingEntry = addPendingUserMessage(thread.id, baseText, thread.turns, {
-        displayText: displayText || (optimisticMedia.length ? "" : baseText),
-        media: optimisticMedia,
-      });
-      state.livePhaseByThread.set(thread.id, `${providerName(thread.provider)} 正在处理…`);
-      state.liveFalseStreakByThread.delete(thread.id);
-      state.liveStartedAtByThread.set(thread.id, Date.now());
-      trackRunningThread(thread.id, { provider: thread.provider, title: thread.name });
+    state.lockConflict = null;
+    renderLockConflictDock();
+    detached = true;
+    showDraft(null);
+    invalidateSnapshot(tid);
+    state.autoScroll = true;
+    pending = addPendingUserMessage(tid, baseText, thread.turns, {
+      displayText: rawText || (media.length ? "" : baseText), media, isSteer: running,
+    });
+    if (!running) {
+      state.livePhaseByThread.set(tid, `${providerName(thread.provider)} 正在处理…`);
+      state.liveFalseStreakByThread.delete(tid);
+      state.liveStartedAtByThread.set(tid, Date.now());
+      trackRunningThread(tid, { provider: thread.provider, title: thread.name });
       state.streamingText = "";
       state.streamingThought = "";
+      state.streamingTurnId = "";
       state.retiringLiveText = false;
       state.retiringLiveThought = false;
-      if (state.activeThread) state.activeThread.live = true;
+      state.activeThread.live = true;
       renderChatHeader();
-      const stream = $("chatStream");
-      if (stream && pendingEntry && state.loadingThreadId !== thread.id) {
-        const emptyNode = stream.querySelector(":scope > .empty-state");
-        if (emptyNode) emptyNode.remove();
-        const optHtml = renderOptimisticBubbleHtml(pendingEntry);
-        stream.appendChild(parseStreamBlockElement(optHtml));
-        state.lastRenderedStreamKey = "";
-        state.lastRenderedStreamThreadId = thread.id;
-        renderLiveTurn();
-      } else {
-        renderChatStream({ forceDom: true });
-      }
-      scrollChatToBottomIfAuto(true);
+    }
+    appendLocalMessage(tid, pending);
 
-      try {
-        state.lockConflict = null;
-        renderLockConflictDock();
-        await apiPost("/api/turn", {
-          threadId: thread.id,
-          cwd: stripWinLongPrefix(thread.cwd),
-          text,
-          images,
-          ...opts,
-        });
-        scheduleActiveThreadReload(650, { force: true });
-      } catch (sendErr) {
-        if (pendingEntry) removePendingUserMessage(thread.id, pendingEntry.id);
-        untrackRunningThread(thread.id);
-        clearLiveTrackingForThread(thread.id);
-        if (state.activeThread?.id === thread.id) state.activeThread.live = false;
-        input.value = rawText;
-        resizeTextarea(input);
-        renderChatHeader();
+    let result;
+    try {
+      result = await apiPost("/api/turn", {
+        threadId: tid, cwd: stripWinLongPrefix(thread.cwd), text, images, ...opts,
+        ...(running ? { steer: true, expectedTurnId, allowInterruptOnSteerFallback: false } : {}),
+      });
+      submitted = true;
+    } catch (error) {
+      if (!running || !canQueueAfterSteer(error)) throw error;
+      if (pending) removePendingUserMessage(tid, pending.id);
+      pending = null;
+      const version = snapshotVersion;
+      const res = await apiPost("/api/thread/queue", { threadId: tid, text, images, ...opts });
+      submitted = true;
+      if (tid === state.activeThreadId) {
+        const queued = res.items || res.queuedTurns;
+        if (version === snapshotVersion && Array.isArray(queued)) state.queuedTurns = queued;
+        renderQueuedStrip();
         renderChatStream({ forceDom: true });
-        const errMsg = String(sendErr?.message || "");
-        const isCodexLock = thread.provider === "codex" && (
-          Number(sendErr?.status) === 409
-          || /already has an active writer|active writer|会话锁|本地.*占用/i.test(errMsg)
-        );
-        if (isCodexLock) {
-          state.lockConflict = { threadId: thread.id, text, opts, message: errMsg };
-          renderLockConflictDock();
-          showToast("桌面端正在占用该会话，可点「分叉续写」或「交由桌面排队」", 3200);
-          return;
-        }
-        throw sendErr;
+        scheduleActiveThreadReload(180, { force: true });
       }
+      showToast("当前任务无法实时追加，已加入队列", 2600);
+      return;
+    }
+    if (pending && result.turn?.id) pending.turnId = result.turn.id;
+    const nextId = result.redirectedThreadId || result.thread?.id || result.threadId;
+    if (nextId && nextId !== tid) {
+      if (pending) removePendingUserMessage(tid, pending.id);
+      clearLiveTrackingForThread(tid);
+      untrackRunningThread(tid);
+      if (state.activeThreadId === tid && view === viewVersion) await openThread(nextId, { seedThread: result.thread });
+      scheduleRefreshThreads(100);
+    } else if (state.activeThreadId === tid) {
+      scheduleActiveThreadReload(450, { force: true });
+      if (running) showToast(result.steered ? "已发送实时引导" : "已提交后续指令");
     }
   } catch (err) {
-    showToast(`发送失败：${err.message}`, 3200);
-  } finally {
-    const finishedThreadId = state.sendingThreadId;
-    state.sending = false;
-    state.sendingThreadId = "";
-    updateComposerButtons();
-    if (finishedThreadId && finishedThreadId === state.activeThreadId) {
-      renderLiveTurn();
+    if (submitted) {
+      showToast("指令已提交，页面同步失败，请刷新会话");
+      scheduleRefreshThreads(100);
+      return;
     }
+    if (pending) removePendingUserMessage(tid, pending.id);
+    if (detached) restoreUnsentDraft(tid, draft, Boolean(err.uncertain));
+    const active = state.activeThreadId === tid;
+    if (detached && !running && !err.uncertain && !currentTurnId(thread)) {
+      untrackRunningThread(tid);
+      clearLiveTrackingForThread(tid);
+      if (active && state.activeThread) state.activeThread.live = false;
+    }
+    if (active) {
+      renderChatHeader();
+      renderChatStream({ forceDom: true });
+      scheduleActiveThreadReload(180, { force: true });
+    }
+    const locked = !err.uncertain && !running && thread.provider === "codex" && Number(err.status) === 409 &&
+      (["writer_conflict", "external_writer", "thread_busy", "active_turn"].includes(err.code) ||
+        /active writer|会话锁|本地.*占用/i.test(err.message || ""));
+    if (locked && active && sameDraft(draft, input.value, state.chatAttachments)) {
+      state.lockConflict = { threadId: tid, text, images, draft, opts, message: err.message };
+      renderLockConflictDock();
+      showToast("会话正被占用，可分叉续写或排队等待", 3200);
+    } else {
+      showToast(err.uncertain ? err.message : "发送失败：" + err.message, 3600);
+    }
+  } finally {
+    if (submitted) releaseDraft(draft);
+    chatSends.delete(tid);
+    updateComposerButtons();
+    if (state.activeThreadId === tid) renderLiveTurn();
   }
 }
 
 async function handleStopTurn() {
   const thread = state.activeThread;
-  if (!thread) return;
+  if (!thread || thread.id !== state.activeThreadId) return;
   const tid = thread.id;
+  const stoppingTurn = currentTurnId(thread);
+  const sameTurn = () => state.activeThreadId === tid && currentTurnId(state.activeThread) === stoppingTurn
+    && state.livePhaseByThread.get(tid) === "正在停止…";
   const stopBtn = $("stopBtn");
   if (stopBtn?.disabled) return;
   if (stopBtn) stopBtn.disabled = true;
@@ -5880,9 +6165,10 @@ async function handleStopTurn() {
   try {
     await apiPost("/api/interrupt", {
       threadId: tid,
-      turnId: state.streamingTurnId || "",
+      turnId: stoppingTurn,
     });
-    if (state.activeThreadId === tid) {
+    if (sameTurn()) {
+      invalidateSnapshot(tid);
       clearLiveTrackingForThread(tid);
       state.liveFalseStreakByThread.set(tid, 99);
       if (state.activeThread) state.activeThread.live = false;
@@ -5894,11 +6180,12 @@ async function handleStopTurn() {
     showToast("已停止当前任务");
     scheduleRefreshThreads(300);
   } catch (err) {
-    if (state.activeThreadId === tid) {
+    if (sameTurn()) {
       state.livePhaseByThread.set(tid, prevPhase);
       renderChatHeader();
       renderLiveTurn();
     }
+    if (state.activeThreadId === tid) scheduleActiveThreadReload(80, { force: true });
     showToast(`停止失败：${err.message}`, 3000);
   } finally {
     if (stopBtn) stopBtn.disabled = false;
@@ -5949,11 +6236,15 @@ function renderWsBaseChips() {
   }).join("");
 }
 
+let newTaskVersion = 0;
 async function openNewSheet() {
+  const version = ++newTaskVersion;
   $("createWsBox").hidden = true;
   $("newSheetBackdrop").hidden = false;
   renderRecentDirChips();
-  await ensureModelsLoaded(state.newProvider);
+  if (!state.profiles.length) await refreshProfiles();
+  if (version !== newTaskVersion) return;
+  await ensureModelsLoaded(state.newProvider, { profileId: activeProfile(state.newProvider, null) });
   renderNewControlChips();
   if (!state.workspacesInfo) {
     apiGet("/api/fs/workspaces").then((info) => {
@@ -5965,10 +6256,14 @@ async function openNewSheet() {
   } else {
     renderWsBaseChips();
   }
-  setTimeout(() => $("newPromptInput")?.focus(), 80);
+  setTimeout(() => {
+    if (version === newTaskVersion && !$("newSheetBackdrop").hidden) $("newPromptInput")?.focus();
+  }, 80);
 }
 
 function closeNewSheet() {
+  newTaskVersion++;
+  if (state.pickerMode?.startsWith("new-")) closePickerSheet();
   $("newSheetBackdrop").hidden = true;
 }
 
@@ -6005,6 +6300,9 @@ async function handleCreateWorkspace() {
 
 async function submitNewTask() {
   const btn = $("submitNewTaskBtn");
+  if (!btn || btn.disabled || $("newSheetBackdrop").hidden) return;
+  const version = newTaskVersion;
+  const view = viewVersion;
   const rawPrompt = String($("newPromptInput")?.value || "").trim();
   const cwd = String($("newCwdInput")?.value || "").trim();
   const attachSnapshot = state.newAttachments.slice();
@@ -6013,13 +6311,27 @@ async function submitNewTask() {
     return;
   }
   const provider = state.newProvider;
-  const matchedProfile = state.profiles.find((p) => p.provider === provider);
-  const profileId = matchedProfile?.id || (provider === "antigravity" ? "desktop" : "default");
+  const model = state.newModel;
+  const effort = state.newEffort;
+  const permission = state.newPermissionMode;
+  const draft = { text: rawPrompt, attachments: attachSnapshot };
+  const unchanged = () => version === newTaskVersion && view === viewVersion &&
+    provider === state.newProvider && !$("newSheetBackdrop").hidden &&
+    model === state.newModel && effort === state.newEffort && permission === state.newPermissionMode &&
+    cwd === $("newCwdInput").value.trim() &&
+    sameDraft(draft, $("newPromptInput").value.trim(), state.newAttachments);
 
   btn.disabled = true;
   btn.textContent = attachSnapshot.length ? "上传并启动中…" : "启动中…";
   try {
+    if (!state.profiles.length) await refreshProfiles();
+    const profileId = activeProfile(provider, null);
+    if (!profileId) throw new Error("未确认可用账号，请刷新后再试");
     const { images, extraText, savedFiles } = await uploadAndPrepareAttachments("", attachSnapshot);
+    if (!unchanged() || profileId !== activeProfile(provider, null)) {
+      showToast("任务内容或账号已变化，本次未启动，请核对后重试");
+      return;
+    }
     const basePrompt = rawPrompt || (images.length && !extraText ? "请查看我上传的图片。" : "请查看我上传的附件。");
     const prompt = `${basePrompt}${extraText}`.trim();
     const res = await apiPost("/api/thread/new", {
@@ -6028,10 +6340,15 @@ async function submitNewTask() {
       cwd,
       text: prompt,
       images,
-      model: state.newModel || "",
-      effort: state.newEffort || "",
-      permissionMode: state.newPermissionMode || "workspace",
+      model: model || "",
+      effort: effort || "",
+      permissionMode: permission || "workspace",
     });
+    if (!unchanged()) {
+      scheduleRefreshThreads(50);
+      showToast("已按提交时的内容启动，保留当前草稿");
+      return;
+    }
     const newThread = res?.thread || null;
     const newId = newThread?.id || res?.threadId || res?.id || "";
     $("newPromptInput").value = "";
@@ -6065,9 +6382,9 @@ async function submitNewTask() {
           profileId,
           cwd,
           name: prompt.slice(0, 42),
-          model: state.newModel || "",
-          reasoningEffort: state.newEffort || "",
-          permissionMode: state.newPermissionMode || "workspace",
+          model: model || "",
+          reasoningEffort: effort || "",
+          permissionMode: permission || "workspace",
           live: true,
           turns: [],
         },
@@ -6076,7 +6393,7 @@ async function submitNewTask() {
       showToast("任务已发起");
     }
   } catch (err) {
-    showToast(`发起失败：${err.message}`, 3500);
+    showToast(err.uncertain ? err.message : `发起失败：${err.message}`, 3500);
   } finally {
     btn.disabled = false;
     btn.textContent = "开始任务";
@@ -6524,8 +6841,8 @@ function dispatchSystemNotification(notice) {
   if (typeof Notification !== "undefined" && Notification.permission === "granted") {
     const opts = {
       body: payload.body,
-      icon: "/icon-192.png",
-      badge: "/icon-192.png",
+      icon: connectionBase + "/icon-192.png",
+      badge: connectionBase + "/icon-192.png",
       tag: notice.dedupeKey || payload.id,
       renotify: true,
       silent: !payload.sound,
@@ -7252,20 +7569,7 @@ function loadWeChatInboxEntry(itemId) {
 
 function resolveWxCapturedPreviewUrl(file, width = 720) {
   const raw = String(file?.previewUrl || "").trim();
-  const absPath = String(file?.path || "").trim();
-  if (absPath && raw.startsWith("/api/wechat/file?")) {
-    const m = raw.match(/[?&]batch=([^&]+)/);
-    const batch = m ? decodeURIComponent(m[1]) : "";
-    // 兼容旧版运行中守护进程 BATCH_ID_RE 仅放行 [0-9T_-] 的 400 限制，含十六进制字母时走 /api/thread/image
-    if (batch && !/^[0-9T_-]{10,36}$/.test(batch)) {
-      const tid = state.activeThreadId || state.threads?.[0]?.id || "";
-      if (tid) {
-        const wParam = width > 0 ? `&w=${encodeURIComponent(String(width))}` : "";
-        return `/api/thread/image?threadId=${encodeURIComponent(tid)}&path=${encodeURIComponent(absPath)}${wParam}`;
-      }
-    }
-  }
-  return raw;
+  return raw.startsWith("/api/") ? connectionBase + raw : raw;
 }
 
 function syncWxMediaFieldVisibility() {
@@ -7346,6 +7650,7 @@ function openWechatImportSheet({ preferredTarget = "" } = {}) {
   } else {
     state.wxTarget = state.activeThreadId ? "chat" : "new";
   }
+  state.wxTargetThread = state.wxTarget === "chat" ? state.activeThreadId : "";
   renderWxImportControls();
   $("wechatImportBackdrop").hidden = false;
   void syncWeChatInboxFromServer();
@@ -7402,7 +7707,7 @@ async function handleWxAddLocalFiles(fileList) {
             .replace(/\n{3,}/g, "\n\n")
             .trim();
         }
-        if (content.trim()) {
+        if (content.trim() && !textarea.value.trim() && state.wxAttachments.some(item => item.file === textDoc)) {
           textarea.value = content.trim().slice(0, 24_000);
           renderWxParseMeta();
           showToast(`已自动提取 ${textDoc.name} 文本`);
@@ -7461,7 +7766,9 @@ function finishWxProgressBar({ ok = true, label = "" } = {}) {
   }, ok ? 1400 : 2800);
 }
 
-function applyWeChatCaptureResult(res, { recovered = false } = {}) {
+let wxCaptureRequestId = "";
+
+function applyWeChatCaptureResult(res, { recovered = false, initialDraft } = {}) {
   if (res?.config) state.wxConfig = { ...state.wxConfig, ...res.config };
   if (Array.isArray(res?.items)) state.wxInboxItems = res.items;
   renderWxConfigUi();
@@ -7469,11 +7776,17 @@ function applyWeChatCaptureResult(res, { recovered = false } = {}) {
 
   const incomingText = String(res?.text || "").trim();
   const textarea = $("wxRawTextInput");
-  if (incomingText && textarea) {
-    textarea.value = incomingText;
-  }
   const incomingFiles = Array.isArray(res?.files) ? res.files : [];
   if (incomingText || incomingFiles.length) {
+    if (initialDraft && (initialDraft.text !== textarea?.value ||
+        initialDraft.files.length !== state.wxCapturedFiles.length ||
+        initialDraft.files.some((file, index) => file !== state.wxCapturedFiles[index]))) {
+      finishWxProgressBar({ ok: true, label: "已保存在抓取记录中" });
+      setWxCaptureStatus("已保留你刚编辑的内容。点下方记录可载入新批次。", "ok");
+      return;
+    }
+    if (textarea) textarea.value = incomingText;
+    state.wxPendingAckId = "";
     state.wxCapturedFiles = incomingFiles.slice(0, 10);
   }
   renderWxCapturedFiles();
@@ -7509,6 +7822,9 @@ function applyWeChatCaptureResult(res, { recovered = false } = {}) {
 }
 
 async function triggerPcWeChatCapture() {
+  if (wxCaptureRequestId) return;
+  wxCaptureRequestId = createId();
+  const initialDraft = { text: $("wxRawTextInput")?.value, files: [...state.wxCapturedFiles] };
   const trBtn = $("wxCaptureTransferBtn");
   const origTrLabel = trBtn?.textContent || "一键抓取「文件传输助手」最新记录";
   if (trBtn) {
@@ -7517,11 +7833,8 @@ async function triggerPcWeChatCapture() {
   }
   startWxProgressBar("正在连接电脑并唤起微信…");
   setWxCaptureStatus("");
-  const baselineTop = state.wxInboxItems?.[0] || null;
-  const baselineId = String(baselineTop?.id || "");
-  const baselineCreatedAtMs = Number(baselineTop?.createdAtMs || 0);
-  const startedAt = Date.now();
   const payload = {
+    captureRequestId: wxCaptureRequestId,
     mode: "transfer",
     captureScreenshots: state.wxConfig?.captureScreenshots !== false,
   };
@@ -7531,21 +7844,13 @@ async function triggerPcWeChatCapture() {
       res = await apiPost("/api/wechat/capture", payload);
     } catch (firstErr) {
       if (!isWeChatCaptureNetworkError(firstErr)) throw firstErr;
-      if (Date.now() - startedAt < 4_000) {
-        renderWxProgressBar(18, "网络短暂波动，正在自动重连电脑…", { monotonic: true });
-        await new Promise((r) => setTimeout(r, 1500));
-        try {
-          res = await apiPost("/api/wechat/capture", payload);
-        } catch (retryErr) {
-          if (!isWeChatCaptureNetworkError(retryErr)) throw retryErr;
-        }
-      }
+      // A broken response does not tell us whether desktop capture started.
+      // Never activate the desktop twice. Look up only this exact request.
       if (!res) {
         renderWxProgressBar(Math.max(wxCurrentProgressPct, 58), "公网抖动，正在自动回查电脑抓取结果…", { monotonic: true });
-        setWxCaptureStatus("公网连接短暂抖动，电脑端仍在后台采集，正在自动回查结果…", "warn");
+        setWxCaptureStatus("连接中断，正在核对本次抓取结果…", "warn");
         const recovered = await recoverWeChatCaptureResult({
-          baselineId,
-          baselineCreatedAtMs,
+          captureRequestId: payload.captureRequestId,
           fetchInbox: () => apiGet("/api/wechat/inbox"),
           maxWaitMs: 55_000,
           intervalMs: 2_000,
@@ -7554,7 +7859,7 @@ async function triggerPcWeChatCapture() {
           },
         });
         if (recovered.recovered && recovered.res) {
-          applyWeChatCaptureResult(recovered.res, { recovered: true });
+          applyWeChatCaptureResult(recovered.res, { recovered: true, initialDraft });
           return;
         }
         if (recovered.lastInbox) {
@@ -7568,17 +7873,21 @@ async function triggerPcWeChatCapture() {
         });
       }
     }
-    applyWeChatCaptureResult(res, { recovered: false });
+    if (res?.captureRequestId && res.captureRequestId !== payload.captureRequestId) {
+      throw new Error("批次不匹配，已保留原内容，请核对抓取记录");
+    }
+    applyWeChatCaptureResult(res, { recovered: false, initialDraft });
   } catch (err) {
     finishWxProgressBar({ ok: false, label: err?.isRecoveredTimeout ? "等待回查超时" : "抓取失败" });
     if (Number(err?.status) === 404) {
-      setWxCaptureStatus("电脑端守护服务尚未加载微信采集接口，重启服务（install-daemon.bat -Restart）后生效。", "warn");
+      setWxCaptureStatus("电脑端暂未提供微信采集接口，请检查电脑端版本。", "warn");
     } else if (err?.isRecoveredTimeout) {
       setWxCaptureStatus(err.message, "warn");
     } else {
       setWxCaptureStatus(`采集失败：${err.message}`, "warn");
     }
   } finally {
+    wxCaptureRequestId = "";
     if (trBtn) {
       trBtn.disabled = false;
       trBtn.textContent = origTrLabel;
@@ -7609,6 +7918,14 @@ async function applyWeChatImport({ autoSend = true } = {}) {
     return;
   }
   const target = (state.wxTarget === "chat" && state.activeThreadId) ? "chat" : "new";
+  if (state.wxTarget === "chat" && (!state.activeThreadId || state.wxTargetThread !== state.activeThreadId)) {
+    showToast("会话已变化，请重新选择导入目标");
+    return;
+  }
+  if (!fitsShare(getAttachList(target), state.wxAttachments)) {
+    showToast("合并后超过 10 个附件或 60 MB，请先删减，已保留全部草稿", 3200);
+    return;
+  }
   const ackId = String(state.wxPendingAckId || "").trim();
   if (ackId) {
     state.wxPendingAckId = "";
@@ -7654,92 +7971,38 @@ async function applyWeChatImport({ autoSend = true } = {}) {
   }
 }
 
-function decodeBase64ToBytes(b64) {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i += 1) {
-    out[i] = bin.charCodeAt(i);
-  }
-  return out;
+let shareImports = Promise.resolve();
+function consumeNativeSharedPayload() {
+  const view = viewVersion;
+  shareImports = shareImports.then(() => importShare(view)).catch(() => {
+    showToast("读取系统分享失败，请重试");
+  });
+  return shareImports;
 }
 
-async function consumeNativeSharedPayload() {
-  if (!window.HarmonyBridge || typeof window.HarmonyBridge.consumePendingShare !== "function") return;
-  let rawJson = "";
-  try {
-    rawJson = String(window.HarmonyBridge.consumePendingShare() || "").trim();
-  } catch {
-    return;
-  }
+async function importShare(view) {
+  const bridge = window.HarmonyBridge;
+  if (!bridge || typeof bridge.consumePendingShare !== "function") return;
+  const rawJson = String(bridge.consumePendingShare() || "").trim();
   if (!rawJson) return;
-  let payload;
-  try {
-    payload = JSON.parse(rawJson);
-  } catch {
+  const { text, files, skipped } = await unpackShare(bridge, JSON.parse(rawJson), state.wxAttachments);
+  if (!text && !files.length) {
+    if (skipped) showToast(`${skipped} 个文件未能读取或超出限制，请重新分享`, 3200);
     return;
   }
-  const sharedText = [payload?.title, payload?.text].filter((s) => typeof s === "string" && s.trim()).join("\n").trim();
-  const sharedFilesMeta = Array.isArray(payload?.files) ? payload.files : [];
-  const reconstructed = [];
-  const tokensToRelease = [];
-  const canReadChunk = typeof window.HarmonyBridge.readSharedFileChunk === "function";
-  const CHUNK_BYTES = 512 * 1024;
-
-  for (const fm of sharedFilesMeta.slice(0, 10)) {
-    const token = String(fm?.token || "").trim();
-    if (!token) continue;
-    tokensToRelease.push(token);
-    if (!canReadChunk) continue;
-    const totalSize = Number(fm?.size || 0);
-    if (totalSize <= 0 || totalSize > 40 * 1024 * 1024) {
-      showToast(`${fm?.name || "文件"} 超过 40 MB，已跳过`, 2800);
-      continue;
-    }
-    const parts = [];
-    let offset = 0;
-    let failed = false;
-    while (offset < totalSize) {
-      const len = Math.min(CHUNK_BYTES, totalSize - offset);
-      try {
-        const b64 = String(window.HarmonyBridge.readSharedFileChunk(token, offset, len) || "");
-        if (!b64) {
-          failed = true;
-          break;
-        }
-        parts.push(decodeBase64ToBytes(b64));
-        offset += len;
-      } catch {
-        failed = true;
-        break;
-      }
-    }
-    if (!failed && parts.length) {
-      reconstructed.push(new File(parts, fm?.name || "wechat-shared-file", {
-        type: fm?.mime || "application/octet-stream",
-      }));
-    }
-  }
-  if (tokensToRelease.length && typeof window.HarmonyBridge.releaseSharedFiles === "function") {
-    try {
-      window.HarmonyBridge.releaseSharedFiles(JSON.stringify(tokensToRelease));
-    } catch {}
-  }
-
-  if (!sharedText && !reconstructed.length) return;
   const textarea = $("wxRawTextInput");
-  if (sharedText && textarea) {
-    const prev = textarea.value.trim();
-    textarea.value = prev ? `${prev}\n\n${sharedText}` : sharedText;
-  }
-  if (reconstructed.length) {
-    await handleWxAddLocalFiles(reconstructed);
+  if (text && textarea) textarea.value = [textarea.value.trim(), text].filter(Boolean).join("\n\n");
+  if (files.length) {
+    await handleWxAddLocalFiles(files);
     syncWxMediaFieldVisibility();
   }
-  openWechatImportSheet();
-  const summary = [];
-  if (reconstructed.length) summary.push(`${reconstructed.length} 个文件`);
-  if (sharedText) summary.push("文本内容");
-  showToast(`已接收系统分享的${summary.join("与")}`, 2600);
+  const accepted = files.filter(file => state.wxAttachments.some(item => item.file === file)).length;
+  const lost = skipped + files.length - accepted;
+  openWechatImportSheet({ preferredTarget: view === viewVersion ? "" : "new" });
+  const summary = [accepted ? `${accepted} 个文件` : "", text ? "文本内容" : ""].filter(Boolean);
+  const ok = summary.length ? `已接收${summary.join("与")}` : "";
+  const failed = lost ? `${lost} 个文件未接收，请重新分享` : "";
+  showToast([ok, failed].filter(Boolean).join("，"), 3200);
 }
 
 let activityPollTimer = null;
@@ -7761,9 +8024,10 @@ function startLiveActivityPolling() {
         const hasQueued = (state.queuedTurns || []).length > 0;
         const shouldPoll = wasRunning || hasPending || hasQueued || !state.sseConnected || (activityPollTick % 4 === 0);
         if (shouldPoll) {
+          const version = snapshotVersion;
           const cursorQs = state.activityCursor ? `&cursor=${encodeURIComponent(state.activityCursor)}` : "";
           const act = await apiGet(`/api/thread/activity?id=${encodeURIComponent(targetId)}${cursorQs}`).catch(() => null);
-          if (act && state.activeThreadId === targetId) {
+          if (act && version === snapshotVersion && state.activeThreadId === targetId) {
             const prevLive = Boolean(state.activeThread?.live);
             if (act.cursor) state.activityCursor = act.cursor;
             if (Array.isArray(act.queuedTurns)) {
@@ -7902,9 +8166,11 @@ function startLiveActivityPolling() {
 /* SSE 实时流监听 */
 function bindSseEvents(listen) {
   listen("ready", (ev) => {
+    recoverPendingCommands();
     try {
       const data = JSON.parse(ev.data || "{}");
       if (Array.isArray(data.pendingRequests)) {
+        if (!state.loadingThreadId) invalidateSnapshot(state.activeThreadId);
         state.pendingRequests = data.pendingRequests;
         // 首次连接或重连快照里已存在的待审批项仅记录去重键，避免刚打开 App 重复弹窗
         for (const r of data.pendingRequests) {
@@ -7975,7 +8241,7 @@ function bindSseEvents(listen) {
   listen("wechat_capture_progress", (ev) => {
     try {
       const prog = JSON.parse(ev.data || "{}");
-      if (prog?.active) {
+      if (wxCaptureRequestId && (!prog.captureRequestId || prog.captureRequestId === wxCaptureRequestId) && prog?.active) {
         renderWxProgressBar(prog.pct, prog.label || "正在抓取…", { error: false, monotonic: true });
       }
     } catch {}
@@ -8016,11 +8282,22 @@ function bindSseEvents(listen) {
     } catch {}
   });
 
+  listen("profiles_updated", () => {
+    profileReads.clear();
+    state.modelsByProvider.clear();
+    state.modelsFetchedAt.clear();
+    void refreshProfiles().then(() => {
+      void refreshQuotas();
+      if (state.activeThreadId) scheduleActiveThreadReload(120, { force: true });
+    });
+  });
+
   listen("thread_prefs_updated", (ev) => {
     try {
       const { threadId, prefs } = JSON.parse(ev.data || "{}");
+      invalidateSnapshot(threadId);
       if (state.activeThread?.id === threadId && prefs) {
-        if (prefs.model) state.activeThread.model = prefs.model;
+        if (prefs.model !== undefined) state.activeThread.model = prefs.model;
         if (prefs.reasoningEffort !== undefined) state.activeThread.reasoningEffort = prefs.reasoningEffort;
         if (prefs.permissionMode) state.activeThread.permissionMode = prefs.permissionMode;
         renderChatControlChips();
@@ -8032,9 +8309,8 @@ function bindSseEvents(listen) {
     try {
       const { request } = JSON.parse(ev.data || "{}");
       if (!request?.id) return;
-      if (!state.pendingRequests.some((r) => r.id === request.id)) {
-        state.pendingRequests.push(request);
-      }
+      invalidateSnapshot(request.threadId);
+      state.pendingRequests = [...state.pendingRequests.filter((r) => r.id !== request.id), request];
       renderThreadList();
       if (request.threadId === state.activeThreadId) {
         renderApprovalDock();
@@ -8048,8 +8324,9 @@ function bindSseEvents(listen) {
 
   listen("server_request_resolved", (ev) => {
     try {
-      const { requestId } = JSON.parse(ev.data || "{}");
-      state.pendingRequests = state.pendingRequests.filter((r) => r.id !== requestId);
+      const { requestId, requestVersion, threadId } = JSON.parse(ev.data || "{}");
+      invalidateSnapshot(threadId);
+      state.pendingRequests = state.pendingRequests.filter((r) => r.id !== requestId || (requestVersion && r.requestVersion !== requestVersion));
       renderThreadList();
       renderApprovalDock();
       renderChatHeader();
@@ -8059,15 +8336,17 @@ function bindSseEvents(listen) {
   listen("queued_turn_event", (ev) => {
     try {
       const data = JSON.parse(ev.data || "{}");
+      invalidateSnapshot(data.threadId);
       if (data.threadId === state.activeThreadId && Array.isArray(data.queuedTurns)) {
         const prevQueue = Array.isArray(state.queuedTurns) ? state.queuedTurns : [];
         const nextIds = new Set(data.queuedTurns.map((q) => q?.id).filter(Boolean));
         state.queuedTurns = data.queuedTurns;
         renderQueuedStrip();
         if (data.eventType === "started") {
-          const promoted = prevQueue.find((q) => (q?.id ? !nextIds.has(q.id) : true) && String(q?.text || "").trim());
+          const promoted = prevQueue.find(q => (!data.entry?.id || q?.id === data.entry.id)
+            && (q?.id ? !nextIds.has(q.id) : true) && String(q?.text || "").trim());
           if (promoted) {
-            addPendingUserMessage(data.threadId, promoted.text, state.activeThread?.turns || []);
+            addPendingUserMessage(data.threadId, promoted.text, state.activeThread?.turns || [], { queueId: promoted.id });
             if (state.activeThread) state.activeThread.live = true;
             state.livePhaseByThread.set(data.threadId, `${providerName(state.activeThread?.provider)} 正在处理…`);
             renderChatStream({ forceDom: true });
@@ -8105,6 +8384,9 @@ function bindSseEvents(listen) {
 
     const isActive = tid === state.activeThreadId;
     const pName = providerName(evt.provider);
+    const started = evt.method === "turn/started" || evt.type === "turn_started";
+    const completed = evt.method === "turn/completed" || evt.type === "turn_completed";
+    if (started || completed) invalidateSnapshot(tid);
 
     if (evt.type === "codex_notification") {
       const { method, params } = evt;
@@ -8117,6 +8399,8 @@ function bindSseEvents(listen) {
           state.streamingText = "";
           state.streamingThought = "";
           state.streamingTurnId = params?.turn?.id || "";
+          state.streamingItemId = "";
+          state.streamingItemPhase = "";
           state.retiringLiveText = false;
           state.retiringLiveThought = false;
           if (state.activeThread) state.activeThread.live = true;
@@ -8126,6 +8410,12 @@ function bindSseEvents(listen) {
         renderThreadList();
       } else if (method === "item/started") {
         const it = params?.item || {};
+        if (isActive && it.type === "agentMessage") {
+          if (!it.id || it.id !== state.streamingItemId) state.streamingText = "";
+          state.streamingItemId = it.id || "";
+          state.streamingItemPhase = it.phase || "";
+          state.retiringLiveText = false;
+        }
         if (it.type === "plan" || isPlanToolName(it.tool || it.name || it.toolName)) {
           if (updateLivePlanForThread(tid, it.arguments ?? it.steps ?? it.plan ?? it.entries ?? it.input, state.streamingTurnId)) {
             if (isActive) renderTaskPlanDock();
@@ -8133,6 +8423,7 @@ function bindSseEvents(listen) {
         }
         const desc = it.type === "commandExecution"
           ? `执行命令 · ${summarizeCommand(it.command)}`
+          : it.type === "agentMessage" ? "Codex 回复中…"
           : (it.type === "reasoning" ? "Codex 思考中…" : "Codex 执行工具…");
         state.livePhaseByThread.set(tid, desc);
         if (isActive) {
@@ -8149,10 +8440,13 @@ function bindSseEvents(listen) {
       } else if (method === "item/agentMessage/delta" || method === "codex/event/agent_message_content_delta") {
         state.livePhaseByThread.set(tid, "Codex 回复中…");
         if (isActive) {
-          if (state.retiringLiveText) {
+          const itemId = params?.itemId || params?.msg?.item_id || "";
+          if (state.retiringLiveText || (itemId && state.streamingItemId && itemId !== state.streamingItemId)) {
             state.streamingText = "";
+            state.streamingItemPhase = "";
             state.retiringLiveText = false;
           }
+          if (itemId) state.streamingItemId = itemId;
           state.streamingText += String(params?.delta || params?.msg?.delta || "");
           scheduleLiveTurnRender(48);
         }
@@ -8181,6 +8475,14 @@ function bindSseEvents(listen) {
           });
         }
       } else if (method === "item/completed") {
+        if (isActive && params?.item?.type === "agentMessage") {
+          const item = params.item;
+          if (!state.streamingItemId || !item.id || item.id === state.streamingItemId) {
+            state.streamingText = item.text || state.streamingText;
+            state.streamingItemPhase = item.phase || state.streamingItemPhase;
+            state.retiringLiveText = true;
+          }
+        }
         if (isActive) scheduleActiveThreadReload(420, { force: false });
       } else if (method === "turn/completed") {
         untrackRunningThread(tid);
@@ -8298,6 +8600,9 @@ function bindSseEvents(listen) {
 
 /* 事件绑定 */
 function bindEvents() {
+  $("chatStream")?.addEventListener("toggle", (e) => {
+    if (e.target.open && e.target.dataset.traceKey) void loadTracePage(e.target);
+  }, true);
   document.querySelector(".filter-bar")?.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-filter]");
     if (!btn) return;
@@ -8332,7 +8637,7 @@ function bindEvents() {
       history.back();
     } else {
       showHomeView({ pushState: false });
-      history.replaceState({ view: "home" }, "", "/m");
+      history.replaceState({ view: "home" }, "", connectionBase + "/m");
     }
   });
 
@@ -8345,6 +8650,7 @@ function bindEvents() {
     }
   });
 
+  $("earlierMessages")?.addEventListener("click", loadEarlierMessages);
   $("chatScroll")?.addEventListener("scroll", (e) => {
     const el = e.currentTarget;
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -8396,6 +8702,11 @@ function bindEvents() {
           showToast("代码已复制");
         })
         .catch(() => showToast("复制失败"));
+      return;
+    }
+    const stepBtn = e.target.closest("[data-load-steps]");
+    if (stepBtn) {
+      void loadTracePage(stepBtn.closest("[data-trace-key]"), true);
       return;
     }
     const toggleTableBtn = e.target.closest("[data-toggle-table-view]");
@@ -8705,73 +9016,101 @@ function bindEvents() {
     removeAttachment(rmBtn.dataset.attachTarget || "chat", rmBtn.dataset.removeAttach || "");
   });
 
+  $("recoverChatDraft")?.addEventListener("click", () => {
+    const threadId = state.activeThreadId;
+    const list = heldDrafts.get(threadId);
+    if (!list?.length) return;
+    if ($("promptInput").value || state.chatAttachments.length) {
+      showToast("请先处理当前输入的内容");
+      return;
+    }
+    showDraft(list.shift());
+    if (!list.length) heldDrafts.delete(threadId);
+    updateDraftRecovery(threadId);
+    showToast("已恢复草稿，请核对会话，避免重复发送");
+  });
+
   $("lockConflictDock")?.addEventListener("click", async (e) => {
     const btn = e.target.closest("[data-lock-action]");
     if (!btn || !state.lockConflict) return;
     const action = btn.dataset.lockAction;
-    const conflict = { ...state.lockConflict };
+    const conflict = state.lockConflict;
+    const tid = conflict.threadId;
     if (action === "dismiss") {
       state.lockConflict = null;
       renderLockConflictDock();
       return;
     }
+    if (chatSends.has(tid) || tid !== state.activeThreadId) return;
+    const original = state.activeThread;
+    const view = viewVersion;
+    const unchanged = () => view === viewVersion && tid === state.activeThreadId &&
+      sameDraft(conflict.draft, $("promptInput").value, state.chatAttachments);
+    if (!unchanged()) {
+      state.lockConflict = null;
+      renderLockConflictDock();
+      showToast("草稿已改动，请重新发送");
+      return;
+    }
+    const finish = () => {
+      if (state.lockConflict === conflict) state.lockConflict = null;
+      if (unchanged()) {
+        showDraft(null);
+        releaseDraft(conflict.draft);
+      } else if (tid !== state.activeThreadId) {
+        const saved = chatDrafts.get(tid);
+        if (saved && sameDraft(conflict.draft, saved.text, saved.attachments)) {
+          chatDrafts.delete(tid);
+          releaseDraft(conflict.draft);
+        }
+      }
+      renderLockConflictDock();
+    };
     btn.disabled = true;
+    chatSends.add(tid);
+    updateComposerButtons();
     try {
+      const payload = { text: conflict.text, images: conflict.images, ...conflict.opts };
       if (action === "queue") {
-        const res = await apiPost("/api/thread/queue", {
-          threadId: conflict.threadId,
-          text: conflict.text,
-          ...conflict.opts,
-          preferNative: true,
-        });
-        state.lockConflict = null;
-        renderLockConflictDock();
-        const input = $("promptInput");
-        if (input && input.value.trim() === conflict.text.trim()) {
-          input.value = "";
-          resizeTextarea(input);
-          updateComposerButtons();
-        }
-        if (Array.isArray(res?.items)) {
-          state.queuedTurns = res.items;
+        const version = snapshotVersion;
+        const res = await apiPost("/api/thread/queue", { threadId: tid, ...payload, preferNative: true });
+        finish();
+        if (state.activeThreadId === tid) {
+          if (version === snapshotVersion && Array.isArray(res?.items)) state.queuedTurns = res.items;
           renderQueuedStrip();
+          scheduleActiveThreadReload(250);
         }
-        showToast(res?.native ? "已发到 Codex 桌面端排队执行" : "已加入控制端等待队列，解锁后自动发送", 3000);
-        scheduleActiveThreadReload(500);
+        showToast(res?.native ? "已发送到桌面端排队" : "已加入控制端等待队列", 3000);
       } else if (action === "fork") {
-        const res = await apiPost("/api/thread/fork", {
-          threadId: conflict.threadId,
-          model: conflict.opts.model || "",
-          effort: conflict.opts.effort || "",
+        const fork = await apiPost("/api/thread/fork", {
+          threadId: tid, model: conflict.opts.model || "", effort: conflict.opts.effort || "",
         });
-        const newThread = res?.thread || null;
-        const newId = newThread?.id || res?.threadId || "";
-        if (!newId) throw new Error("未能创建分叉会话");
-        state.lockConflict = null;
-        renderLockConflictDock();
-        const input = $("promptInput");
-        if (input) {
-          input.value = "";
-          resizeTextarea(input);
-          updateComposerButtons();
+        const forkId = fork.thread?.id || fork.threadId;
+        if (!forkId) throw new Error("未能创建分叉会话");
+        if (payload.images?.some(img => img.uploadRef)) {
+          // References are valid only in the original thread.
+          const originals = conflict.draft.attachments.filter(item => item.isImage);
+          payload.images = (await uploadAndPrepareAttachments(forkId, originals)).images;
         }
-        const forkBaseTurns = Array.isArray(newThread?.turns) ? newThread.turns : (state.activeThread?.turns || []);
-        addPendingUserMessage(newId, conflict.text, forkBaseTurns);
-        state.livePhaseByThread.set(newId, "Codex 正在处理…");
-        void refreshThreads();
-        await openThread(newId, { seedThread: newThread || { ...(state.activeThread || {}), id: newId, live: true, turns: forkBaseTurns } });
-        await apiPost("/api/turn", {
-          threadId: newId,
-          cwd: stripWinLongPrefix(newThread?.cwd || state.activeThread?.cwd || ""),
-          text: conflict.text,
-          ...conflict.opts,
-        });
-        scheduleActiveThreadReload(600, { force: true });
-        showToast("已完整保留上下文并在新会话继续执行");
+        const res = await apiPost("/api/turn", { threadId: forkId, ...payload, cwd: stripWinLongPrefix(fork.thread?.cwd || original?.cwd || "") });
+        const newId = res.redirectedThreadId || res.thread?.id || res.threadId || forkId;
+        const navigate = unchanged();
+        finish();
+        scheduleRefreshThreads(100);
+        if (navigate) await openThread(newId, { seedThread: res.thread || { ...fork.thread, id: newId } });
+        showToast("已在分叉会话中提交指令");
       }
     } catch (err) {
-      showToast(`操作失败：${err.message}`, 3500);
+      if (err.uncertain && state.lockConflict === conflict) {
+        state.lockConflict = null;
+        renderLockConflictDock();
+        scheduleRefreshThreads(100);
+      }
+      showToast(err.uncertain ? err.message : "操作失败：" + err.message, 3500);
+    } finally {
+      chatSends.delete(tid);
       btn.disabled = false;
+      updateComposerButtons();
     }
   });
 
@@ -8794,17 +9133,33 @@ function bindEvents() {
   });
 
   $("queuedStrip")?.addEventListener("click", async (e) => {
-    const btn = e.target.closest("[data-cancel-queue]");
-    if (!btn || !state.activeThreadId) return;
+    const btn = e.target.closest("[data-cancel-queue], [data-review-queue]");
+    if (!btn || btn.disabled || !state.activeThreadId) return;
+    const threadId = state.activeThreadId;
+    const reviewId = btn.closest("[data-review-id]")?.dataset.reviewId;
+    const resume = Boolean(btn.dataset.reviewQueue);
+    const id = btn.dataset.reviewQueue || btn.dataset.cancelQueue;
+    if (resume && !state.queuedTurns.some(q => q.id === id && q.needsReview && q.reviewId === reviewId)) return;
+    const view = viewVersion, revision = snapshotVersion;
+    const current = () => view === viewVersion && threadId === state.activeThreadId;
+    btn.disabled = true;
     try {
-      await apiPost("/api/thread/queue/cancel", {
-        threadId: state.activeThreadId,
-        id: btn.dataset.cancelQueue,
-      });
-      state.queuedTurns = state.queuedTurns.filter((q) => q.id !== btn.dataset.cancelQueue);
+      const result = resume
+        ? await apiPost("/api/thread/queue/update", { threadId, id, reviewId })
+        : await apiPost("/api/thread/queue/cancel", { threadId, id });
+      if (!current()) return;
+      if (snapshotVersion === revision) {
+        if (Array.isArray(result?.items)) state.queuedTurns = result.items;
+        else if (!resume && result?.ok) state.queuedTurns = state.queuedTurns.filter(q => q.id !== id);
+      }
+      if (!result?.ok) showToast("消息已开始发送或已移出队列，请核对会话");
+      else if (resume) showToast("已恢复排队，请留意会话进度");
       renderQueuedStrip();
     } catch (err) {
-      showToast(`取消排队失败：${err.message}`);
+      if (current()) showToast(`未确认${resume ? "恢复" : "取消"}排队，请核对会话 · ${err.message}`);
+    } finally {
+      if (current()) scheduleActiveThreadReload(150, { force: true });
+      btn.disabled = false;
     }
   });
 
@@ -8815,8 +9170,7 @@ function bindEvents() {
       const decision = aprBtn.dataset.decision;
       aprBtn.disabled = true;
       try {
-        await apiPost("/api/approval", { requestId, decision });
-        state.pendingRequests = state.pendingRequests.filter((r) => r.id !== requestId);
+        await answerMobileRequest(aprBtn, "/api/approval", { requestId, decision });
         renderApprovalDock();
         renderChatHeader();
         renderThreadList();
@@ -8833,8 +9187,7 @@ function bindEvents() {
       const optionId = acpBtn.dataset.optId;
       acpBtn.disabled = true;
       try {
-        await apiPost("/api/server-request", { requestId, optionId });
-        state.pendingRequests = state.pendingRequests.filter((r) => r.id !== requestId);
+        await answerMobileRequest(acpBtn, "/api/server-request", { requestId, optionId });
         renderApprovalDock();
         renderChatHeader();
         renderThreadList();
@@ -8850,8 +9203,7 @@ function bindEvents() {
       const requestId = decBtn.dataset.declineReq;
       decBtn.disabled = true;
       try {
-        await apiPost("/api/server-request", { requestId, decision: "decline" });
-        state.pendingRequests = state.pendingRequests.filter((r) => r.id !== requestId);
+        await answerMobileRequest(decBtn, "/api/server-request", { requestId, decision: "decline" });
         renderApprovalDock();
         renderChatHeader();
         renderThreadList();
@@ -8885,8 +9237,7 @@ function bindEvents() {
     const submitBtn = form.querySelector("[type='submit']");
     if (submitBtn) submitBtn.disabled = true;
     try {
-      await apiPost("/api/server-request", { requestId, decision: "accept", answers });
-      state.pendingRequests = state.pendingRequests.filter((r) => r.id !== requestId);
+      await answerMobileRequest(form, "/api/server-request", { requestId, decision: "accept", answers });
       renderApprovalDock();
       renderChatHeader();
       renderThreadList();
@@ -8912,7 +9263,7 @@ function bindEvents() {
     $("newProviderSeg").querySelectorAll(".seg-btn").forEach((el) => {
       el.classList.toggle("is-active", el.dataset.provider === state.newProvider);
     });
-    await ensureModelsLoaded(state.newProvider);
+    await ensureModelsLoaded(state.newProvider, { profileId: activeProfile(state.newProvider, null) });
     renderNewControlChips();
   });
   $("toggleCreateWsBtn")?.addEventListener("click", () => {
@@ -9186,6 +9537,7 @@ function bindEvents() {
     const btn = e.target.closest("[data-wx-target]");
     if (!btn) return;
     state.wxTarget = btn.dataset.wxTarget === "chat" && state.activeThreadId ? "chat" : "new";
+    state.wxTargetThread = state.wxTarget === "chat" ? state.activeThreadId : "";
     renderWxImportControls();
   });
   $("wxFillDraftBtn")?.addEventListener("click", () => void applyWeChatImport({ autoSend: false }));
@@ -9246,7 +9598,6 @@ async function boot() {
   initNotifications();
   const hadCache = hydrateCachedThreads();
   if (!hadCache) ensureMobiusLoaderLoop();
-  const connectionBase = window.location.pathname.match(/^\/i\/[^/]+(?=\/|$)/)?.[0] || "";
   bindMobileRealtime({
     document,
     window,
@@ -9268,7 +9619,14 @@ async function boot() {
       state.sseConnected = status === "online";
       setConnDot(status);
     },
-    onSync: () => {
+    onSync: ({ httpOnly = false } = {}) => {
+      recoverPendingCommands();
+      if (httpOnly) {
+        // Activity already polls every 1.2 s. Refresh the full view to pick up
+        // approvals and history normally supplied by the event stream.
+        if (state.activeThreadId && !state.loadingThreadId) scheduleActiveThreadReload(150, { force: true });
+        return;
+      }
       scheduleRefreshThreads(100);
       void refreshQuotas();
       if (state.activeThreadId) scheduleActiveThreadReload(150, { force: true });
@@ -9285,6 +9643,7 @@ async function boot() {
     },
   });
   startLiveActivityPolling();
+  recoverPendingCommands();
   void consumeNativeSharedPayload();
   void syncWeChatInboxFromServer();
 
@@ -9292,11 +9651,11 @@ async function boot() {
   const initialThread = params.get("thread");
   void refreshQuotas();
   if (initialThread) {
-    history.replaceState({ view: "chat", threadId: initialThread }, "", `/m?thread=${encodeURIComponent(initialThread)}`);
+    history.replaceState({ view: "chat", threadId: initialThread }, "", `${connectionBase}/m?thread=${encodeURIComponent(initialThread)}`);
     void refreshThreads({ silent: true });
     await openThread(initialThread, { pushState: false });
   } else {
-    history.replaceState({ view: "home" }, "", "/m");
+    history.replaceState({ view: "home" }, "", connectionBase + "/m");
     await refreshThreads({ silent: true });
   }
 }
