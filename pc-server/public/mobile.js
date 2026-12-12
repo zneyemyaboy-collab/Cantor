@@ -5263,14 +5263,20 @@ function renderLockConflictDock() {
 function renderQueuedStrip() {
   const strip = $("queuedStrip");
   if (!strip) return;
-  if (!state.activeThreadId || !state.queuedTurns.length) {
+  const visible = state.queuedTurns.filter((q) => {
+    if (!q) return false;
+    if (q.needsReview) return true;
+    const isNative = q.canCancel === false || (q.source && q.source !== "control");
+    return !isNative;
+  });
+  if (!state.activeThreadId || !visible.length) {
     strip.hidden = true;
     strip.innerHTML = "";
     return;
   }
   const opened = strip.querySelector("details[open]")?.dataset.reviewId;
   strip.hidden = false;
-  strip.innerHTML = state.queuedTurns.map((q) => {
+  strip.innerHTML = visible.map((q) => {
     const cancel = q.canCancel === false ? "" :
       `<button type="button" class="queued-cancel" data-cancel-queue="${escapeHtml(q.id)}">取消</button>`;
     if (q.needsReview) {
