@@ -153,12 +153,15 @@ export function normalizeWorkspacePath(cwd) {
 export function decodeFileUri(rawUri) {
   const raw = String(rawUri || "").trim();
   if (!raw) return "";
-  if (!raw.startsWith("file://")) {
+  if (!/^file:\/\//i.test(raw)) {
     return normalizeWorkspacePath(raw);
   }
 
+  // A local file name may contain an unescaped percent. Encode only literal
+  // percent signs, preserving valid percent-encoded UTF-8 and decoding once.
+  const uri = raw.replace(/%(?![a-f\d]{2})/gi, "%25");
   try {
-    const parsed = new URL(raw);
+    const parsed = new URL(uri);
     if (parsed.hostname && parsed.hostname.toLowerCase() !== "localhost") {
       const sharePath = decodeURIComponent(parsed.pathname).replace(/\//g, "\\");
       return normalizeWorkspacePath(`\\\\${parsed.hostname}${sharePath}`);
@@ -176,9 +179,16 @@ export function decodeFileUri(rawUri) {
   }
 
   try {
-    return normalizeWorkspacePath(fileURLToPath(raw));
+    return normalizeWorkspacePath(fileURLToPath(uri));
   } catch {
-    let fallback = decodeURIComponent(raw.replace(/^file:\/\//, ""));
+    let fallback;
+    try {
+      fallback = decodeURIComponent(uri.replace(/^file:\/\//i, ""));
+    } catch {
+      // Ignore just this invalid or truncated reference while scanning a
+      // transcript. Explicit requests receive the normal invalid-path error.
+      return "";
+    }
     if (/^\/[A-Za-z]:(?:\/|$)/.test(fallback)) {
       fallback = fallback.slice(1);
     }

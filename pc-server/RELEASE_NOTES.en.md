@@ -21,6 +21,8 @@
 - Repeated messages could merge, late replies could replace newer data, and follow-ups could interrupt a running task. Duplicate approvals are now rejected.
 - Restored updates after disconnects and fixed attachment mix-ups when switching computers, overlapping downloads and incomplete system shares.
 
+- A truncated file link in an older message no longer breaks image previews. File names containing a literal percent sign work again.
+
 ### Previous update · 2026-12-07
 
 Summary: Extended the manual Direct Switch watchdog timeout from 4.5s to 10s to better tolerate slow cross-node wireless Mesh connections.

@@ -903,6 +903,7 @@ test("GET /api/thread?detail=compact offloads inline images and lazy-loads turn 
           content: [
             { type: "image", url: bigDataUrl },
             { type: "text", text: "检查这批命令并结合截图排查" },
+            { type: "text", text: "[历史图片](file:///C:/docs/%E5%9B.png)" },
           ],
         },
         ...Array.from({ length: 12 }, (_, idx) => ({
@@ -1020,6 +1021,10 @@ test("GET /api/thread?detail=compact offloads inline images and lazy-loads turn 
     `${srv.url}/api/thread/image?${new URLSearchParams({ threadId: ownerId, path: offloadedPart.path, w: "480", q: "70" })}`,
   );
   assert.equal(ownerImgRes.status, 200);
+  const malformed = await rawGet(
+    `${srv.url}/api/thread/image?${new URLSearchParams({threadId:ownerId, path:"file:///C:/docs/%E5%9B.png"})}`,
+  );
+  assert.equal(malformed.status, 400);
   assert.ok(ownerImgRes.body.length > 0);
 
   const otherImgRes = await rawGet(

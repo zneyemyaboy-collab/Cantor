@@ -232,6 +232,13 @@ test("prepareCrossPlatformSpawn unwraps npm .cmd shims, runs .mjs via node, and 
   }
 });
 
+test("malformed file links cannot abort a whole thread preview, literal percent names round-trip", () => {
+  assert.equal(decodeFileUri("file:///C:/docs/%E5%9B.png"), "");
+  assert.equal(decodeFileUri("file:///C:/docs/100%.png"), "C:\\docs\\100%.png");
+  assert.equal(decodeFileUri("file:///C:/docs/100%25%20done.png"), "C:\\docs\\100% done.png");
+  assert.equal(decodeFileUri("file:///C:/docs/%2525.png"), "C:\\docs\\%25.png");
+});
+
 test("decodeFileUri, decodeWorkspaceUri, resolveAgyAcpLaunch, and decodeSlugFallback handle Windows & Linux paths", () => {
   assert.equal(decodeFileUri("file:///C:/Users/Alice/agent-control/"), "C:\\Users\\Alice\\agent-control");
   assert.equal(decodeFileUri("file:///c%3A/dev/my%20app"), "C:\\dev\\my app");
