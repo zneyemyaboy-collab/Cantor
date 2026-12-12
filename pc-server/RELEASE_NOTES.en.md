@@ -21,7 +21,7 @@
 - Repeated messages could merge, late replies could replace newer data, and follow-ups could interrupt a running task. Duplicate approvals are now rejected.
 - Restored updates after disconnects and fixed attachment mix-ups when switching computers, overlapping downloads and incomplete system shares.
 
-- A truncated file link in an older message no longer breaks image previews. File names containing a literal percent sign work again.
+- A truncated file link in an older message no longer blocks conversation loading or other image previews. On older servers, the mobile page retries only the affected conversation using a compatible read. File names containing a literal percent sign work again. Error toasts no longer block the remove-attachment button.
 
 ### Previous update · 2026-12-07
 

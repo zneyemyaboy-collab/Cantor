@@ -910,7 +910,8 @@ test("GET /api/thread?detail=compact offloads inline images and lazy-loads turn 
           type: "commandExecution",
           id: `cmd-${idx + 1}`,
           command: `cat report-${idx + 1}.log`,
-          aggregatedOutput: `entry-${idx + 1}: ` + "Y".repeat(1200),
+          aggregatedOutput: `entry-${idx + 1}: ` + "Y".repeat(1200) +
+            (idx === 0 ? " [partial](file:" + "///tmp/photo-%E5%9B.png)" : ""),
           status: "completed",
         })),
         { type: "agentMessage", id: "reply-1", text: "已完成分析。" },

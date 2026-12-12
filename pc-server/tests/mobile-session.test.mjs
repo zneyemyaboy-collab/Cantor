@@ -15,6 +15,39 @@ function loadFunctions(names, context) {
   return context;
 }
 
+test("mobile history retries only malformed-preview reads and keeps fallback scoped to a single thread", async () => {
+  const calls = [];
+  let now = 12;
+  const context = loadFunctions(["readMobileHistory"], {
+    legacyPreviewFailures: new Map(),
+    Date: { now: () => now },
+    apiGet: async path => {
+      calls.push(path);
+      const id = new URLSearchParams(path.split("?")[1]).get("id");
+      if (path.endsWith("&detail=full")) return { thread: { id: id === "changed" ? "other" : id } };
+      if (id === "normal") return { thread: { id } };
+      throw Object.assign(new Error(id === "server" ? "internal" : "URI malformed"), {
+        status: id === "denied" ? 403 : 500,
+      });
+    },
+  });
+  const get = id => context.readMobileHistory(id, "/api/thread?id=" + id + "&compact=1");
+  assert.equal((await get("old")).thread.id, "old");
+  await get("old");
+  await get("normal");
+  assert.deepEqual(calls, ["/api/thread?id=old&compact=1", "/api/thread?id=old&compact=1&detail=full",
+    "/api/thread?id=old&compact=1&detail=full", "/api/thread?id=normal&compact=1"]);
+  now += 120001;
+  await get("old");
+  assert.equal(calls.length, 6);
+  await assert.rejects(get("denied"), /URI malformed/);
+  await assert.rejects(get("server"), /internal/);
+  assert.equal(calls.length, 8);
+  await assert.rejects(get("changed"), /会话/);
+  assert.equal(context.legacyPreviewFailures.has("changed"), false);
+  assert.match(src, /readMobileHistory\(id, "\/api\/thread\?" \+ query\)/);
+});
+
 test("model and quota reads are coalesced, superseded responses cannot overwrite fresh data", async () => {
   for (let i = 0; i < 20; i++) {
     const reads = createReads();

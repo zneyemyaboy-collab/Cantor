@@ -4395,7 +4395,7 @@ async function loadEarlierMessages() {
   try {
     const pending = history.load(async cursor => {
       const query = new URLSearchParams({ id, cursor, compact: "1", limit: "30", trace: "lazy" });
-      const page = await apiGet("/api/thread?" + query);
+      const page = await readMobileHistory(id, "/api/thread?" + query);
       if (page.thread?.id !== id) throw Error("历史会话编号不匹配");
       return page;
     });
@@ -4416,10 +4416,32 @@ async function loadEarlierMessages() {
   }
 }
 
+// Compatibility with earlier servers that fail while finding preview files
+// in one malformed historical link. Only retry the same authenticated read.
+// The alternate response can include inline images, so limit it to this thread.
+const legacyPreviewFailures = new Map();
+async function readMobileHistory(threadId, path) {
+  const fallback = () => apiGet(path + "&detail=full");
+  const prior = legacyPreviewFailures.get(threadId);
+  if (prior > Date.now()) return fallback();
+  legacyPreviewFailures.delete(threadId);
+  try {
+    return await apiGet(path);
+  } catch (err) {
+    if (err.status !== 500 || !/\bURI malformed\b/i.test(String(err.message))) throw err;
+    const result = await fallback();
+    if ((result?.thread || result)?.id !== threadId) throw Error("返回的会话已变化，请重新打开");
+    if (legacyPreviewFailures.size >= 12) legacyPreviewFailures.delete(legacyPreviewFailures.keys().next().value);
+    legacyPreviewFailures.set(threadId, Date.now() + 120_000);
+    return result;
+  }
+}
+
+
 function fetchThreadCompact(threadId) {
   const existing = state.prefetchInFlight.get(threadId);
   if (existing) return existing;
-  const p = apiGet(`/api/thread?id=${encodeURIComponent(threadId)}&compact=1&limit=30&trace=lazy`)
+  const p = readMobileHistory(threadId, `/api/thread?id=${encodeURIComponent(threadId)}&compact=1&limit=30&trace=lazy`)
     .then((data) => {
       if ((data?.thread || data)?.id !== threadId) throw new Error("会话编号不匹配，请重新加载");
       if (state.prefetchInFlight.get(threadId) === p) setThreadCache(threadId, data);

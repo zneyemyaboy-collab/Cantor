@@ -219,6 +219,7 @@ def check(browser, prefix, width, dark):
         wait('fixture.requests.some(r=>r.route==="/api/turn") && !document.querySelector("#sendBtn").disabled')
         assert page.input_value("#promptInput")=="A 留在原会话"
         assert page.is_visible("#chatAttachStrip")
+        assert page.locator("#toast").evaluate("el => getComputedStyle(el).pointerEvents") == "none"
         click("[data-remove-attach]")
         ev("fixture.fail=null;fixture.drop=true;fixture.ackDelay=160")
         send("继续")
