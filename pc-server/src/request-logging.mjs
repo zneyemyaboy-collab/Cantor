@@ -11,7 +11,7 @@ export function logRequestError(context, error, {
     event: "request_failed",
     requestId: context.requestId,
     method: context.method,
-    path: redactLogText(context.path),
+    path: redactLogText(String(context.path || "").split(/[?#]/, 1)[0]),
     threadId: redactLogText(context.threadId) || null,
     provider: redactLogText(context.provider) || null,
     profileId: redactLogText(context.profileId) || null,

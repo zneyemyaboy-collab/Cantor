@@ -514,7 +514,8 @@ export function createRelayServer({
       if (!pending.response.headersSent) {
         sendJson(pending.response, 502, { error: { code: "host_disconnected", message: reason } });
       } else if (!pending.response.writableEnded && !pending.response.destroyed) {
-        pending.response.end();
+        if (pending.isSse) pending.response.end();
+        else pending.response.destroy();
       }
     }
   };
@@ -755,9 +756,14 @@ export function createRelayServer({
           response.end(unauthorizedHtml());
           return;
         }
+        const view = String(url.searchParams.get("view") || "").toLowerCase();
+        const mobile = view === "mobile" || (view !== "desktop" &&
+          /AgentRemote|HarmonyOS|OpenHarmony|Mobile|Android|iPhone|iPad/i.test(request.headers["user-agent"] || ""));
+        const thread = String(url.searchParams.get("thread") || "").trim();
         response.writeHead(302, {
           "Set-Cookie": buildOwnerSessionCookie(instanceId, sessionToken, request),
-          Location: `/i/${encodeURIComponent(instanceId)}/`,
+          Location: "/i/" + encodeURIComponent(instanceId) + "/" + (mobile ? "m" : "")
+            + (thread ? "?thread=" + encodeURIComponent(thread) : ""),
           "Cache-Control": "no-store",
         });
         response.end();
@@ -909,16 +915,24 @@ export function createRelayServer({
           ? Buffer.alloc(0)
           : await readBodyBuffer(request);
         const requestId = randomUUID();
-        const timeoutMs = isSse ? 0 : requestTimeoutMs;
+        if (request.aborted || response.destroyed) return;
+        if (liveSockets.get(instanceId) !== ws || ws.readyState !== WebSocket.OPEN) {
+          sendJson(response, 502, { error: { code: "host_disconnected", message: "主机连接已变化，请重试" } });
+          return;
+        }
+        const responseWindowBytes = ws.supportsResponseWindow ? 2 * 1024 * 1024 : 0;
+        // Even SSE needs a deadline for the initial response headers.
+        const timeoutMs = requestTimeoutMs;
         const timer = timeoutMs > 0
           ? setTimeout(() => {
               const pending = pendingHttpRequests.get(requestId);
               if (!pending) return;
               pendingHttpRequests.delete(requestId);
+              if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "http_request_abort", requestId }));
               if (!response.headersSent) {
                 sendJson(response, 504, { error: { code: "gateway_timeout", message: "主机响应超时" } });
               } else if (!response.writableEnded) {
-                response.end();
+                response.destroy(); // Never report partial content as a complete download.
               }
             }, timeoutMs)
           : null;
@@ -926,7 +940,7 @@ export function createRelayServer({
 
         let refreshSetCookie = "";
         if (request.method === "GET") {
-          if (ownerAuthed && instanceMatch[2] === "/") {
+          if (ownerAuthed && ["/", "/m", "/m/"].includes(instanceMatch[2])) {
             const nextToken = signOwnerSessionToken(hostRecord, instanceId, Math.floor(Date.now() / 1000) + SESSION_TTL_SEC, sessionSigningSecret);
             if (nextToken) {
               refreshSetCookie = buildOwnerSessionCookie(instanceId, nextToken, request);
@@ -943,6 +957,8 @@ export function createRelayServer({
           ws,
           response,
           timer,
+          responseWindowBytes,
+          drained: 0,
           isSse,
           isAppPath,
           refreshSetCookie,
@@ -977,6 +993,7 @@ export function createRelayServer({
           const isStillActive = () => pendingHttpRequests.has(requestId);
           const started = await sendWsJsonWithBackpressure(ws, {
             type: "http_request_start",
+            responseWindowBytes,
             requestId,
             method: request.method,
             path: forwardPath,
@@ -1001,6 +1018,7 @@ export function createRelayServer({
         }
         ws.send(JSON.stringify({
           type: "http_request",
+          responseWindowBytes,
           requestId,
           method: request.method,
           path: forwardPath,
@@ -1198,6 +1216,7 @@ export function createRelayServer({
     }
     ws.isAlive = true;
     ws.hostPublicIp = String(hostPublicIp || "").trim();
+    ws.supportsResponseWindow = String(caps || "").split(",").some(cap => cap.trim() === "response-window-v1");
     ws.supportsStreamV1 = String(caps || "")
       .split(",")
       .map((s) => s.trim())
@@ -1233,7 +1252,7 @@ export function createRelayServer({
       if (!pending || pending.ws !== ws) return;
 
       if (msg.type === "http_response_head") {
-        clearTimeout(pending.timer);
+        pending.timer?.refresh();
         if (!pending.response.headersSent && !pending.response.destroyed) {
           const headers = { ...(msg.headers || {}) };
           delete headers["set-cookie"];
@@ -1242,6 +1261,11 @@ export function createRelayServer({
             headers["set-cookie"] = pending.refreshSetCookie;
           }
           const isSseHead = String(headers["content-type"] || "").toLowerCase().startsWith("text/event-stream");
+          if (isSseHead) {
+            pending.isSse = true;
+            clearTimeout(pending.timer);
+            pending.timer = null;
+          }
           if (isSseHead && !headers["x-accel-buffering"]) {
             headers["x-accel-buffering"] = "no";
           }
@@ -1263,7 +1287,22 @@ export function createRelayServer({
             try { pending.response.destroy(); } catch {}
             return;
           }
-          pending.response.write(chunk);
+          pending.timer?.refresh();
+          if (pending.responseWindowBytes) {
+            const id = msg.requestId;
+            const size = chunk.length;
+            pending.response.write(chunk, err => {
+              if (err || pendingHttpRequests.get(id) !== pending || ws.readyState !== WebSocket.OPEN) return;
+              pending.timer?.refresh();
+              pending.drained += size;
+              if (pending.drained >= 128 * 1024) {
+                ws.send(JSON.stringify({ type: "http_response_credit", requestId: id, bytes: pending.drained }));
+                pending.drained = 0;
+              }
+            });
+          } else {
+            pending.response.write(chunk);
+          }
         }
       } else if (msg.type === "http_response_end") {
         pendingHttpRequests.delete(msg.requestId);
@@ -1279,12 +1318,14 @@ export function createRelayServer({
             error: { message: msg.message || "本地控制服务响应失败" },
           });
         } else if (!pending.response.writableEnded) {
-          pending.response.end();
+          if (pending.isSse) pending.response.end();
+          else pending.response.destroy();
         }
       }
     });
 
     ws.on("close", () => {
+      clearTimeout(ws.aliveCheck);
       if (liveSockets.get(instanceId) === ws) {
         liveSockets.delete(instanceId);
       }
@@ -1294,11 +1335,16 @@ export function createRelayServer({
 
   const heartbeat = setInterval(() => {
     for (const [instanceId, ws] of [...liveSockets.entries()]) {
+      if (ws.aliveCheck) continue;
       if (ws.isAlive === false) {
-        liveSockets.delete(instanceId);
-        try { ws.terminate(); } catch {}
-        cancelPendingForHost(instanceId, "主机心跳超时", { ws });
-        continue;
+        ws.aliveCheck = setTimeout(() => {
+          ws.aliveCheck = null;
+          if (ws.isAlive || liveSockets.get(instanceId) !== ws) return;
+          liveSockets.delete(instanceId);
+          try { ws.terminate(); } catch {}
+          cancelPendingForHost(instanceId, "主机心跳超时", { ws });
+        }, Math.min(500, Math.max(200, heartbeatIntervalMs)));
+        ws.aliveCheck.unref?.();
       }
       ws.isAlive = false;
       try { ws.ping(); } catch {}

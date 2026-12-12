@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, open, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, realpath, stat, writeFile } from "node:fs/promises";
 import { MemoryVault, defaultVaultPath, formatMemoryBriefForPrompt, resolveVaultPath } from "./memory-vault.mjs";
 import { TaskStore } from "./task-store.mjs";
 import os from "node:os";
@@ -73,81 +73,7 @@ import { AgentTelemetryService } from "./telemetry-service.mjs";
 import { isRecoverableToolExecutionError } from "./tool-errors.mjs";
 import { isInternalAssistantThread } from "./assistant-signals.mjs";
 
-function sanitizeUploadedFilename(rawName = "") {
-  const baseOnly = String(rawName || "").trim().split(/[\\/]/).pop() || "";
-  const sanitized = baseOnly
-    .replace(/[\x00-\x1f\x7f<>:"/\\|?*#%]/g, "_")
-    .replace(/^\.+/, (dots) => dots.replace(/\./g, "_"))
-    .trim()
-    .replace(/[.\s]+$/g, "");
-  let ext = extname(sanitized);
-  let stem = ext ? sanitized.slice(0, -ext.length) : sanitized;
-  if (Buffer.byteLength(ext, "utf8") > 24) {
-    stem = sanitized;
-    ext = "";
-  }
-  let safeStem = stem.replace(/[.\s]+$/g, "").trim() || "pasted-file";
-  if (/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i.test(safeStem)) {
-    safeStem = `_${safeStem}`;
-  }
-  const maxStemBytes = Math.max(16, 180 - Buffer.byteLength(ext, "utf8"));
-  if (Buffer.byteLength(safeStem, "utf8") > maxStemBytes) {
-    let acc = "";
-    let bytes = 0;
-    for (const ch of safeStem) {
-      const chBytes = Buffer.byteLength(ch, "utf8");
-      if (bytes + chBytes > maxStemBytes) break;
-      acc += ch;
-      bytes += chBytes;
-    }
-    safeStem = acc.replace(/[.\s]+$/g, "") || "pasted-file";
-  }
-  return `${safeStem}${ext}`;
-}
-
-async function pruneUploadsDir(uploadsRoot, {
-  maxBatches = 40,
-  maxTotalBytes = 200 * 1024 * 1024,
-  maxAgeMs = 14 * 24 * 3600 * 1000,
-  keepBatchName = "",
-} = {}) {
-  const entries = await readdir(uploadsRoot, { withFileTypes: true }).catch(() => []);
-  const batches = [];
-  const now = Date.now();
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const dirPath = resolve(uploadsRoot, entry.name);
-    const dirStat = await stat(dirPath).catch(() => null);
-    if (!dirStat) continue;
-    let sizeBytes = 0;
-    const files = await readdir(dirPath, { withFileTypes: true }).catch(() => []);
-    for (const f of files) {
-      if (!f.isFile()) continue;
-      const fst = await stat(resolve(dirPath, f.name)).catch(() => null);
-      if (fst?.isFile()) sizeBytes += fst.size;
-    }
-    batches.push({ name: entry.name, dirPath, mtimeMs: dirStat.mtimeMs, sizeBytes });
-  }
-  const survivors = [];
-  let totalBytes = 0;
-  for (const batch of batches) {
-    if (batch.name !== keepBatchName && now - batch.mtimeMs > maxAgeMs) {
-      await rm(batch.dirPath, { recursive: true, force: true }).catch(() => {});
-      continue;
-    }
-    survivors.push(batch);
-    totalBytes += batch.sizeBytes;
-  }
-  survivors.sort((a, b) => a.mtimeMs - b.mtimeMs);
-  let remainingCount = survivors.length;
-  for (const batch of survivors) {
-    if (remainingCount <= maxBatches && totalBytes <= maxTotalBytes) break;
-    if (batch.name === keepBatchName) continue;
-    await rm(batch.dirPath, { recursive: true, force: true }).catch(() => {});
-    remainingCount -= 1;
-    totalBytes = Math.max(0, totalBytes - batch.sizeBytes);
-  }
-}
+import { UploadStore } from "./file-uploads.mjs";
 
 function extractLastAgentMessageFromCodexParams(params) {
   if (typeof params?.turn?.lastAgentMessage === "string") {
@@ -240,7 +166,10 @@ export function summarizeQueuedTurnEntry(entry) {
     images: cleanImages,
     source,
     sourceLabel: entry.sourceLabel || "控制端队列",
-    canCancel: entry.canCancel !== undefined ? Boolean(entry.canCancel) : source === "control",
+    ...(entry.needsReview ? {
+      needsReview: true, reviewId: entry.reviewId, reviewKind: entry.reviewKind || "uncertain",
+    } : {}),
+    canCancel: !entry.dispatching && (entry.needsReview || (entry.canCancel !== undefined ? Boolean(entry.canCancel) : source === "control")),
   };
   if (entry.position !== undefined) summary.position = entry.position;
   const blockedReason = String(entry.lastRetryError || entry.blockedReason || "").trim();
@@ -1502,10 +1431,13 @@ export class ProviderHub {
   #providers = new Map();
   #metaStore;
   #goalController;
+  #startingGoals = new Set();
   #inflightStore;
   #queue;
+  #uploads;
   #pendingRequests = new Map();
   #activeTurns = new Map();
+  #dispatchingThreads = new Set();
   #completedTurnIds = new Set();
   #threadLastErrors = new Map();
   #recoveringThreads = new Set();
@@ -1569,6 +1501,8 @@ export class ProviderHub {
   } = {}) {
     this.#env = env;
     this.#dataDir = dataDir;
+    this.#uploads = new UploadStore(dataDir || defaultDataDir(env), path =>
+      this.#queue.all().some(item => String(item.text || "").includes(path)));
     this.#terminalService = terminalService || null;
     this.#callLightweightProfileAi = typeof callLightweightProfileAi === "function" ? callLightweightProfileAi : null;
     this.#enableQueueDrain = Boolean(enableQueueDrain);
@@ -1661,8 +1595,9 @@ export class ProviderHub {
         resumeAttempts: entry.resumeAttempts || 0,
       }),
       isRetryable: (error) => (
-        Number(error?.status) === 409
-        || error?.code === "thread_busy"
+        error?.code === "thread_busy"
+        || error?.code === "external_writer"
+        || error?.code === "active_turn"
         || error?.code === "writer_conflict"
         || error?.code === "codex_app_running"
         || /already has an active writer|\bactive writer\b|thread is busy/i.test(String(error?.message || ""))
@@ -2036,6 +1971,7 @@ export class ProviderHub {
       ...req,
       id: publicId,
       rawRequestId: req.id,
+      requestVersion: randomUUID(),
       threadId,
       createdAt: Math.floor(Date.now() / 1000),
     };
@@ -2090,7 +2026,8 @@ export class ProviderHub {
 
   async #cancelPendingRequestsForThread(threadId) {
     for (const [reqId, entry] of [...this.#pendingRequests.entries()]) {
-      if (entry.threadId !== threadId) continue;
+      if (entry.threadId !== threadId || entry.responding || this.#pendingRequests.get(reqId) !== entry) continue;
+      entry.responding = true;
       try {
         const provider = this.getProvider(entry.providerId);
         const cancelInput = entry.publicRequest?.kind === "userInput"
@@ -2100,8 +2037,8 @@ export class ProviderHub {
       } catch {
         // Ignore provider lookup or stale request errors.
       }
+      this.#resolvePending(entry);
     }
-    this.#clearPendingRequestsForThread(threadId);
   }
 
   #handleProviderEvent(evt) {
@@ -2137,6 +2074,21 @@ export class ProviderHub {
     }
 
     const threadId = evt.threadId || "";
+    // A provider may finish before its start RPC returns, or deliver a duplicate
+    // final event after the next turn has started. Filter before any side effects.
+    const codex = evt.type === "codex_notification";
+    const started = codex ? evt.method === "turn/started" : evt.type === "turn_started";
+    const finished = codex ? evt.method === "turn/completed" : evt.type === "turn_completed";
+    const incoming = codex ? evt.params?.turn?.id || evt.params?.turnId : evt.turn?.id || evt.turnId;
+    if (threadId && incoming) {
+      const stream = codex ? /^(item\/|codex\/event\/agent_)/.test(evt.method || "") : /^(message|text|reasoning|agent)_/.test(evt.type || "");
+      if ((started || finished || stream) && this.#isCompleted(threadId, incoming)) return;
+      if (finished) {
+        this.#recordCompletedTurnId(threadId, incoming);
+        const active = this.#activeTurns.get(threadId);
+        if (active?.turnId && active.turnId !== incoming && !active.recoveredExternal) return;
+      }
+    }
     this.#executionStats.handle(evt, threadId ? (this.#metaStore.get(threadId) || {}) : {});
     for (const listener of this.#rawEventListeners) {
       try {
@@ -2152,10 +2104,7 @@ export class ProviderHub {
           this.#broadcast("server_request_resolved", { requestId, threadId });
         }
       } else if (threadId && method === "turn/started") {
-        const startedTurnId = params?.turn?.id || "";
-        if (!startedTurnId || !this.#completedTurnIds.has(startedTurnId)) {
-          this.#activeTurns.set(threadId, { turnId: startedTurnId, startedAt: Date.now() });
-        }
+        this.#activeTurns.set(threadId, { turnId: incoming || "", startedAt: Date.now() });
         this.#threadLastErrors.delete(threadId);
         this.#lastAssistantText.delete(threadId);
       } else if (threadId && (method === "item/agentMessage/delta" || method === "codex/event/agent_message_content_delta")) {
@@ -2190,7 +2139,6 @@ export class ProviderHub {
       } else if (method === "error" && evt.provider === "codex" && evt.profileId && isCodexOfficialClientError(params?.error)) {
         void this.#markCodexOfficialClientRestricted(evt.profileId, params.error);
       } else if (threadId && method === "turn/completed") {
-        this.#recordCompletedTurnId(params?.turn?.id || "");
         this.#activeTurns.delete(threadId);
         this.#inflightStore.clear(threadId);
         const rawError = params?.turn?.error || null;
@@ -2240,11 +2188,8 @@ export class ProviderHub {
       return;
     }
 
-    if (evt.type === "turn_started" && threadId) {
-      const startedTurnId = evt.turn?.id || "";
-      if (!startedTurnId || !this.#completedTurnIds.has(startedTurnId)) {
-        this.#activeTurns.set(threadId, { turnId: startedTurnId, startedAt: Date.now() });
-      }
+    if (started && threadId) {
+      this.#activeTurns.set(threadId, { turnId: incoming || "", startedAt: Date.now() });
       this.#threadLastErrors.delete(threadId);
       this.#lastAssistantText.delete(threadId);
     } else if (evt.type === "stream_delta" && evt.delta && threadId) {
@@ -2257,7 +2202,6 @@ export class ProviderHub {
     } else if (evt.type === "item_completed" && evt.item?.type === "agentMessage" && evt.item.text && threadId) {
       this.#lastAssistantText.set(threadId, evt.item.text);
     } else if (evt.type === "turn_completed" && threadId) {
-      this.#recordCompletedTurnId(evt.turnId || "");
       this.#activeTurns.delete(threadId);
       this.#inflightStore.clear(threadId);
       this.#clearPendingRequestsForThread(threadId);
@@ -2315,14 +2259,16 @@ export class ProviderHub {
     this.#broadcast("provider_event", evt);
   }
 
-  #recordCompletedTurnId(turnId = "") {
-    const cleanId = String(turnId || "").trim();
-    if (!cleanId) return;
-    if (this.#completedTurnIds.size > 500) {
+  #isCompleted(threadId, turnId) {
+    return Boolean(turnId && this.#completedTurnIds.has(JSON.stringify([threadId, turnId])));
+  }
+
+  #recordCompletedTurnId(threadId, turnId) {
+    if (this.#completedTurnIds.size >= 500) {
       const oldest = this.#completedTurnIds.values().next().value;
       if (oldest !== undefined) this.#completedTurnIds.delete(oldest);
     }
-    this.#completedTurnIds.add(cleanId);
+    this.#completedTurnIds.add(JSON.stringify([threadId, turnId]));
   }
 
   async #logTurnCompletedToTask(taskId, threadId, summary) {
@@ -2347,6 +2293,14 @@ export class ProviderHub {
   }
 
   async #onTurnCompleted(threadId, summary) {
+    const goal = this.#goalController.get(threadId);
+    if (!goal?.active) {
+      // A fast engine can complete before the new thread id is returned.
+      // Only openings in flight may consume this exact thread/turn pair.
+      for (const pending of this.#startingGoals) {
+        if (threadId.startsWith(pending.prefix)) pending.completed.set(threadId, summary);
+      }
+    }
     this.#lastTurnUserText.delete(threadId);
     this.#searchIndex?.markThreadDirty(threadId);
     const pendingBinding = this.#pendingThreadTaskBindings.get(threadId);
@@ -2367,11 +2321,21 @@ export class ProviderHub {
         if (oldestKey) this.#earlyCompletedTurns.delete(oldestKey);
       }
     }
+    if (this.#closed) return;
+    if (goal?.active && goal.startedAt === this.#goalController.get(threadId)?.startedAt) {
+      await this.#evaluateGoalAndDrain(threadId, summary);
+    } else if (this.#queue.has(threadId)) {
+      await this.#queue.drainOnce();
+    }
+  }
+
+  async #evaluateGoalAndDrain(threadId, summary) {
     const evalResult = await this.#goalController.evaluateAfterTurn(threadId, {
       lastAgentMessage: summary.lastAgentMessage,
       interrupted: summary.interrupted,
-      error: summary.error,
+      error: summary.error || (summary.status === "failed" ? "turn_failed" : null),
     });
+    if (this.#closed) return;
     if (evalResult.action !== "none") {
       this.#broadcast("goal_state", { threadId, goalState: evalResult.state });
     }
@@ -2380,7 +2344,9 @@ export class ProviderHub {
         this.#goalContinuationTimers.delete(timer);
         if (this.#activeTurns.has(threadId)) return;
         const currentGoal = this.#goalController.get(threadId);
-        if (!currentGoal?.enabled || !currentGoal?.active) return;
+        if (this.#closed || !currentGoal?.enabled || !currentGoal?.active
+            || currentGoal.startedAt !== evalResult.state.startedAt
+            || currentGoal.turnCount !== evalResult.state.turnCount) return;
         void this.sendTurn({
           threadId,
           text: evalResult.prompt,
@@ -2415,11 +2381,37 @@ export class ProviderHub {
 
   async respondToRequest(requestId, input = {}) {
     const key = String(requestId || "").trim();
-    const entry = this.#pendingRequests.get(key)
-      || [...this.#pendingRequests.values()].find((item) => String(item.rawRequest?.id) === key);
+    let entry = this.#pendingRequests.get(key);
+    if (!entry) {
+      const matches = [...this.#pendingRequests.values()].filter((item) => String(item.rawRequest?.id) === key);
+      if (matches.length > 1) {
+        throw Object.assign(new Error("多个实例有同编号请求，请刷新后选择"), { code: "ambiguous_request", status: 409 });
+      }
+      entry = matches[0];
+    }
     if (!entry) {
       throw Object.assign(new Error("该审批或输入请求已处理或已过期"), { status: 404 });
     }
+    if (entry.responding || (input.threadId && input.threadId !== entry.threadId)
+        || (input.requestVersion && input.requestVersion !== entry.publicRequest.requestVersion)) {
+      throw Object.assign(new Error("该请求正在处理或已更新，请刷新后核对"), { code: "request_changed", status: 409 });
+    }
+    entry.responding = true;
+    try {
+      return await this.#respondOnce(entry, input);
+    } finally {
+      entry.responding = false;
+    }
+  }
+
+  #resolvePending(entry) {
+    const { id, requestVersion } = entry.publicRequest;
+    if (this.#pendingRequests.get(id) !== entry) return;
+    this.#pendingRequests.delete(id);
+    this.#broadcast("server_request_resolved", { requestId: id, requestVersion, threadId: entry.threadId });
+  }
+
+  async #respondOnce(entry, input) {
     const provider = this.getProvider(entry.providerId);
     const result = await provider.respondServerRequest(entry.profileId, entry.rawRequest, input);
     const decision = String(input?.decision || "");
@@ -2484,19 +2476,10 @@ export class ProviderHub {
         }
         throw err;
       }
-      if (this.#pendingRequests.delete(entry.publicRequest.id)) {
-        this.#broadcast("server_request_resolved", {
-          requestId: entry.publicRequest.id,
-          threadId: entry.threadId,
-        });
-      }
+      this.#resolvePending(entry);
       return { ...result, ...delivery };
     }
-    this.#pendingRequests.delete(entry.publicRequest.id);
-    this.#broadcast("server_request_resolved", {
-      requestId: entry.publicRequest.id,
-      threadId: entry.threadId,
-    });
+    this.#resolvePending(entry);
     if (result?.followUpText && entry.threadId) {
       void this.sendTurn({
         threadId: entry.threadId,
@@ -2705,6 +2688,12 @@ export class ProviderHub {
         this.#autoAliasInFlight.delete(lockKey);
       }
     })();
+  }
+
+  async listRoutingProfiles() {
+    // Thread and model routes only need current account/health information.
+    // Quota refresh and CLI maintenance are independent, much slower operations.
+    return (await this.#collectProfileGroups()).flatMap((group) => group.profiles);
   }
 
   async listProvidersAndProfiles({ refreshQuotas = false } = {}) {
@@ -3060,8 +3049,7 @@ export class ProviderHub {
   async listModels({ provider = "", profileId = "", refresh = false } = {}) {
     if (provider) {
       const p = this.getProvider(provider);
-      const { profiles } = await this.listProvidersAndProfiles();
-      const scoped = profiles.filter((item) => item.provider === provider);
+      const scoped = profileId ? [] : (await this.listRoutingProfiles()).filter((item) => item.provider === provider);
       const targetProfile = profileId || scoped.find((item) => !item.health?.disabled)?.id || scoped[0]?.id || "default";
       try {
         const models = await p.listModels(targetProfile, { refresh });
@@ -3072,7 +3060,7 @@ export class ProviderHub {
       }
     }
 
-    const { profiles } = await this.listProvidersAndProfiles();
+    const profiles = await this.listRoutingProfiles();
     const settled = await Promise.allSettled(
       this.providerList().map(async (p) => {
         const firstProfile = profiles.find((item) => item.provider === p.id && !item.health?.disabled)
@@ -3106,21 +3094,21 @@ export class ProviderHub {
   }
 
   async #canDeliverQueuedTurn(entry) {
-    if (!entry?.threadId) return false;
+    if (this.#closed || !entry?.threadId) return false;
     if (!this.#startupRecoveryReady || this.#recoveringThreads.has(entry.threadId)) return false;
-    if (this.#activeTurns.has(entry.threadId)) return false;
+    if (this.#activeTurns.has(entry.threadId) || this.#dispatchingThreads.has(entry.threadId)) return false;
     try {
       const parsed = parseCompositeThreadId(entry.threadId);
       const provider = this.getProvider(parsed.provider);
       if (typeof provider.getActivity === "function") {
-        const act = await provider.getActivity(parsed.profileId, parsed.rawId, { cursor: null }).catch(() => null);
-        if (act?.live) return false;
+        const act = await provider.getActivity(parsed.profileId, parsed.rawId, { cursor: null });
+        if (!act || act.live) return false;
         if (Array.isArray(act?.nativeQueuedTurns) && act.nativeQueuedTurns.length > 0) return false;
       }
     } catch {
-      // Allow deliver attempt to fail fast or retry if provider lookup fails.
+      return false;
     }
-    return true;
+    return !this.#closed && !this.#activeTurns.has(entry.threadId) && !this.#dispatchingThreads.has(entry.threadId);
   }
 
   #setCachedThreadTitle(threadId, title) {
@@ -3233,7 +3221,7 @@ export class ProviderHub {
     }
 
     const runPromise = (async () => {
-      const { profiles } = await this.listProvidersAndProfiles();
+      const profiles = await this.listRoutingProfiles();
       const targetProfiles = profiles.filter((p) => {
         if (provider && p.provider !== provider) return false;
         if (profileId && p.id !== profileId) return false;
@@ -3818,85 +3806,13 @@ export class ProviderHub {
     });
   }
 
-  /**
-   * Persist pasted or dropped non-image files into `<dataDir>/uploads/<batch>` so agents
-   * and the file preview endpoint can reference them by absolute local path.
-   */
-  async saveUploadedFiles({ threadId = "", files = [] } = {}) {
-    if (this.#closed) {
-      throw Object.assign(new Error("会话中心已关闭"), { status: 409 });
-    }
-    const list = Array.isArray(files) ? files : [];
-    if (!list.length) {
-      throw Object.assign(new Error("未收到任何文件"), { status: 400 });
-    }
-    const MAX_FILES = 10;
-    const MAX_SINGLE_BYTES = 40 * 1024 * 1024;
-    const MAX_TOTAL_BYTES = 60 * 1024 * 1024;
-    if (list.length > MAX_FILES) {
-      throw Object.assign(new Error(`单次最多上传 ${MAX_FILES} 个文件`), { status: 400 });
-    }
+  async saveUploadedFiles(input) {
+    if (this.#closed) throw Object.assign(new Error("会话中心已关闭"), { status: 409 });
+    return this.#uploads.upload(input);
+  }
 
-    const decodedItems = [];
-    let totalBytes = 0;
-    for (const item of list) {
-      const safeName = sanitizeUploadedFilename(item?.name);
-      if (typeof item?.dataBase64 !== "string") {
-        throw Object.assign(new Error(`文件 ${safeName} 缺少内容数据`), { status: 400 });
-      }
-      const rawBase64 = item.dataBase64.trim();
-      const buf = rawBase64 ? Buffer.from(rawBase64, "base64") : Buffer.alloc(0);
-      if (buf.length > MAX_SINGLE_BYTES) {
-        throw Object.assign(new Error(`文件 ${safeName} 超过 40 MB 上限`), { status: 413 });
-      }
-      totalBytes += buf.length;
-      if (totalBytes > MAX_TOTAL_BYTES) {
-        throw Object.assign(new Error("单次上传文件总大小超过 60 MB 上限"), { status: 413 });
-      }
-      decodedItems.push({
-        name: safeName,
-        mimeType: String(item?.type || "").trim() || "application/octet-stream",
-        buffer: buf,
-      });
-    }
-
-    const uploadsRoot = resolve(this.#dataDir, "uploads");
-    const batchId = `${Date.now()}-${randomUUID().slice(0, 8)}`;
-    const batchDir = resolve(uploadsRoot, batchId);
-    await mkdir(batchDir, { recursive: true });
-
-    const usedNames = new Set();
-    const savedFiles = [];
-    for (const entry of decodedItems) {
-      let candidateName = entry.name;
-      if (usedNames.has(candidateName.toLowerCase())) {
-        const ext = extname(candidateName);
-        const stem = ext ? candidateName.slice(0, -ext.length) : candidateName;
-        let idx = 1;
-        while (usedNames.has(`${stem}-${idx}${ext}`.toLowerCase())) idx += 1;
-        candidateName = `${stem}-${idx}${ext}`;
-      }
-      usedNames.add(candidateName.toLowerCase());
-      const targetPath = resolve(batchDir, candidateName);
-      if (!isSubpathOrEqual(batchDir, targetPath)) {
-        throw Object.assign(new Error("非法文件名"), { status: 400 });
-      }
-      await writeFile(targetPath, entry.buffer);
-      savedFiles.push({
-        name: candidateName,
-        path: targetPath,
-        size: entry.buffer.length,
-        mimeType: entry.mimeType,
-      });
-    }
-
-    await pruneUploadsDir(uploadsRoot, { keepBatchName: batchId }).catch(() => {});
-
-    return {
-      ok: true,
-      threadId: String(threadId || "").trim(),
-      files: savedFiles,
-    };
+  async resolveUploadedImages(threadId, images) {
+    return this.#uploads.images(threadId, images);
   }
 
   async #prepareThreadForRead(compositeId, enriched, { detail = "auto" } = {}) {
@@ -4097,6 +4013,7 @@ export class ProviderHub {
     const parsed = parseCompositeThreadId(compositeId);
     const provider = this.getProvider(parsed.provider);
     const rawCursorIn = typeof cursor === "string" ? cursor.replace(/\|cq:.*$/, "") : cursor;
+    const beforeRead = this.#activeTurns.get(compositeId);
     const act = await provider.getActivity(parsed.profileId, parsed.rawId, { cursor: rawCursorIn });
     const nativeQueuedTurns = Array.isArray(act?.nativeQueuedTurns)
       ? act.nativeQueuedTurns
@@ -4108,6 +4025,12 @@ export class ProviderHub {
     const combinedCursor = cqSig ? `${baseCursor}|cq:${cqSig}` : baseCursor;
     const changed = Boolean(act?.changed || (cursor && cursor !== combinedCursor));
     const trackedActive = this.#activeTurns.get(compositeId);
+    if (beforeRead !== trackedActive) {
+      // The stream advanced while the provider was reading history. Do not
+      // clear, revive or attach progress from the previous turn.
+      return { cursor: "", changed: true, live: Boolean(trackedActive), activity: null,
+        queuedTurns, queuedCount: queuedTurns.length };
+    }
     if (!act?.live && trackedActive) {
       const staleTracked = Boolean(trackedActive.recoveredExternal)
         || (Date.now() - (Number(trackedActive.startedAt) || 0) > 60_000 && !baseCursor.startsWith("acp:preparing"));
@@ -4135,7 +4058,7 @@ export class ProviderHub {
       const kind = entry.publicRequest?.kind || "";
       if (kind === "userInput") continue;
       try {
-        await this.respondToRequest(reqId, { decision: "acceptForSession" });
+        await this.respondToRequest(reqId, { decision: "acceptForSession", threadId, requestVersion: entry.publicRequest.requestVersion });
         count += 1;
       } catch {
         // Ignore stale or already-resolved request.
@@ -4316,7 +4239,20 @@ export class ProviderHub {
     return { task: target, parent, createdIds, createdMetaLinks };
   }
 
-  async startThread({
+  async startThread(options = {}) {
+    const { provider = "codex", profileId = "default", goalMode, runMode, text } = options;
+    const useGoal = Boolean(goalMode || runMode === "goal" || /^\/goal(?:\s|$)/i.test(String(text || "").trim()));
+    if (!useGoal || options.internal) return this.#createThread(options);
+    const pending = { prefix: provider + ":" + profileId + ":", completed: new Map() };
+    this.#startingGoals.add(pending);
+    try {
+      return await this.#createThread(options, pending);
+    } finally {
+      this.#startingGoals.delete(pending);
+    }
+  }
+
+  async #createThread({
     provider = "codex",
     profileId = "default",
     cwd = "",
@@ -4335,10 +4271,10 @@ export class ProviderHub {
     sourceThreadId = "",
     taskTitle = "",
     taskMode = "",
-  } = {}) {
+  } = {}, openingGoal) {
     const impl = this.getProvider(provider);
     const cleanPerm = normalizePermissionMode(permissionMode);
-    const useGoal = Boolean(goalMode || runMode === "goal" || /^\/goal(?:\s|$)/i.test(String(text || "").trim()));
+    const useGoal = Boolean(openingGoal);
     const isSlash = /^\//.test(String(text || "").trim());
 
     let preparedTask = null;
@@ -4392,7 +4328,7 @@ export class ProviderHub {
       throw error;
     }
     const cleanText = String(text || "").trim();
-    if (cleanText) {
+    if (cleanText && !this.#isCompleted(res.thread.id, res.turn?.id)) {
       this.#lastTurnUserText.set(res.thread.id, cleanText);
     }
     const explicitCwd = String(cwd || "").trim() ? (res.thread.cwd || cwd) : "";
@@ -4448,9 +4384,15 @@ export class ProviderHub {
         permissionMode: cleanPerm,
         goalPrompt: text,
       });
-      thread.goalState = goalState;
+      const early = openingGoal.completed.get(thread.id);
+      if (early && (!res.turn?.id || early.turnId === res.turn.id)) {
+        await this.#evaluateGoalAndDrain(thread.id, early);
+      }
+      thread.goalState = this.#goalController.get(thread.id) || goalState;
     }
-    if (res.turn?.id || cleanText || (Array.isArray(images) && images.length > 0)) {
+    if ((res.turn?.id || cleanText || (Array.isArray(images) && images.length > 0))
+      && !this.#isCompleted(thread.id, res.turn?.id)
+      && !["completed", "interrupted", "failed"].includes(res.turn?.status)) {
       this.#inflightStore.markStarted(thread.id, {
         cwd: res.thread.cwd || cwd || "",
         model: model || res.thread.model || "",
@@ -4642,7 +4584,22 @@ export class ProviderHub {
     return { ok: true, thread: enriched, native: false };
   }
 
-  async sendTurn({
+  async sendTurn(input = {}) {
+    // An engine can take several seconds to acknowledge its first write. Its
+    // activity flag alone cannot serialize two senders during that interval.
+    const { threadId } = input;
+    if (this.#dispatchingThreads.has(threadId)) {
+      throw Object.assign(new Error("当前会话仍在提交上一条消息"), { status: 409, code: "thread_busy" });
+    }
+    this.#dispatchingThreads.add(threadId);
+    try {
+      return await this.#dispatchTurn(input);
+    } finally {
+      this.#dispatchingThreads.delete(threadId);
+    }
+  }
+
+  async #dispatchTurn({
     threadId,
     cwd = "",
     text = "",
@@ -4727,6 +4684,14 @@ export class ProviderHub {
     }
     const parsed = parseCompositeThreadId(threadId);
     const provider = this.getProvider(parsed.provider);
+    const target = this.#activeTurns.get(threadId);
+    if (steer && expectedTurnId && ((target?.turnId && target.turnId !== expectedTurnId)
+        || this.#isCompleted(threadId, expectedTurnId))) {
+      throw Object.assign(new Error("任务已切换，请核对后再追加"), { status: 409, code: "turn_changed" });
+    }
+    if (steer && !allowInterruptOnSteerFallback && target && parsed.provider !== "codex") {
+      throw Object.assign(new Error("任务正在运行，请排队等待"), { status: 409, code: "thread_busy" });
+    }
     const savedPrefs = this.#metaStore.get(threadId);
     const effectivePermInput = permissionMode || savedPrefs?.permissionMode || "workspace";
     const cleanPerm = normalizePermissionMode(effectivePermInput);
@@ -4775,18 +4740,22 @@ export class ProviderHub {
       for (const [reqId, entry] of [...this.#pendingRequests.entries()]) {
         if (entry.threadId !== threadId) continue;
         const pub = entry.publicRequest;
-        if (pub?.kind !== "userInput" || pub?.isPromptFollowUp) continue;
+        if (pub?.kind !== "userInput" || pub?.isPromptFollowUp || entry.responding || this.#pendingRequests.get(reqId) !== entry) continue;
+        entry.responding = true;
         try {
           await Promise.resolve(provider.respondServerRequest(entry.profileId, entry.rawRequest, { decision: "decline" })).catch(() => null);
         } catch {
           // Ignore stale client or already-resolved request errors.
         }
-        if (this.#pendingRequests.delete(reqId)) {
-          this.#broadcast("server_request_resolved", { requestId: reqId, threadId });
-        }
+        this.#resolvePending(entry);
       }
     }
     try {
+      const current = this.#activeTurns.get(threadId);
+      if (steer && expectedTurnId && (this.#isCompleted(threadId, expectedTurnId)
+          || ((target || current) && current?.turnId !== expectedTurnId))) {
+        throw Object.assign(new Error("任务已切换，请核对后再追加"), { status: 409, code: "turn_changed" });
+      }
       res = await provider.sendTurn({
         profileId: parsed.profileId,
         rawId: parsed.rawId,
@@ -4799,7 +4768,8 @@ export class ProviderHub {
         steer,
         expectedTurnId,
         writerConflictPolicy,
-        ...(parsed.provider === "codex" ? { executionMode: this.#codexExecutionMode(parsed.profileId), allowInterruptOnSteerFallback } : {}),
+        allowInterruptOnSteerFallback,
+        ...(parsed.provider === "codex" ? { executionMode: this.#codexExecutionMode(parsed.profileId) } : {}),
         ...(parsed.provider === "antigravity" ? {
           autoCompact: this.#agyAutoCompactOptions(),
           autoRetryAuth401: this.#agyAutoRetryAuth401Enabled(),
@@ -4819,17 +4789,21 @@ export class ProviderHub {
       internal: Boolean(savedPrefs?.internal) || isInternalVoiceCallThread({ cwd: res.thread?.cwd || effectiveCwd, preview: cleanText }),
       goalMode: useGoal || this.#goalController.get(threadId)?.active,
     });
-    if (res.turn?.id && !this.#completedTurnIds.has(res.turn.id)) {
-      this.#activeTurns.set(threadId, { turnId: res.turn.id, startedAt: Date.now() });
+    const responseTurnId = res.turn?.id || (res.steered ? expectedTurnId : "");
+    if (!this.#isCompleted(threadId, responseTurnId)
+      && !["completed", "interrupted", "failed"].includes(res.turn?.status)) {
+      if (responseTurnId && !res.steered) {
+        this.#activeTurns.set(threadId, { turnId: responseTurnId, startedAt: Date.now() });
+      }
+      this.#inflightStore.markStarted(threadId, {
+        cwd: res.thread?.cwd || effectiveCwd,
+        model: effectiveModel,
+        effort: effectiveEffort,
+        permissionMode: cleanPerm,
+        goalMode: Boolean(useGoal || this.#goalController.get(threadId)?.active),
+        resumeAttempts,
+      });
     }
-    this.#inflightStore.markStarted(threadId, {
-      cwd: res.thread?.cwd || effectiveCwd,
-      model: effectiveModel,
-      effort: effectiveEffort,
-      permissionMode: cleanPerm,
-      goalMode: Boolean(useGoal || this.#goalController.get(threadId)?.active),
-      resumeAttempts,
-    });
     if (isSystemResume) {
       return {
         ...res,
@@ -4857,11 +4831,11 @@ export class ProviderHub {
     const parsed = parseCompositeThreadId(threadId);
     if (preferNative && parsed.provider === "codex" && !(images && images.length)) {
       const codex = this.getProvider("codex");
-      const native = await codex.queueNative({
+      const native = await codex.queueNative?.({
         profileId: parsed.profileId,
         rawId: parsed.rawId,
         text,
-      }).catch(() => ({ supported: false }));
+      });
       if (native?.supported) {
         return { ...native, threadId, native: true, items: await this.listQueuedTurns(threadId) };
       }
@@ -4874,6 +4848,12 @@ export class ProviderHub {
       permissionMode: normalizePermissionMode(permissionMode),
       goalMode: Boolean(goalMode),
     });
+    try {
+      await this.#queue.flush();
+    } catch (error) {
+      this.#queue.cancel(threadId, entry.id);
+      throw error;
+    }
     if (!this.#activeTurns.has(threadId)) {
       this.#scheduleDeferredQueueDrain(50, threadId);
     }
@@ -4892,11 +4872,8 @@ export class ProviderHub {
 
   async listQueuedTurns(threadId) {
     parseCompositeThreadId(threadId);
-    const [nativeItems, controlItems] = await Promise.all([
-      this.#readNativeQueuedTurns(threadId),
-      Promise.resolve(this.#queue.list(threadId)),
-    ]);
-    return mergeQueuedTurnLists(nativeItems, controlItems);
+    const nativeItems = await this.#readNativeQueuedTurns(threadId);
+    return mergeQueuedTurnLists(nativeItems, this.#queue.list(threadId));
   }
 
   allQueuedTurns() {
@@ -4906,6 +4883,7 @@ export class ProviderHub {
   async cancelQueuedTurn(threadId, entryId) {
     parseCompositeThreadId(threadId);
     const ok = this.#queue.cancel(threadId, entryId);
+    if (ok) await this.#queue.flush();
     return { ok, threadId, items: await this.listQueuedTurns(threadId) };
   }
 
@@ -4941,6 +4919,7 @@ export class ProviderHub {
   }
 
   async updateQueuedTurn(threadId, entryId, {
+    reviewId,
     text,
     images,
     model,
@@ -4967,6 +4946,7 @@ export class ProviderHub {
       throw Object.assign(new Error("排队消息内容与图片不能同时为空"), { status: 400, code: "empty_queued_turn" });
     }
     const updated = this.#queue.update(threadId, cleanId, {
+      ...(reviewId !== undefined ? { reviewId } : {}),
       ...(nextText !== undefined ? { text: nextText } : {}),
       ...(nextImages !== undefined ? { images: nextImages } : {}),
       ...(model !== undefined ? { model } : {}),
@@ -4977,6 +4957,7 @@ export class ProviderHub {
     if (!updated) {
       throw Object.assign(new Error("该排队消息已进入发送中或不存在"), { status: 409, code: "queued_turn_locked" });
     }
+    await this.#queue.flush();
     return {
       ok: true,
       threadId,
@@ -5002,6 +4983,7 @@ export class ProviderHub {
     }
     let turnResult;
     try {
+      await this.#queue.flush();
       turnResult = await this.sendTurn({
         threadId,
         text: String(entry.text || ""),
@@ -5010,15 +4992,18 @@ export class ProviderHub {
         effort: entry.effort || "",
         permissionMode: entry.permissionMode || "workspace",
         steer: true,
+        allowInterruptOnSteerFallback: false,
         expectedTurnId: expectedTurnId || this.#activeTurns.get(threadId)?.turnId || "",
         goalMode: Boolean(entry.goalMode),
         writerConflictPolicy: "reject",
       });
     } catch (error) {
-      this.#queue.abortSteer(cleanId);
+      this.#queue.abortSteer(cleanId, error);
+      await this.#queue.flush();
       throw error;
     }
     this.#queue.completeSteer(threadId, cleanId, turnResult);
+    await this.#queue.flush();
     return {
       ok: true,
       threadId,
@@ -5037,16 +5022,23 @@ export class ProviderHub {
   async interrupt({ threadId, turnId = "" } = {}) {
     const parsed = parseCompositeThreadId(threadId);
     const provider = this.getProvider(parsed.provider);
+    const target = this.#activeTurns.get(threadId);
+    if (turnId && target?.turnId && target.turnId !== turnId) {
+      throw Object.assign(new Error("任务已切换，请刷新后再停止"), { code: "turn_changed", status: 409 });
+    }
     if (this.#goalController.get(threadId)?.active) {
       const stopped = await this.#goalController.disarm(threadId, { status: "stopped", stopReason: "interrupted" });
       this.#broadcast("goal_state", { threadId, goalState: stopped });
     }
     await this.#cancelPendingRequestsForThread(threadId).catch(() => {});
-    const result = await provider.interrupt({ profileId: parsed.profileId, rawId: parsed.rawId, turnId });
-    this.#inflightStore.clear(threadId);
-    if (this.#activeTurns.has(threadId)) {
-      this.#activeTurns.delete(threadId);
+    if (this.#activeTurns.get(threadId) !== target) {
+      throw Object.assign(new Error("任务已切换，请刷新后再停止"), { code: "turn_changed", status: 409 });
     }
+    const result = await provider.interrupt({ profileId: parsed.profileId, rawId: parsed.rawId, turnId: turnId || target?.turnId || "" });
+    const active = this.#activeTurns.get(threadId);
+    if (active && active !== target) return result;
+    this.#inflightStore.clear(threadId);
+    this.#activeTurns.delete(threadId);
     if (this.#queue.has(threadId)) {
       this.#scheduleDeferredQueueDrain(80, threadId);
     }
@@ -5445,6 +5437,7 @@ export class ProviderHub {
     this.#drainTimers.clear();
     await Promise.all([
       this.#queue.flush(),
+      this.#uploads.close(),
       this.#inflightStore.flush(),
       this.#metaStore.flush(),
       this.#goalController.flush(),

@@ -1,4 +1,7 @@
+import { lazyMobileItems, mobileTracePage } from "./mobile-traces.mjs";
+import { createCommandReceipts } from "./command-receipts.mjs";
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { pipeline } from "node:stream/promises";
 import { appendFileSync, createReadStream, mkdirSync, renameSync, statSync, writeSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import http from "node:http";
@@ -174,6 +177,19 @@ const MIME_TYPES = {
   ".otf": "font/otf",
 };
 
+async function sendFileStream(response, filePath, options) {
+  try {
+    await pipeline(createReadStream(filePath, options), response);
+  } catch (err) {
+    if (!["ERR_STREAM_PREMATURE_CLOSE", "ECONNRESET"].includes(err.code)) throw err;
+  }
+}
+
+async function requestImages(hub, threadId, images) {
+  if (!Array.isArray(images)) return [];
+  return images.some(img => img?.uploadRef) ? hub.resolveUploadedImages(threadId || "", images) : images;
+}
+
 const MAX_JSON_BODY_BYTES = 16 * 1024 * 1024;
 
 async function readJsonBody(request, maxBytes = MAX_JSON_BODY_BYTES) {
@@ -198,7 +214,13 @@ async function readJsonBody(request, maxBytes = MAX_JSON_BODY_BYTES) {
 async function serveStaticFile(response, urlPath, publicDir = PUBLIC_DIR, request = null) {
   let clean = decodeURIComponent(urlPath.split("?")[0] || "/");
   if (clean === "/") clean = "/index.html";
-  if (clean === "/m" || clean === "/m/") clean = "/mobile.html";
+  if (clean === "/m/") {
+    const queryIndex = urlPath.indexOf("?");
+    response.writeHead(307, { Location: "../m" + (queryIndex < 0 ? "" : urlPath.slice(queryIndex)), "Cache-Control": "no-store" });
+    response.end();
+    return;
+  }
+  if (clean === "/m") clean = "/mobile.html";
   const resolved = resolve(publicDir, `.${clean}`);
   if (!isSubpathOrEqual(publicDir, resolved)) {
     sendJson(response, 403, { error: { message: "禁止访问路径" } });
@@ -411,7 +433,7 @@ function compactTurnItemsForMobile(items, isRecent) {
   return out;
 }
 
-function compactThreadResultForMobile(result) {
+function compactThreadResultForMobile(result, lazyTraces = false) {
   if (!result || typeof result !== "object") return result;
   const thread = result.thread && typeof result.thread === "object" ? result.thread : null;
   if (!thread || !Array.isArray(thread.turns)) return result;
@@ -426,7 +448,9 @@ function compactThreadResultForMobile(result) {
         const isRecent = idx >= total - 5;
         return {
           ...turn,
-          items: compactTurnItemsForMobile(turn.items, isRecent),
+          items: lazyTraces
+            ? lazyMobileItems(turn, item => compactThreadItemForMobile(item, isRecent))
+            : compactTurnItemsForMobile(turn.items, isRecent),
         };
       }),
     },
@@ -461,18 +485,40 @@ export async function createAgentControlServer({
 } = {}) {
   const identity = await ensureInstanceIdentity({ dataDir });
   const bootId = randomUUID();
+  const receipts = createCommandReceipts(dataDir);
   const lineId = createHmac("sha256", identity.instanceId).update("looma-line-v1").digest("hex").slice(0, 32);
   const sseClients = new Set();
-  const broadcastSse = (eventName, payload) => {
-    const chunk = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
-    for (const res of [...sseClients]) {
-      if (res.writableEnded || res.destroyed) {
-        sseClients.delete(res);
-        continue;
-      }
-      res.write(chunk);
+  let telemetryRefresh = null;
+  let lastTelemetry = null;
+  const writeEvent = (res, chunk) => {
+    if (res.writableEnded || res.destroyed) {
+      sseClients.delete(res);
+      return;
     }
+    try {
+      // A suspended phone can stop reading for minutes. Bound the backlog per
+      // socket, letting it reconnect and resync, without pausing other clients.
+      if (res.writableLength < 1_048_576) {
+        res.write(chunk);
+        return;
+      }
+    } catch {}
+    sseClients.delete(res);
+    res.destroy();
   };
+  const broadcastSse = (eventName, payload) => {
+    if (eventName === "agent_telemetry") lastTelemetry = { value: payload, at: Date.now() };
+    if (!sseClients.size) return;
+    const chunk = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const res of sseClients) writeEvent(res, chunk);
+  };
+  function refreshTelemetry() {
+    if (telemetryRefresh || (lastTelemetry && Date.now() - lastTelemetry.at < 5_000)) return;
+    const previous = lastTelemetry;
+    telemetryRefresh = Promise.resolve().then(() => hub.getTelemetry()).then((snapshot) => {
+      if (snapshot && previous === lastTelemetry) broadcastSse("agent_telemetry", snapshot);
+    }).catch(() => {}).finally(() => { telemetryRefresh = null; });
+  }
   let hubRef = null;
   const projectTaskToVault = async (task, logs, { parentTitle = "", childTitles = [] } = {}) => {
     if (!dataDir) return;
@@ -2877,7 +2923,7 @@ export async function createAgentControlServer({
         const limit = Number(url.searchParams.get("limit") || 20);
         const compact = url.searchParams.get("compact") === "1" || url.searchParams.get("compact") === "true";
         const rawResult = await hub.readThread(threadId, { cursor, detail, limit });
-        const result = compact ? compactThreadResultForMobile(rawResult) : rawResult;
+        const result = compact ? compactThreadResultForMobile(rawResult, url.searchParams.get("trace") === "lazy") : rawResult;
         sendJson(response, 200, result, { requestId });
         return;
       }
@@ -2886,7 +2932,10 @@ export async function createAgentControlServer({
         const threadId = url.searchParams.get("id") || "";
         const turnId = url.searchParams.get("turnId") || "";
         context.threadId = threadId;
-        const result = await hub.readThreadTurnDetail(threadId, turnId);
+        const detail = await hub.readThreadTurnDetail(threadId, turnId);
+        const result = url.searchParams.has("traceKey")
+          ? mobileTracePage(detail, url.searchParams, item => compactThreadItemForMobile(item, true))
+          : detail;
         sendJson(response, 200, result, { requestId });
         return;
       }
@@ -3037,23 +3086,7 @@ export async function createAgentControlServer({
           response.end();
           return;
         }
-        await new Promise((resolveStream, rejectStream) => {
-          const rs = createReadStream(resolved.filePath, { start, end });
-          const onClose = () => {
-            rs.destroy();
-            resolveStream();
-          };
-          request.once("close", onClose);
-          rs.on("error", (err) => {
-            request.off("close", onClose);
-            rejectStream(err);
-          });
-          rs.on("end", () => {
-            request.off("close", onClose);
-            resolveStream();
-          });
-          rs.pipe(response);
-        });
+        await sendFileStream(response, resolved.filePath, { start, end });
         return;
       }
 
@@ -3061,6 +3094,8 @@ export async function createAgentControlServer({
         const body = await readJsonBody(request, 85 * 1024 * 1024);
         context.threadId = body.threadId || "";
         const result = await hub.saveUploadedFiles({
+          operation: body.operation, uploadId: body.uploadId, index: body.index,
+          offset: body.offset, dataBase64: body.dataBase64,
           threadId: body.threadId || "",
           files: Array.isArray(body.files) ? body.files : [],
         });
@@ -3199,17 +3234,23 @@ export async function createAgentControlServer({
         return;
       }
 
+      if (pathname === "/api/delivery/status" && request.method === "POST") {
+        const body = await readJsonBody(request, 4096);
+        sendJson(response, 200, receipts.status(body.clientRequestId), { requestId });
+        return;
+      }
+
       if (pathname === "/api/thread/new" && request.method === "POST") {
         const body = await readJsonBody(request);
         const text = String(body.text ?? body.prompt ?? "");
         const rawCwd = String(body.cwd || "").trim();
         const expandedCwd = rawCwd ? expandHomePath(rawCwd, env) : "";
-        const result = await hub.startThread({
+        const result = await receipts.run(pathname, body, async () => hub.startThread({
           provider: body.provider || "codex",
           profileId: body.profileId || "default",
           cwd: expandedCwd,
           text,
-          images: Array.isArray(body.images) ? body.images : [],
+          images: await requestImages(hub, "", body.images),
           model: body.model || "",
           effort: body.effort || "",
           permissionMode: body.permissionMode || "workspace",
@@ -3220,7 +3261,7 @@ export async function createAgentControlServer({
           ...(body.sourceThreadId ? { sourceThreadId: String(body.sourceThreadId) } : {}),
           ...(body.taskTitle ? { taskTitle: String(body.taskTitle) } : {}),
           ...(body.taskMode ? { taskMode: String(body.taskMode) } : {}),
-        });
+        }));
         sendJson(response, 200, result, { requestId });
         return;
       }
@@ -3241,20 +3282,21 @@ export async function createAgentControlServer({
         const body = await readJsonBody(request);
         context.threadId = body.threadId || "";
         const text = String(body.text ?? body.prompt ?? "");
-        const result = await hub.sendTurn({
+        const result = await receipts.run(pathname, body, async () => hub.sendTurn({
           threadId: body.threadId,
           cwd: body.cwd || "",
           text,
-          images: Array.isArray(body.images) ? body.images : [],
+          images: await requestImages(hub, body.threadId, body.images),
           model: body.model || "",
           effort: body.effort || "",
           permissionMode: body.permissionMode || "",
           steer: Boolean(body.steer),
+          allowInterruptOnSteerFallback: body.allowInterruptOnSteerFallback !== false,
           expectedTurnId: body.expectedTurnId || "",
           runMode: body.runMode || "normal",
           goalMode: Boolean(body.goalMode),
           writerConflictPolicy: body.writerConflictPolicy || "reject",
-        });
+        }));
         sendJson(response, 200, result, { requestId });
         return;
       }
@@ -3281,16 +3323,16 @@ export async function createAgentControlServer({
       if (pathname === "/api/thread/queue" && request.method === "POST") {
         const body = await readJsonBody(request);
         context.threadId = body.threadId || "";
-        const result = await hub.queueTurn({
+        const result = await receipts.run(pathname, body, async () => hub.queueTurn({
           threadId: body.threadId,
           text: String(body.text ?? body.prompt ?? ""),
-          images: Array.isArray(body.images) ? body.images : [],
+          images: await requestImages(hub, body.threadId, body.images),
           model: body.model || "",
           effort: body.effort || "",
           permissionMode: body.permissionMode || "workspace",
           goalMode: Boolean(body.goalMode),
           preferNative: Boolean(body.preferNative),
-        });
+        }));
         sendJson(response, 200, result, { requestId });
         return;
       }
@@ -3299,10 +3341,11 @@ export async function createAgentControlServer({
         const body = await readJsonBody(request);
         context.threadId = body.threadId || "";
         const result = await hub.updateQueuedTurn(body.threadId, body.id, {
+          ...(Object.hasOwn(body, "reviewId") ? { reviewId: String(body.reviewId || "") } : {}),
           ...(Object.hasOwn(body, "text") || Object.hasOwn(body, "prompt")
             ? { text: String(body.text ?? body.prompt ?? "") }
             : {}),
-          ...(Object.hasOwn(body, "images") ? { images: Array.isArray(body.images) ? body.images : [] } : {}),
+          ...(Object.hasOwn(body, "images") ? { images: await requestImages(hub, body.threadId, body.images) } : {}),
           ...(Object.hasOwn(body, "model") ? { model: body.model || "" } : {}),
           ...(Object.hasOwn(body, "effort") ? { effort: body.effort || "" } : {}),
           ...(Object.hasOwn(body, "permissionMode") ? { permissionMode: body.permissionMode || "workspace" } : {}),
@@ -3443,13 +3486,14 @@ export async function createAgentControlServer({
           "Cache-Control": "private, max-age=300",
           "X-Content-Type-Options": "nosniff",
         });
-        createReadStream(info.path).pipe(response);
+        await sendFileStream(response, info.path);
         return;
       }
 
       if (pathname === "/api/wechat/capture" && request.method === "POST") {
-        const body = await readJsonBody(request).catch(() => ({}));
+        const body = await readJsonBody(request);
         const result = await wechatImportService.captureFromDesktop({
+          captureRequestId: body?.captureRequestId,
           mode: "transfer",
           captureScreenshots: body?.captureScreenshots,
           recentCount: body?.recentCount,
@@ -3609,11 +3653,9 @@ export async function createAgentControlServer({
       }
 
       if (pathname === "/api/events" && request.method === "GET") {
-        let clientClosed = false;
-        request.on("close", () => {
-          clientClosed = true;
-          sseClients.delete(response);
-        });
+        const remove = () => sseClients.delete(response);
+        response.once("close", remove);
+        response.once("error", remove);
         response.writeHead(200, {
           "Content-Type": "text/event-stream; charset=utf-8",
           "Cache-Control": "no-cache, no-store",
@@ -3629,16 +3671,17 @@ export async function createAgentControlServer({
           pendingRequests: hub.allPendingRequests(),
           pendingHumanVerifications: humanVerify.listPending(),
           queuedTurns: hub.allQueuedTurns(),
-          telemetry: await hub.getTelemetry().catch(() => null),
+          telemetry: lastTelemetry?.value ?? null,
           remote: canManageRemote ? remoteSnap : { ...remoteSnap, pairUrl: "" },
           tunnel: quickTunnel.statusSnapshot({ includeSecrets: canManageRemote }),
           lan: getLanStatusSnapshot({ sameLan }),
           update: updateService.statusSnapshot(),
           notifications: notificationService.getPublicConfig(),
         };
-        if (clientClosed || response.writableEnded) return;
-        response.write(`retry: 2000\n\nevent: ready\ndata: ${JSON.stringify(initial)}\n\n`);
+        if (response.destroyed || response.writableEnded) return;
         sseClients.add(response);
+        writeEvent(response, `retry: 2000\n\nevent: ready\ndata: ${JSON.stringify(initial)}\n\n`);
+        refreshTelemetry();
         return;
       }
 
@@ -4047,7 +4090,10 @@ export async function createAgentControlServer({
       }
 
       if (request.method === "GET" || request.method === "HEAD") {
-        await serveStaticFile(response, request.url || pathname, publicDir, request);
+        // Older relays redirect every device to the instance root after pairing.
+        const phoneRoot = viaRelay && pathname === "/" && url.searchParams.get("view") !== "desktop"
+          && /AgentRemote|HarmonyOS|OpenHarmony|Mobile|Android|iPhone|iPad/i.test(request.headers["user-agent"] || "");
+        await serveStaticFile(response, phoneRoot ? "/m" : request.url || pathname, publicDir, request);
         return;
       }
 
@@ -4104,6 +4150,7 @@ export async function createAgentControlServer({
 
   const closeResources = async () => {
     clearInterval(heartbeat);
+    receipts.close();
     if (weeklyMemoryStartupTimer) {
       clearTimeout(weeklyMemoryStartupTimer);
       weeklyMemoryStartupTimer = null;
@@ -4154,6 +4201,7 @@ export async function createAgentControlServer({
     humanVerify,
     usageAnalytics,
     identity,
+    get streamCount() { return sseClients.size; },
     get port() {
       return actualPort;
     },

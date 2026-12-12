@@ -63,6 +63,7 @@ export class RemoteBridge {
   #ws = null;
   #reconnectTimer = null;
   #heartbeatTimer = null;
+  #heartbeatCheck = null;
   #reconnectAttempt = 0;
   #closed = false;
   #state = "unpaired";
@@ -70,6 +71,7 @@ export class RemoteBridge {
   #lastConnectedAt = null;
   #lastDisconnect = null;
   #inFlightAborts = new Map();
+  #responseWindows = new Map();
   #incomingRequestStreams = new Map();
   #onStateChange;
   #internalAuthToken = "";
@@ -220,6 +222,7 @@ export class RemoteBridge {
       throw Object.assign(new Error("请填写中继地址和邀请码"), { status: 400 });
     }
     const response = await fetch(new URL("/relay/register", cleanUrl), {
+      signal: AbortSignal.timeout(15_000),
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -243,6 +246,9 @@ export class RemoteBridge {
       pairUrl: payload.pairUrl,
       pairedAt: Date.now(),
     });
+    // A new registration must never reuse the old relay transport.
+    const old = this.#releaseSocket();
+    try { old?.close(1000, "repaired"); } catch {}
     this.#appShares = {};
     await unlink(relayAppSharesPath(this.#dataDir)).catch(() => {});
     this.#reconnectAttempt = 0;
@@ -252,15 +258,11 @@ export class RemoteBridge {
   }
 
   async unpair() {
-    clearTimeout(this.#reconnectTimer);
-    this.#reconnectTimer = null;
-    this.#stopHeartbeat();
-    this.#clearSendQueues();
-    this.#activeAppRequests = 0;
-    this.#activeAppSse = 0;
-    this.#incomingRequestStreams.clear();
+    const old = this.#releaseSocket();
+    try { old?.close(1000, "unpaired"); } catch {}
     if (this.#auth?.relayUrl && this.#auth?.instanceId && this.#auth?.hostSecret) {
       await fetch(new URL("/relay/revoke", this.#auth.relayUrl), {
+        signal: AbortSignal.timeout(10_000),
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -271,10 +273,6 @@ export class RemoteBridge {
     }
     this.#auth = null;
     this.#appShares = {};
-    if (this.#ws) {
-      try { this.#ws.close(1000, "unpaired"); } catch {}
-      this.#ws = null;
-    }
     await unlink(relayAuthPath(this.#dataDir)).catch(() => {});
     await unlink(relayAppSharesPath(this.#dataDir)).catch(() => {});
     this.#state = this.#disabled ? "disabled" : "unpaired";
@@ -510,7 +508,25 @@ export class RemoteBridge {
     return { ok: true, relayShareId: cleanId };
   }
 
+  #releaseSocket() {
+    const old = this.#ws;
+    this.#ws = null;
+    clearTimeout(this.#reconnectTimer);
+    this.#reconnectTimer = null;
+    this.#stopHeartbeat();
+    this.#clearSendQueues();
+    this.#activeAppRequests = 0;
+    this.#activeAppSse = 0;
+    this.#incomingRequestStreams.clear();
+    for (const controller of this.#inFlightAborts.values()) controller.abort();
+    this.#inFlightAborts.clear();
+    this.#responseWindows.clear();
+    return old;
+  }
+
   #stopHeartbeat() {
+    clearTimeout(this.#heartbeatCheck);
+    this.#heartbeatCheck = null;
     clearInterval(this.#heartbeatTimer);
     this.#heartbeatTimer = null;
   }
@@ -645,9 +661,7 @@ export class RemoteBridge {
     if (this.#ws && (this.#ws.readyState === WebSocket.OPEN || this.#ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
-    clearTimeout(this.#reconnectTimer);
-    this.#reconnectTimer = null;
-    this.#stopHeartbeat();
+    this.#releaseSocket();
     this.#state = "connecting";
     this.#emitState();
 
@@ -656,17 +670,23 @@ export class RemoteBridge {
       headers: {
         "x-instance-id": this.#auth.instanceId,
         "x-host-secret": this.#auth.hostSecret,
-        "x-relay-caps": "stream-v1",
+        "x-relay-caps": "stream-v1,response-window-v1",
       },
     });
     this.#ws = ws;
     let openedAt = 0;
-    let lastInboundAt = Date.now();
+    let lastInboundAt = performance.now();
+    const received = () => {
+      if (this.#ws !== ws) return;
+      lastInboundAt = performance.now();
+      clearTimeout(this.#heartbeatCheck);
+      this.#heartbeatCheck = null;
+    };
 
     ws.on("open", () => {
+      if (this.#ws !== ws) { ws.terminate(); return; }
       openedAt = Date.now();
-      lastInboundAt = openedAt;
-      this.#reconnectAttempt = 0;
+      received();
       this.#state = "connected";
       this.#lastError = "";
       this.#lastConnectedAt = openedAt;
@@ -674,14 +694,17 @@ export class RemoteBridge {
 
       this.#stopHeartbeat();
       this.#heartbeatTimer = setInterval(() => {
-        if (this.#ws !== ws || ws.readyState !== WebSocket.OPEN) {
-          this.#stopHeartbeat();
-          return;
-        }
-        if (Date.now() - lastInboundAt > this.#heartbeatTimeoutMs) {
-          this.#lastError = "中继心跳超时，正在重连";
-          try { ws.terminate(); } catch {}
-          return;
+        if (this.#ws !== ws || ws.readyState !== WebSocket.OPEN || this.#heartbeatCheck) return;
+        if (performance.now() - lastInboundAt > this.#heartbeatTimeoutMs) {
+          // The event loop can resume after sleep or a long file operation
+          // before queued pong frames are dispatched. Verify with a fresh ping.
+          this.#heartbeatCheck = setTimeout(() => {
+            if (this.#ws !== ws) return;
+            this.#heartbeatCheck = null;
+            this.#lastError = "中继心跳超时，正在重连";
+            try { ws.terminate(); } catch {}
+          }, Math.max(200, Math.min(500, this.#heartbeatIntervalMs)));
+          this.#heartbeatCheck.unref?.();
         }
         try { ws.ping(); } catch {}
         const pingBufferCap = Math.max(this.#wsHighWaterMark * 8, 2 * 1024 * 1024);
@@ -692,20 +715,23 @@ export class RemoteBridge {
       this.#heartbeatTimer.unref?.();
     });
 
-    ws.on("pong", () => {
-      lastInboundAt = Date.now();
-    });
-
-    ws.on("ping", () => {
-      lastInboundAt = Date.now();
-    });
-
+    ws.on("pong", received);
+    ws.on("ping", received);
     ws.on("message", (raw) => {
-      lastInboundAt = Date.now();
+      if (this.#ws !== ws) return;
+      received();
       let msg;
       try {
         msg = JSON.parse(String(raw));
       } catch {
+        return;
+      }
+      if (msg.type === "http_response_credit") {
+        const flow = this.#responseWindows.get(msg.requestId);
+        if (flow && Number.isSafeInteger(msg.bytes) && msg.bytes > 0) {
+          flow.available = Math.min(flow.limit, flow.available + msg.bytes);
+          flow.resume?.();
+        }
         return;
       }
       if (msg.type === "pong" || msg.type === "registered") {
@@ -751,20 +777,13 @@ export class RemoteBridge {
     });
 
     ws.on("error", (error) => {
+      if (this.#ws !== ws) return;
       this.#lastError = error?.message || "中继连接错误";
     });
 
     ws.on("close", (code, reason) => {
-      if (this.#ws === ws) {
-        this.#ws = null;
-        this.#stopHeartbeat();
-        this.#clearSendQueues();
-        this.#activeAppRequests = 0;
-        this.#activeAppSse = 0;
-      }
-      this.#incomingRequestStreams.clear();
-      for (const controller of this.#inFlightAborts.values()) controller.abort();
-      this.#inFlightAborts.clear();
+      if (this.#ws !== ws) return;
+      this.#releaseSocket();
       const reasonText = Buffer.isBuffer(reason) ? reason.toString("utf8") : String(reason || "");
       if (!this.#closed && code !== 1000) {
         const disconnectInfo = {
@@ -806,9 +825,27 @@ export class RemoteBridge {
   }
 
   async #sendChunkedBytes(ws, requestId, value, signal, options = {}) {
-    const chunkLimit = this.#responseChunkBytes;
+    const flow = this.#responseWindows.get(requestId);
+    const chunkLimit = Math.min(this.#responseChunkBytes, flow?.limit || Infinity);
     for (let offset = 0; offset < value.length; offset += chunkLimit) {
       const slice = value.subarray(offset, offset + chunkLimit);
+      if (flow) {
+        // Each flow has a single sequential reader. Stop just this reader
+        // until the relay drains bytes to the phone, never the shared socket.
+        while (flow.available < slice.length) {
+          if (signal.aborted || this.#ws !== ws) return false;
+          await new Promise(resolve => {
+            const resume = () => {
+              signal.removeEventListener("abort", resume);
+              flow.resume = null;
+              resolve();
+            };
+            flow.resume = resume;
+            signal.addEventListener("abort", resume, { once: true });
+          });
+        }
+        flow.available -= slice.length;
+      }
       const sent = await this.#sendWsJson(ws, {
         type: "http_response_chunk",
         requestId,
@@ -856,6 +893,10 @@ export class RemoteBridge {
 
     const abortController = new AbortController();
     this.#inFlightAborts.set(requestId, abortController);
+    const limit = msg.responseWindowBytes;
+    if (Number.isSafeInteger(limit) && limit >= 256 * 1024 && limit <= 4 * 1024 * 1024) {
+      this.#responseWindows.set(requestId, { limit, available: limit, resume: null });
+    }
     try {
       const rawPath = String(msg.path || "/");
       if (!rawPath.startsWith("/") || rawPath.startsWith("//") || rawPath.includes("\\") || /^\/%(?:2f|5c)/i.test(rawPath)) {
@@ -1086,27 +1127,23 @@ export class RemoteBridge {
           this.#activeAppRequests = Math.max(0, this.#activeAppRequests - 1);
         }
       }
-      this.#inFlightAborts.delete(requestId);
+      if (this.#inFlightAborts.get(requestId) === abortController) {
+        this.#inFlightAborts.delete(requestId);
+        this.#responseWindows.delete(requestId);
+      }
     }
   }
 
   async close() {
     this.#closed = true;
-    clearTimeout(this.#reconnectTimer);
-    this.#reconnectTimer = null;
-    this.#stopHeartbeat();
-    this.#clearSendQueues();
-    this.#activeAppRequests = 0;
-    this.#activeAppSse = 0;
-    this.#incomingRequestStreams.clear();
-    for (const controller of this.#inFlightAborts.values()) controller.abort();
-    this.#inFlightAborts.clear();
-    if (this.#ws) {
-      const ws = this.#ws;
-      this.#ws = null;
+    const ws = this.#releaseSocket();
+    this.#state = "disconnected";
+    if (ws) {
       await new Promise((resolveClose) => {
-        ws.once("close", resolveClose);
-        try { ws.close(1000, "shutdown"); } catch { resolveClose(); }
+        const timer = setTimeout(() => { try { ws.terminate(); } catch {} resolveClose(); }, 1500);
+        timer.unref?.();
+        ws.once("close", () => { clearTimeout(timer); resolveClose(); });
+        try { ws.close(1000, "shutdown"); } catch { clearTimeout(timer); resolveClose(); }
       });
     }
   }

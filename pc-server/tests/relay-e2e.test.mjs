@@ -1,3 +1,4 @@
+import { deferCleanup } from "./helpers/cleanup.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -11,6 +12,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { WebSocket } from "ws";
 import { createRelayServer, extractRequestPublicIp } from "../relay/relay-server.mjs";
 import { RemoteBridge, relayAuthPath } from "../src/remote-bridge.mjs";
+import { uploadAttachments } from "../public/mobile-upload.js";
 import { createAgentControlServer } from "../src/server.mjs";
 
 const MOCK_CODEX_BIN = fileURLToPath(new URL("./helpers/mock-codex-cli.mjs", import.meta.url));
@@ -33,7 +35,7 @@ test("Relay + RemoteBridge end-to-end pairing, cookie auth, SSE tunneling, offli
   const root = await mkdtemp(resolve(os.tmpdir(), "ac-relay-e2e-"));
   const dataDir = resolve(root, "data");
   await mkdir(dataDir, { recursive: true });
-  t.after(() => rm(root, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   const relay = createRelayServer({
     port: 0,
@@ -41,7 +43,7 @@ test("Relay + RemoteBridge end-to-end pairing, cookie auth, SSE tunneling, offli
     dataPath: resolve(root, "relay-state.json"),
   });
   await relay.start();
-  t.after(() => relay.close());
+  deferCleanup(t, () => relay.close());
 
   const srv = await createAgentControlServer({
     port: 0,
@@ -59,7 +61,7 @@ test("Relay + RemoteBridge end-to-end pairing, cookie auth, SSE tunneling, offli
   });
   await srv.start();
   let serverClosed = false;
-  t.after(async () => {
+  deferCleanup(t, async () => {
     if (!serverClosed) await srv.close();
   });
 
@@ -130,6 +132,27 @@ test("Relay + RemoteBridge end-to-end pairing, cookie auth, SSE tunneling, offli
   assert.match(refreshedCookie, /Max-Age=2592000/i);
   assert.match(refreshedCookie, new RegExp(`Path=/i/${instanceId}/`));
 
+  // Both first pairing and legacy relay root navigation must open the mobile
+  // page under the same instance and preserve the first-party session.
+  const phoneHeaders = { "User-Agent": "Fixture/1.0 (AgentRemote; HarmonyOS; Mobile)" };
+  const phone = await fetch(pairData.pairUrl, { redirect: "manual", headers: phoneHeaders });
+  assert.equal(phone.headers.get("location"), "/i/" + instanceId + "/m");
+  assert.equal(connectRes.headers.get("location"), "/i/" + instanceId + "/");
+  for (const path of ["/", "/m"]) {
+    const page = await fetch(relay.url + "/i/" + instanceId + path, { headers: { ...phoneHeaders, Cookie: cookieHeader } });
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get("set-cookie") || "", /Max-Age=2592000/);
+    const html = await page.text();
+    assert.ok(html.includes('src="./mobile.js?'));
+    assert.ok(html.includes('href="./mobile.css?'));
+  }
+  const lite = "/i/" + instanceId + "/health?lite=1";
+  assert.equal((await fetch(relay.url + lite)).status, 401);
+  const proxiedHealth = await (await fetch(relay.url + lite, { headers: { Cookie: cookieHeader } })).json();
+  const localHealth = await (await fetch(srv.url + "/health?lite=1")).json();
+  assert.ok(proxiedHealth.lineId && proxiedHealth.lineId === localHealth.lineId);
+  assert.equal(proxiedHealth.bootId, localHealth.bootId);
+
   // Tunneled API & HTML through Relay.
   const proxiedProviders = await fetch(`${relay.url}/i/${instanceId}/api/providers`, {
     headers: { Cookie: cookieHeader },
@@ -185,7 +208,7 @@ test("Relay + RemoteBridge streams multi-MB image payloads without heartbeat dro
   const root = await mkdtemp(resolve(os.tmpdir(), "ac-relay-img-e2e-"));
   const dataDir = resolve(root, "data");
   await mkdir(dataDir, { recursive: true });
-  t.after(() => rm(root, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   const relay = createRelayServer({
     port: 0,
@@ -195,7 +218,7 @@ test("Relay + RemoteBridge streams multi-MB image payloads without heartbeat dro
     requestTimeoutMs: 15_000,
   });
   await relay.start();
-  t.after(() => relay.close());
+  deferCleanup(t, () => relay.close());
 
   const srv = await createAgentControlServer({
     port: 0,
@@ -217,7 +240,7 @@ test("Relay + RemoteBridge streams multi-MB image payloads without heartbeat dro
     },
   });
   await srv.start();
-  t.after(() => srv.close());
+  deferCleanup(t, () => srv.close());
 
   const inviteRes = await fetch(`${relay.url}/admin/invites`, {
     method: "POST",
@@ -247,7 +270,7 @@ test("Relay + RemoteBridge streams multi-MB image payloads without heartbeat dro
 
   // Open SSE stream over Relay to verify no multi-MB base64 payloads leak through events.
   const sseAbort = new AbortController();
-  t.after(() => sseAbort.abort());
+  deferCleanup(t, () => sseAbort.abort());
   const sseChunks = [];
   const sseRes = await fetch(`${relay.url}/i/${instanceId}/api/events`, {
     headers: { Cookie: cookieHeader, Accept: "text/event-stream" },
@@ -269,6 +292,36 @@ test("Relay + RemoteBridge streams multi-MB image payloads without heartbeat dro
   })();
 
   // Construct ~1.2MB base64 JPEG payload (>64KB threshold -> triggers stream-v1 request chunking).
+  // A 22 MiB file used to exceed the relay body limit after base64 encoding.
+  const data = Buffer.alloc(22 * 1024 * 1024 + 123, 0xcd);
+  for (let i = 0; i < data.length; i += 4096) data.writeUInt32LE(i, i);
+  const read = async blob => "data:application/octet-stream;base64," + Buffer.from(await blob.arrayBuffer()).toString("base64");
+  const uploadCalls = [];
+  const { savedFiles } = await uploadAttachments("claude:default:fake-queue-thread", [
+    { name: "中继大附件.dat", type: "application/octet-stream", file: new Blob([data]) },
+  ], {
+    read, wait: async () => {},
+    post: async (path, body) => {
+      const payload = JSON.stringify(body);
+      assert.ok(Buffer.byteLength(payload) < 3 * 1024 * 1024);
+      const res = await fetch(relay.url + "/i/" + instanceId + path, {
+        method: "POST", headers: { Cookie: cookieHeader, "Content-Type": "application/json" }, body: payload,
+      });
+      const result = await res.json();
+      assert.equal(res.status, 200, JSON.stringify(result.error));
+      const key = [body.operation, body.offset].join(":");
+      const first = !uploadCalls.includes(key);
+      uploadCalls.push(key);
+      if (first && (body.offset === 0 || body.operation === "commit")) throw new TypeError("simulated dropped response");
+      return result;
+    },
+  });
+  assert.equal(uploadCalls.filter(k => k === "begin:").length, 1);
+  assert.equal(uploadCalls.filter(k => k === "part:0").length, 2);
+  assert.equal(uploadCalls.filter(k => k === "commit:").length, 2);
+  assert.equal(savedFiles[0].size, data.length);
+  assert.deepEqual(await readFile(savedFiles[0].path), data);
+
   const largeBase64 = Buffer.alloc(900 * 1024, 0x55).toString("base64");
   const largeDataUrl = `data:image/jpeg;base64,${largeBase64}`;
 
@@ -334,6 +387,7 @@ test("Relay + RemoteBridge streams multi-MB image payloads without heartbeat dro
   const remoteStatus = await (await fetch(`${srv.url}/api/remote`)).json();
   assert.equal(relayHealth.onlineHosts, 1);
   assert.equal(remoteStatus.connected, true);
+  assert.equal(remoteStatus.lastDisconnect, null);
 
   sseAbort.abort();
   await drainSse;
@@ -365,7 +419,7 @@ test("Relay + RemoteBridge + LocalApps gzip compression, zero double-compression
   const dataDir = resolve(root, "data");
   const appsDir = resolve(dataDir, "apps");
   await mkdir(appsDir, { recursive: true });
-  t.after(() => rm(root, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   const mockBootstrapPayload = JSON.stringify({
     ok: true,
@@ -426,7 +480,7 @@ test("Relay + RemoteBridge + LocalApps gzip compression, zero double-compression
     res.end(mockBootstrapPayload);
   });
   await new Promise((resolveListen) => mockUpstream.listen(0, "127.0.0.1", resolveListen));
-  t.after(() => new Promise((resolveClose) => mockUpstream.close(resolveClose)));
+  deferCleanup(t, () => new Promise((resolveClose) => mockUpstream.close(resolveClose)));
   const mockAddr = mockUpstream.address();
   const mockPort = typeof mockAddr === "object" && mockAddr ? mockAddr.port : 0;
 
@@ -446,7 +500,7 @@ test("Relay + RemoteBridge + LocalApps gzip compression, zero double-compression
     dataPath: resolve(root, "relay-state.json"),
   });
   await relay.start();
-  t.after(() => relay.close());
+  deferCleanup(t, () => relay.close());
 
   const srv = await createAgentControlServer({
     port: 0,
@@ -463,7 +517,7 @@ test("Relay + RemoteBridge + LocalApps gzip compression, zero double-compression
     },
   });
   await srv.start();
-  t.after(() => srv.close());
+  deferCleanup(t, () => srv.close());
 
   const inviteRes = await fetch(`${relay.url}/admin/invites`, {
     method: "POST",
@@ -550,7 +604,7 @@ test("Relay + RemoteBridge + LocalApps gzip compression, zero double-compression
 
   // 4) SSE over Relay skips gzip even with Accept-Encoding: gzip
   const sseAbort = new AbortController();
-  t.after(() => sseAbort.abort());
+  deferCleanup(t, () => sseAbort.abort());
   const sseRes = await fetch(`${relay.url}/i/${instanceId}/api/events`, {
     headers: {
       Cookie: cookieHeader,
@@ -572,7 +626,7 @@ test("Relay single-app share links isolate scope, support readOnly mode, and rev
   const dataDir = resolve(root, "data");
   const appsDir = resolve(dataDir, "apps");
   await mkdir(appsDir, { recursive: true });
-  t.after(() => rm(root, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   let lastDemoHeaders = {};
   const mockDemoBoard = http.createServer((req, res) => {
@@ -597,7 +651,7 @@ test("Relay single-app share links isolate scope, support readOnly mode, and rev
     res.end(JSON.stringify({ error: { message: "Not Found" } }));
   });
   await new Promise((resolveListen) => mockDemoBoard.listen(0, "127.0.0.1", resolveListen));
-  t.after(() => new Promise((resolveClose) => mockDemoBoard.close(resolveClose)));
+  deferCleanup(t, () => new Promise((resolveClose) => mockDemoBoard.close(resolveClose)));
   const demoPort = mockDemoBoard.address().port;
 
   const mockOtherApp = http.createServer((req, res) => {
@@ -605,7 +659,7 @@ test("Relay single-app share links isolate scope, support readOnly mode, and rev
     res.end("<!doctype html><html><body>Other App</body></html>");
   });
   await new Promise((resolveListen) => mockOtherApp.listen(0, "127.0.0.1", resolveListen));
-  t.after(() => new Promise((resolveClose) => mockOtherApp.close(resolveClose)));
+  deferCleanup(t, () => new Promise((resolveClose) => mockOtherApp.close(resolveClose)));
   const otherPort = mockOtherApp.address().port;
 
   await writeFile(
@@ -625,7 +679,7 @@ test("Relay single-app share links isolate scope, support readOnly mode, and rev
     dataPath: resolve(root, "relay-state.json"),
   });
   await relay.start();
-  t.after(() => relay.close());
+  deferCleanup(t, () => relay.close());
 
   const srv = await createAgentControlServer({
     port: 0,
@@ -642,7 +696,7 @@ test("Relay single-app share links isolate scope, support readOnly mode, and rev
     },
   });
   await srv.start();
-  t.after(() => srv.close());
+  deferCleanup(t, () => srv.close());
 
   const inviteRes = await fetch(`${relay.url}/admin/invites`, {
     method: "POST",
@@ -816,7 +870,7 @@ test("LocalApps SSE flushes headers immediately with empty initial body and abor
   const dataDir = resolve(root, "data");
   const appsDir = resolve(dataDir, "apps");
   await mkdir(appsDir, { recursive: true });
-  t.after(() => rm(root, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   let upstreamClosedCount = 0;
   const mockSseApp = http.createServer((req, res) => {
@@ -837,7 +891,7 @@ test("LocalApps SSE flushes headers immediately with empty initial body and abor
     res.end(JSON.stringify({ ok: false }));
   });
   await new Promise((resolveListen) => mockSseApp.listen(0, "127.0.0.1", resolveListen));
-  t.after(() => {
+  deferCleanup(t, () => {
     mockSseApp.closeAllConnections?.();
     return new Promise((resolveClose) => mockSseApp.close(resolveClose));
   });
@@ -859,7 +913,7 @@ test("LocalApps SSE flushes headers immediately with empty initial body and abor
     dataPath: resolve(root, "relay-state.json"),
   });
   await relay.start();
-  t.after(() => relay.close());
+  deferCleanup(t, () => relay.close());
 
   const srv = await createAgentControlServer({
     port: 0,
@@ -876,7 +930,7 @@ test("LocalApps SSE flushes headers immediately with empty initial body and abor
     },
   });
   await srv.start();
-  t.after(() => srv.close());
+  deferCleanup(t, () => srv.close());
 
   const inviteRes = await fetch(`${relay.url}/admin/invites`, {
     method: "POST",
@@ -907,7 +961,7 @@ test("LocalApps SSE flushes headers immediately with empty initial body and abor
   // 1) Direct proxy flushes SSE response head immediately without waiting for first body byte.
   const directAbort = new AbortController();
   const directTimer = setTimeout(() => directAbort.abort(), 1500);
-  t.after(() => {
+  deferCleanup(t, () => {
     clearTimeout(directTimer);
     directAbort.abort();
   });
@@ -926,7 +980,7 @@ test("LocalApps SSE flushes headers immediately with empty initial body and abor
   const prevClosed = upstreamClosedCount;
   const relayAbort = new AbortController();
   const relayTimer = setTimeout(() => relayAbort.abort(), 1500);
-  t.after(() => {
+  deferCleanup(t, () => {
     clearTimeout(relayTimer);
     relayAbort.abort();
   });
@@ -949,7 +1003,7 @@ test("Relay cancels in-flight requests immediately when host WebSocket is replac
   const dataDir = resolve(root, "data");
   const appsDir = resolve(dataDir, "apps");
   await mkdir(appsDir, { recursive: true });
-  t.after(() => rm(root, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   let slowReceived = false;
   let slowResRef = null;
@@ -966,7 +1020,7 @@ test("Relay cancels in-flight requests immediately when host WebSocket is replac
     res.end(JSON.stringify({ ok: true }));
   });
   await new Promise((resolveListen) => mockSlowApp.listen(0, "127.0.0.1", resolveListen));
-  t.after(() => {
+  deferCleanup(t, () => {
     try { slowResRef?.end(); } catch {}
     mockSlowApp.closeAllConnections?.();
     return new Promise((resolveClose) => mockSlowApp.close(resolveClose));
@@ -990,7 +1044,7 @@ test("Relay cancels in-flight requests immediately when host WebSocket is replac
     requestTimeoutMs: 15_000,
   });
   await relay.start();
-  t.after(() => relay.close());
+  deferCleanup(t, () => relay.close());
 
   const srv = await createAgentControlServer({
     port: 0,
@@ -1007,7 +1061,7 @@ test("Relay cancels in-flight requests immediately when host WebSocket is replac
     },
   });
   await srv.start();
-  t.after(() => srv.close());
+  deferCleanup(t, () => srv.close());
 
   const inviteRes = await fetch(`${relay.url}/admin/invites`, {
     method: "POST",
@@ -1051,7 +1105,7 @@ test("Relay cancels in-flight requests immediately when host WebSocket is replac
       "x-relay-caps": "stream-v1",
     },
   });
-  t.after(() => {
+  deferCleanup(t, () => {
     try { replacementWs.close(); } catch {}
   });
   replacementWs.on("message", (raw) => {
@@ -1109,7 +1163,7 @@ test("Relay and RemoteBridge enforce /apps/* concurrency quota (429) while keepi
     res.end(JSON.stringify({ ok: true }));
   });
   await new Promise((r) => mockSlowApp.listen(0, "127.0.0.1", r));
-  t.after(async () => {
+  deferCleanup(t, async () => {
     for (const res of heldResponses.splice(0)) {
       try { res.end(); } catch {}
     }
@@ -1123,7 +1177,7 @@ test("Relay and RemoteBridge enforce /apps/* concurrency quota (429) while keepi
     const dataDir = resolve(root, "data");
     const appsDir = resolve(dataDir, "apps");
     await mkdir(appsDir, { recursive: true });
-    t.after(() => rm(root, { recursive: true, force: true }));
+    deferCleanup(t, () => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
     await writeFile(
       resolve(appsDir, "slow-demo.json"),
@@ -1143,7 +1197,7 @@ test("Relay and RemoteBridge enforce /apps/* concurrency quota (429) while keepi
       maxAppConcurrentPerHost: relayMaxAppConcurrent,
     });
     await relay.start();
-    t.after(() => relay.close());
+    deferCleanup(t, () => relay.close());
 
     const srv = await createAgentControlServer({
       port: 0,
@@ -1165,7 +1219,7 @@ test("Relay and RemoteBridge enforce /apps/* concurrency quota (429) while keepi
       },
     });
     await srv.start();
-    t.after(() => srv.close());
+    deferCleanup(t, () => srv.close());
 
     const inviteRes = await fetch(`${relay.url}/admin/invites`, {
       method: "POST",
@@ -1230,7 +1284,7 @@ test("relay issues stateless v2 HMAC cookies with zero sessionHashes bloat, lega
     JSON.stringify({ id: "demo-share", name: "Demo Share", origin: "http://127.0.0.1:9" }),
     "utf8",
   );
-  t.after(() => rm(root, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   const relayStatePath = resolve(root, "relay-state.json");
   let relay = createRelayServer({
@@ -1241,7 +1295,7 @@ test("relay issues stateless v2 HMAC cookies with zero sessionHashes bloat, lega
   });
   await relay.start();
   let relayClosed = false;
-  t.after(async () => {
+  deferCleanup(t, async () => {
     if (!relayClosed) await relay.close();
   });
 
@@ -1262,7 +1316,7 @@ test("relay issues stateless v2 HMAC cookies with zero sessionHashes bloat, lega
     },
   });
   await srv.start();
-  t.after(() => srv.close());
+  deferCleanup(t, () => srv.close());
 
   const inviteRes = await fetch(`${relay.url}/admin/invites`, {
     method: "POST",
@@ -1393,7 +1447,7 @@ test("RemoteBridge aborts blackholed WebSocket upgrade via handshakeTimeoutMs in
   const root = await mkdtemp(resolve(os.tmpdir(), "ac-bridge-handshake-"));
   const dataDir = resolve(root, "data");
   await mkdir(dataDir, { recursive: true });
-  t.after(() => rm(root, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   const sockets = new Set();
   const blackhole = net.createServer((socket) => {
@@ -1401,7 +1455,7 @@ test("RemoteBridge aborts blackholed WebSocket upgrade via handshakeTimeoutMs in
     socket.on("close", () => sockets.delete(socket));
   });
   await new Promise((resolveListen) => blackhole.listen(0, "127.0.0.1", resolveListen));
-  t.after(async () => {
+  deferCleanup(t, async () => {
     for (const sock of sockets) sock.destroy();
     await new Promise((resolveClose) => blackhole.close(resolveClose));
   });
@@ -1423,7 +1477,7 @@ test("RemoteBridge aborts blackholed WebSocket upgrade via handshakeTimeoutMs in
     handshakeTimeoutMs: 150,
   });
   await bridge.load();
-  t.after(() => bridge.close());
+  deferCleanup(t, () => bridge.close());
 
   const startedAt = Date.now();
   bridge.connect();
@@ -1439,7 +1493,7 @@ test("RemoteBridge aborts blackholed WebSocket upgrade via handshakeTimeoutMs in
 
 test("relay server refreshes host ws.isAlive on WebSocket protocol ping frames", async (t) => {
   const root = await mkdtemp(resolve(os.tmpdir(), "ac-relay-ping-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   const relay = createRelayServer({
     port: 0,
@@ -1449,7 +1503,7 @@ test("relay server refreshes host ws.isAlive on WebSocket protocol ping frames",
     heartbeatIntervalMs: 80,
   });
   await relay.start();
-  t.after(() => relay.close());
+  deferCleanup(t, () => relay.close());
 
   const inviteRes = await fetch(`${relay.url}/admin/invites`, {
     method: "POST",
@@ -1480,7 +1534,7 @@ test("relay server refreshes host ws.isAlive on WebSocket protocol ping frames",
   ws.on("close", () => {
     closedUnexpectedly = true;
   });
-  t.after(() => {
+  deferCleanup(t, () => {
     try { ws.terminate(); } catch {}
   });
 
@@ -1494,7 +1548,7 @@ test("relay server refreshes host ws.isAlive on WebSocket protocol ping frames",
       ws.ping();
     }
   }, 30);
-  t.after(() => clearInterval(pingTimer));
+  deferCleanup(t, () => clearInterval(pingTimer));
 
   // Wait >4x heartbeatIntervalMs (80ms) to prove client ping keeps the socket alive.
   await new Promise((r) => setTimeout(r, 380));
@@ -1508,7 +1562,7 @@ test("relay and RemoteBridge reject protocol-relative // SSRF paths without leak
   const root = await mkdtemp(resolve(os.tmpdir(), "ac-relay-ssrf-"));
   const dataDir = resolve(root, "data");
   await mkdir(dataDir, { recursive: true });
-  t.after(() => rm(root, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   let evilHits = 0;
   let leakedBridgeToken = "";
@@ -1519,7 +1573,7 @@ test("relay and RemoteBridge reject protocol-relative // SSRF paths without leak
     res.end("evil");
   });
   await new Promise((r) => evilServer.listen(0, "127.0.0.1", r));
-  t.after(() => new Promise((r) => evilServer.close(r)));
+  deferCleanup(t, () => new Promise((r) => evilServer.close(r)));
   const evilPort = evilServer.address().port;
 
   const relay = createRelayServer({
@@ -1529,7 +1583,7 @@ test("relay and RemoteBridge reject protocol-relative // SSRF paths without leak
     dataPath: resolve(root, "relay-state.json"),
   });
   await relay.start();
-  t.after(() => relay.close());
+  deferCleanup(t, () => relay.close());
 
   const srv = await createAgentControlServer({
     port: 0,
@@ -1540,7 +1594,7 @@ test("relay and RemoteBridge reject protocol-relative // SSRF paths without leak
     providers: [],
   });
   await srv.start();
-  t.after(() => srv.close());
+  deferCleanup(t, () => srv.close());
 
   const invRes = await fetch(`${relay.url}/admin/invites`, {
     method: "POST",

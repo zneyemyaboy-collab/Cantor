@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { defaultDataDir } from "./instance-identity.mjs";
 import { isRecoverableToolExecutionError } from "./tool-errors.mjs";
@@ -51,11 +51,16 @@ export function createGoalController({
       version: 1,
       states: Object.fromEntries(states),
     }, null, 2);
-    writeChain = writeChain.then(async () => {
+    writeChain = writeChain.catch(() => {}).then(async () => {
       await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
       const tempPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-      await writeFile(tempPath, `${payload}\n`, { encoding: "utf8", mode: 0o600 });
-      await rename(tempPath, filePath);
+      try {
+        await writeFile(tempPath, `${payload}\n`, { encoding: "utf8", mode: 0o600 });
+        await rename(tempPath, filePath);
+      } catch (error) {
+        await rm(tempPath, { force: true }).catch(() => {});
+        throw error;
+      }
     });
     return writeChain;
   };

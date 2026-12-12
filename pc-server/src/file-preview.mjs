@@ -253,6 +253,11 @@ export function hasValidImageMagic(header, ext) {
   return false;
 }
 
+function isGenericBareName(name) {
+  const stem = name.replace(/\.[^.]+$/, "").normalize("NFKC").trim();
+  return stem.length < 4 || /^(?:\d+|(?:p(?:age)?|slide|image|picture|img|file|thumb(?:nail)?|preview|screenshot|output|sample|test|result|final|cover|index|download|export|demo|预览图?|截图|水印|封面|第?\d+页|样例|图片|总览|成品|文件|未命名)[\s._-]*(?:v?\d+)?)$/i.test(stem);
+}
+
 /**
  * Bounded breadth-first lookup inside workspace when agent cited only a bare filename.
  */
@@ -265,10 +270,11 @@ export async function findWorkspaceFileByBasename(cwd, fileName, {
   if (!cleanCwd || !cleanName || cleanName.includes("/") || cleanName.includes("\\")) {
     return "";
   }
+  if (isGenericBareName(cleanName) || /\.(?:exe|dll|sys|msi|apk|hap|bat|cmd|ps1|ipa|dmg|deb|rpm)$/i.test(cleanName)) return "";
   const queue = [{ dir: cleanCwd, depth: 0 }];
   let visited = 0;
-  let bestPath = "";
-  let bestMtimeMs = -1;
+  // Only an unambiguous match is usable. Newest does not imply relevant.
+  let match = "";
 
   while (queue.length > 0 && visited < maxEntries) {
     const { dir, depth } = queue.shift();
@@ -276,28 +282,26 @@ export async function findWorkspaceFileByBasename(cwd, fileName, {
     try {
       entries = await readdir(dir, { withFileTypes: true });
     } catch {
-      continue;
+      return "";
     }
     for (const entry of entries) {
       visited += 1;
-      if (visited > maxEntries) break;
+      if (visited > maxEntries) return "";
       const name = entry.name;
       if (!name || name.startsWith(".") || SKIP_BASENAME_DIRS.has(name)) continue;
       const fullPath = resolve(dir, name);
       if (entry.isFile() && name === cleanName) {
         const info = await stat(fullPath).catch(() => null);
         if (info?.isFile() && isSubpathOrEqual(cleanCwd, fullPath)) {
-          if (info.mtimeMs > bestMtimeMs) {
-            bestMtimeMs = info.mtimeMs;
-            bestPath = fullPath;
-          }
+          if (match) return "";
+          match = fullPath;
         }
       } else if (entry.isDirectory() && depth < maxDepth) {
         queue.push({ dir: fullPath, depth: depth + 1 });
       }
     }
   }
-  return bestPath;
+  return queue.length ? "" : match;
 }
 
 async function pruneImageCacheDir(cacheDir = IMAGE_CACHE_DIR, maxFiles = IMAGE_CACHE_MAX_FILES) {

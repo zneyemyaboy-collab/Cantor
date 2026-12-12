@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { copyFile, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { copyFile, mkdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -323,6 +324,7 @@ function runPowerShellCapture({
 export class WeChatImportService {
   #dataDir;
   #scriptPath;
+  #captureRunner;
   #platform;
   #onNewItem;
   #onProgress;
@@ -334,16 +336,20 @@ export class WeChatImportService {
   #timer = null;
   #closed = false;
   #inFlight = null;
+  #inFlightId = "";
+  #saveTail = Promise.resolve();
 
   constructor({
     dataDir,
     scriptPath = DEFAULT_SCRIPT_PATH,
+    captureRunner = runPowerShellCapture,
     platform = process.platform,
     onNewItem = () => {},
     onProgress = () => {},
   } = {}) {
     this.#dataDir = String(dataDir || "").trim();
     this.#scriptPath = scriptPath;
+    this.#captureRunner = captureRunner;
     this.#platform = platform;
     this.#onNewItem = onNewItem;
     this.#onProgress = onProgress;
@@ -372,9 +378,8 @@ export class WeChatImportService {
     this.#syncWatchTimer();
   }
 
-  async #saveState() {
+  #saveState() {
     const root = this.getInboxRoot();
-    await mkdir(root, { recursive: true });
     const target = this.#stateFilePath();
     const tmp = `${target}.${randomUUID().slice(0, 8)}.tmp`;
     const body = JSON.stringify({
@@ -382,8 +387,17 @@ export class WeChatImportService {
       lastSeenSignature: this.#lastSeenSignature,
       items: this.#items.slice(0, MAX_INBOX_ITEMS),
     }, null, 2);
-    await writeFile(tmp, body, "utf8");
-    await rename(tmp, target);
+    const task = this.#saveTail.then(async () => {
+      await mkdir(root, { recursive: true });
+      try {
+        await writeFile(tmp, body, "utf8");
+        await rename(tmp, target);
+      } finally {
+        await rm(tmp, { force: true }).catch(() => {});
+      }
+    });
+    this.#saveTail = task.catch(() => {});
+    return task;
   }
 
   getPublicConfig() {
@@ -488,12 +502,25 @@ export class WeChatImportService {
     recentCount,
     skipIfUserActiveSec = 0,
     fromWatcher = false,
+    captureRequestId = "",
   } = {}) {
+    if (this.#closed) throw Object.assign(new Error("微信采集已关闭"), { status: 503 });
+    if (typeof captureRequestId !== "string" || (captureRequestId && !/^[a-f0-9]{32}$/.test(captureRequestId))) {
+      throw Object.assign(new Error("无效的抓取编号"), { status: 400 });
+    }
+    if (captureRequestId) {
+      const item = this.#items.find(entry => entry.captureRequestId === captureRequestId);
+      if (item) return { ...item, config: this.getPublicConfig(), items: this.listItems() };
+    }
     if (this.#inFlight) {
       if (fromWatcher) return { ok: true, skipped: true, skipReason: "busy" };
-      return this.#inFlight;
+      if (captureRequestId && this.#inFlightId === captureRequestId) return this.#inFlight;
+      throw Object.assign(new Error("电脑正在采集另一批记录，请稍后再试"), { status: 409 });
     }
+    const batchId = `${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}_${randomUUID().slice(0, 12)}`;
+    const batchDir = resolve(this.getInboxRoot(), batchId);
     const job = this.#runCapture({
+      captureRequestId, batchId, batchDir,
       mode,
       captureScreenshots: captureScreenshots !== undefined ? Boolean(captureScreenshots) : this.#config.captureScreenshots,
       recentCount: Number.isFinite(Number(recentCount)) ? Number(recentCount) : this.#config.recentCount,
@@ -501,30 +528,34 @@ export class WeChatImportService {
       fromWatcher: Boolean(fromWatcher),
     });
     this.#inFlight = job;
+    this.#inFlightId = captureRequestId;
     try {
       return await job;
     } finally {
-      if (this.#inFlight === job) this.#inFlight = null;
+      if (this.#inFlight === job) {
+        this.#inFlight = null;
+        this.#inFlightId = "";
+      }
+      // An empty, failed or text-only run has no attachments to retain.
+      await rmdir(batchDir).catch(() => {});
     }
   }
 
-  async #runCapture({ mode, captureScreenshots, recentCount, skipIfUserActiveSec, fromWatcher }) {
+  async #runCapture({ captureRequestId, batchId, batchDir, captureScreenshots, recentCount, skipIfUserActiveSec, fromWatcher }) {
     if (this.#platform !== "win32") {
       throw Object.assign(new Error("电脑微信合规采集当前仅支持 Windows 桌面端"), { status: 400 });
     }
     const cleanMode = "transfer";
-    const batchId = `${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}_${randomUUID().slice(0, 4)}`;
-    const batchDir = resolve(this.getInboxRoot(), batchId);
     await mkdir(batchDir, { recursive: true });
 
     const emitProg = (prog) => {
       if (fromWatcher) return;
-      try { this.#onProgress({ ...prog, mode: cleanMode, at: Date.now() }); } catch {}
+      try { this.#onProgress({ ...prog, captureRequestId, mode: cleanMode, at: Date.now() }); } catch {}
     };
     emitProg({ active: true, pct: 6, label: "正在启动「文件传输助手」采集…" });
     let raw;
     try {
-      raw = await runPowerShellCapture({
+      raw = await this.#captureRunner({
         scriptPath: this.#scriptPath,
         mode: cleanMode,
         inboxDir: batchDir,
@@ -555,21 +586,26 @@ export class WeChatImportService {
       const st = await stat(srcPath).catch(() => null);
       if (!st?.isFile() || st.size <= 0 || st.size > MAX_SINGLE_FILE_BYTES) continue;
 
-      let fileName = sanitizeFileName(item?.name || basename(srcPath), `file-${stagedFiles.length + 1}`);
-      if (usedNames.has(fileName.toLowerCase())) {
-        const ext = extname(fileName);
-        const stem = ext ? fileName.slice(0, -ext.length) : fileName;
-        fileName = `${stem}_${stagedFiles.length + 1}${ext}`;
+      const preferred = sanitizeFileName(item?.name || basename(srcPath), `file-${stagedFiles.length + 1}`);
+      const ext = extname(preferred);
+      const stem = ext ? preferred.slice(0, -ext.length) : preferred;
+      let suffix = 1;
+      let fileName, finalPath;
+      for (;;) {
+        fileName = suffix === 1 ? preferred : `${stem}_${suffix}${ext}`;
+        suffix++;
+        if (usedNames.has(fileName.toLowerCase())) continue;
+        finalPath = resolve(batchDir, fileName);
+        if (dirname(finalPath) !== batchDir) throw new Error("无效的附件名称");
+        if (resolve(srcPath) === finalPath) break;
+        try {
+          await copyFile(srcPath, finalPath, constants.COPYFILE_EXCL);
+          break;
+        } catch (err) {
+          if (err.code !== "EEXIST") throw err;
+        }
       }
       usedNames.add(fileName.toLowerCase());
-
-      let finalPath = srcPath;
-      const normSrc = resolve(srcPath).toLowerCase();
-      const normBatch = resolve(batchDir).toLowerCase();
-      if (!normSrc.startsWith(normBatch)) {
-        finalPath = resolve(batchDir, fileName);
-        await copyFile(srcPath, finalPath);
-      }
       const kind = item?.kind === "screenshot" ? "screenshot" : "file";
       const isImage = kind === "screenshot" || IMAGE_EXT_RE.test(fileName);
       stagedFiles.push({
@@ -592,6 +628,7 @@ export class WeChatImportService {
 
     const entry = {
       id: `wx_${randomUUID().slice(0, 10)}`,
+      ...(captureRequestId ? { captureRequestId } : {}),
       signature,
       ok: Boolean(raw?.ok || hasContent),
       mode: cleanMode,

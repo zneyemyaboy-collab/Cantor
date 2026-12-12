@@ -13,12 +13,13 @@ const MOCK_CLAUDE_BIN = fileURLToPath(new URL("./helpers/mock-claude-cli.mjs", i
 const MOCK_AGY_BIN = fileURLToPath(new URL("./helpers/mock-agy-cli.mjs", import.meta.url));
 
 function waitFor(predicate, timeoutMs = 8_000) {
+  const timedOut = new Error("等待条件超时");
   const deadline = Date.now() + timeoutMs;
   return new Promise((resolveWait, rejectWait) => {
     const check = () => {
       const val = predicate();
       if (val) return resolveWait(val);
-      if (Date.now() > deadline) return rejectWait(new Error("等待条件超时"));
+      if (Date.now() > deadline) return rejectWait(timedOut);
       setTimeout(check, 25);
     };
     check();
@@ -856,7 +857,7 @@ test("POST /api/thread/upload persists pasted files safely and allows thread fil
     method: "POST",
     body: {
       threadId,
-      files: [{ name: "big.bin", type: "application/octet-stream", dataBase64: Buffer.alloc(15 * 1024 * 1024 + 1).toString("base64") }],
+      files: [{ name: "big.bin", type: "application/octet-stream", dataBase64: Buffer.alloc(40 * 1024 * 1024 + 1).toString("base64") }],
     },
   });
   assert.equal(overSingleRes.status, 413);
@@ -986,6 +987,23 @@ test("GET /api/thread?detail=compact offloads inline images and lazy-loads turn 
   const ownerId = `codex:default:${ownerRawId}`;
   const otherId = `codex:default:${otherRawId}`;
 
+  const mobileRes = await jsonReq(srv.url, `/api/thread?id=${encodeURIComponent(ownerId)}&compact=1&trace=lazy&limit=12`);
+  assert.equal(mobileRes.status, 200);
+  const [input, summary, answer] = mobileRes.data.thread.turns[0].items;
+  assert.equal(input.content[0].type, "localImage");
+  assert.equal(summary.type, "mobileTrace");
+  assert.equal(summary.count, 12);
+  assert.equal(answer.text, "已完成分析。");
+  assert.ok(!JSON.stringify(mobileRes.data).includes("entry-12:"));
+  const detailsUrl = `/api/thread/turn?${new URLSearchParams({
+    id: ownerId, turnId: "turn-heavy-1", traceKey: summary.key, start: summary.start, count: summary.count,
+  })}`;
+  const details = await jsonReq(srv.url, detailsUrl);
+  assert.equal(details.status, 200);
+  assert.equal(details.data.items.length, 12);
+  assert.equal(details.data.items.at(-1).id, "cmd-12");
+  assert.equal((await jsonReq(srv.url, detailsUrl.replace(summary.key, "outdated"))).status, 409);
+  assert.equal((await jsonReq(srv.url, detailsUrl + "&offset=32")).status, 400);
   const compactRes = await jsonReq(srv.url, `/api/thread?id=${encodeURIComponent(ownerId)}&detail=compact&limit=12`);
   assert.equal(compactRes.status, 200);
   assert.ok(compactRes.data.thread);

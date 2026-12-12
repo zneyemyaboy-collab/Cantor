@@ -1,5 +1,6 @@
 export function redactLogText(value) {
   return String(value ?? "")
+    .replace(/([A-Za-z]:[\\/]+Users[\\/]+|\/(?:Users|home)\/)[^\\/\r\n"']+/gi, "$1[redacted user]")
     .replace(/(?:\/|%2f|\\\/)connect(?:\/|%2f|\\\/)[^\s"'<>?#\\]+/gi, "/connect/[redacted]")
     .replace(/https?:\/\/[^/\s"'@]+@/gi, (match) => match.replace(/\/\/.*@/, "//[redacted]@"))
     .replace(/\b(?:set-cookie|cookie|authorization|proxy-authorization)\b["']?\s*[:=]\s*[^\r\n]+/gi, "[redacted header]")

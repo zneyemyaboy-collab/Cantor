@@ -336,5 +336,6 @@ test("mobile.js running-state, elapsed timer reset, thinking label unification, 
 
   // 5. handleSendPrompt only falls back to queue on explicit steer/busy rejection, not on HTTP 500
   const sendFn = extractFn("handleSendPrompt");
-  assert.match(sendFn, /canFallbackToQueue/);
+  assert.match(sendFn, /if \(!running \|\| !canQueueAfterSteer\(error\)\) throw error/);
+  assert.match(sendFn, /allowInterruptOnSteerFallback: false/);
 });

@@ -29,6 +29,15 @@ export const DEFAULT_VOICE_CLAUDE_MODEL = "claude-sonnet-5-5";
 export const DEFAULT_VOICE_CODEX_MODEL = "gpt-6.1-terra";
 const MAX_ACTIVE_CALL_SESSIONS = 6;
 const MODEL_CACHE_TTL_MS = 120_000;
+
+async function withFallbackDeadline(job, ms, fallback) {
+  let timer;
+  try {
+    return await Promise.race([job, new Promise((done) => { timer = setTimeout(done, ms, fallback); })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 const EDGE_TTS_TIMEOUT_MS = 6_500;
 const VOICE_PROMPT_TIMEOUT_MS = 60_000;
 
@@ -687,47 +696,33 @@ export class VoiceCallService {
     return existsSync("/opt/homebrew/bin/python3.12") || existsSync("/usr/bin/python3");
   }
 
-  async #listModelsForProviderSafe(provider) {
+  async #listModelsForProviderSafe(provider, profile = {}) {
     const prov = String(provider || "").trim().toLowerCase();
-    const cached = this.#hubModelsCache.get(prov);
-    if (cached && Date.now() - cached.at < MODEL_CACHE_TTL_MS) {
-      return cached.items;
-    }
+    const profileId = profile?.id || (prov === "antigravity" ? "cli" : "default");
+    const key = JSON.stringify([prov, profileId, profile?.account?.accountId || "", profile?.endpointHost || ""]);
+    const cached = this.#hubModelsCache.get(key);
+    if (cached && Date.now() - cached.at < MODEL_CACHE_TTL_MS) return cached.items;
     let items = [];
-    if (prov === "antigravity") {
-      try {
-        items = await Promise.race([
-          listAgyModelsFromCli({ env: this.#env, execFileImpl: this.#execFile }),
-          new Promise((res) => setTimeout(() => res([]), 1500)),
-        ]);
-      } catch {
-        items = [];
+    try {
+      if (prov === "antigravity") {
+        items = await withFallbackDeadline(listAgyModelsFromCli({ env: this.#env, execFileImpl: this.#execFile }), 1500, []);
+      } else if (typeof this.#hub?.listModels === "function") {
+        const result = await withFallbackDeadline(this.#hub.listModels({ provider: prov, profileId }), 1500, null);
+        items = result?.data || result?.items || result;
       }
-      if (!Array.isArray(items) || !items.length) {
-        items = [...FALLBACK_AGY_MODELS];
-      }
-    } else if (typeof this.#hub?.listModels === "function") {
-      try {
-        const res = await Promise.race([
-          this.#hub.listModels(prov),
-          new Promise((res) => setTimeout(() => res(null), 1500)),
-        ]);
-        items = Array.isArray(res?.items) ? res.items : (Array.isArray(res) ? res : []);
-      } catch {
-        items = [];
-      }
-    }
-    if (items.length > 0) {
-      this.#hubModelsCache.set(prov, { at: Date.now(), items });
-    }
+    } catch {}
+    if (!Array.isArray(items) || !items.length) return prov === "antigravity" ? [...FALLBACK_AGY_MODELS] : [];
+    if (this.#hubModelsCache.size >= 32) this.#hubModelsCache.delete(this.#hubModelsCache.keys().next().value);
+    this.#hubModelsCache.set(key, { at: Date.now(), items });
     return items;
   }
 
   async #getInstalledVoiceProfiles() {
     if (typeof this.#hub?.listProvidersAndProfiles === "function") {
       try {
-        const payload = await this.#hub.listProvidersAndProfiles();
-        const profiles = Array.isArray(payload?.profiles) ? payload.profiles : [];
+        const profiles = typeof this.#hub.listRoutingProfiles === "function"
+          ? await this.#hub.listRoutingProfiles()
+          : (await this.#hub.listProvidersAndProfiles())?.profiles || [];
         return profiles.filter((p) => p?.installed !== false && !p?.health?.disabled && p?.health?.status !== "unavailable");
       } catch {}
     }
@@ -750,8 +745,13 @@ export class VoiceCallService {
     }
 
     const availableProviders = VOICE_LIGHT_PROVIDER_PRIORITY.filter((prov) => byProvider.has(prov));
+    const selected = (prov) => {
+      const profiles = byProvider.get(prov) || [];
+      return profiles.find((p) => voiceProfileId && p.id === voiceProfileId) ||
+        profiles.find((p) => p.authenticated !== false) || profiles[0];
+    };
     const modelsEntries = await Promise.all(
-      availableProviders.map(async (prov) => [prov, await this.#listModelsForProviderSafe(prov)]),
+      availableProviders.map(async (prov) => [prov, await this.#listModelsForProviderSafe(prov, selected(prov))]),
     );
     const modelsByProvider = new Map(modelsEntries);
 
@@ -768,8 +768,7 @@ export class VoiceCallService {
     ];
 
     for (const prov of availableProviders) {
-      const profiles = byProvider.get(prov) || [];
-      const chosenProfile = profiles.find((p) => p.authenticated !== false) || profiles[0];
+      const chosenProfile = selected(prov);
       const profileId = chosenProfile?.id || (prov === "antigravity" ? "cli" : "default");
       const rawModels = modelsByProvider.get(prov) || [];
       const preferredModelId = pickPreferredVoiceModel(prov, rawModels, "");
@@ -874,14 +873,14 @@ export class VoiceCallService {
 
     const getModelsFor = async (prov) => {
       if (_modelsByProvider?.has(prov)) return _modelsByProvider.get(prov);
-      return this.#listModelsForProviderSafe(prov);
+      return this.#listModelsForProviderSafe(prov, pickProfileFor(prov));
     };
 
     if (rawProvider && rawProvider !== "auto") {
       const prof = pickProfileFor(rawProvider);
       const models = await getModelsFor(rawProvider);
       const chosenModel = rawProvider === "antigravity"
-        ? (rawModel || await this.resolveHydrogenModel().catch(() => DEFAULT_VOICE_HYDROGEN_MODEL))
+        ? (rawModel || pickPreferredHydrogenModel(models))
         : pickPreferredVoiceModel(rawProvider, models, rawModel);
       const effort = resolveVoiceEffort(rawProvider, chosenModel);
       const shortName = formatVoiceModelShortName(rawProvider, chosenModel);
@@ -938,7 +937,7 @@ export class VoiceCallService {
         const { prov, prof } = picked;
         const models = await getModelsFor(prov);
         const chosenModel = prov === "antigravity"
-          ? await this.resolveHydrogenModel().catch(() => DEFAULT_VOICE_HYDROGEN_MODEL)
+          ? (String(this.#env?.AGENT_CONTROL_VOICE_MODEL || "").trim() || pickPreferredHydrogenModel(models))
           : pickPreferredVoiceModel(prov, models, "");
         const effort = resolveVoiceEffort(prov, chosenModel);
         const shortName = formatVoiceModelShortName(prov, chosenModel);
@@ -1312,10 +1311,7 @@ export class VoiceCallService {
       void this.#kokoroWorker.ensureReady().catch(() => {});
     }
     const [catalog] = await Promise.all([
-      Promise.race([
-        this.listVoiceModelOptions().catch(() => null),
-        new Promise((r) => setTimeout(() => r(null), 2000)),
-      ]),
+      withFallbackDeadline(this.listVoiceModelOptions().catch(() => null), 2000, null),
       this.getAsrPromptHints().catch(() => ""),
     ]);
     const sayBin = resolveMacSayExecutable(this.#env);
@@ -1337,12 +1333,11 @@ export class VoiceCallService {
       const match = firstLine.match(/^#!\s*([^\s]+)/);
       if (!match?.[1]) return "";
       const interp = match[1];
-      if (!/python/i.test(basename(interp))) return "";
       if (interp === "/usr/bin/env") {
         const parts = firstLine.slice(2).trim().split(/\s+/);
         return parts[1] && /python/i.test(parts[1]) ? parts[1] : "";
       }
-      return existsSync(interp) ? interp : "";
+      return /python/i.test(basename(interp)) && existsSync(interp) ? interp : "";
     } catch {
       return "";
     }

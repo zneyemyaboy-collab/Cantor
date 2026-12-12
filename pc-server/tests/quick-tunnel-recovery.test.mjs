@@ -301,3 +301,65 @@ test("已配置非 Tailscale 固定域名时跳过冗余 tailscale 探测，显�
   assert.equal(failCalls.length, 1);
   assert.deepEqual(failCalls[0], ["status", "--json"]);
 });
+
+test("HTTP 429 on an existing healthy tunnel does not tear down or rotate the active endpoint", async t => {
+  let limited = true;
+  let reports = 0;
+  const { tunnel, events } = await fixture(t, "health", {
+    healthIntervalMs: 20, retryDelayMs: 10, fetchImpl: async url => {
+      if (url.startsWith(LOCAL)) return OK();
+      reports++;
+      return limited ? new Response(null, { status: 429 }) : OK();
+    },
+  });
+  const first = await tunnel.start({ includeSecrets: false });
+  await waitFor(() => reports >= 4);
+  limited = false;
+  await waitFor(() => tunnel.statusSnapshot().healthState === "healthy");
+  assert.equal(tunnel.statusSnapshot().publicUrl, first.publicUrl);
+  assert.equal(tunnel.statusSnapshot().reconnectCount, 0);
+  assert.equal((await events()).length, 1);
+});
+
+test("stop while public health is pending cannot revive a line or publish a late failure", async t => {
+  const gate = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  const { tunnel, states } = await fixture(t, "health", {
+    healthIntervalMs: 15, retryDelayMs: 10, fetchImpl: async url => {
+      if (url.startsWith(LOCAL)) return OK();
+      entered.resolve();
+      return gate.promise;
+    },
+  });
+  await tunnel.start({ includeSecrets: false });
+  await entered.promise;
+  const stopped = tunnel.stop({ revokeSessions: false });
+  gate.resolve(new Response(null, { status: 502 }));
+  await stopped;
+  await sleep(55);
+  assert.equal(tunnel.statusSnapshot().state, "stopped");
+  assert.equal(states.at(-1).state, "stopped");
+  assert.equal(tunnel.statusSnapshot().reconnectCount, 0);
+});
+
+test("a failure of the local health check neither tears down the tunnel nor leaves it marked healthy", async t => {
+  let local = true;
+  let fails = 0;
+  const { tunnel, events } = await fixture(t, "health", {
+    healthIntervalMs: 20, retryDelayMs: 10, fetchImpl: async url => {
+      if (!local && url.startsWith(LOCAL)) {
+        fails++;
+        return new Response(null, { status: 502 });
+      }
+      return OK();
+    },
+  });
+  await tunnel.start({ includeSecrets: false });
+  await waitFor(() => tunnel.statusSnapshot().healthState === "healthy");
+  local = false;
+  await waitFor(() => fails >= 3);
+  assert.equal(tunnel.statusSnapshot().healthState, "degraded");
+  assert.equal((await events()).length, 1);
+  local = true;
+  await waitFor(() => tunnel.statusSnapshot().healthState === "healthy");
+});

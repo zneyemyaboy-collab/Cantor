@@ -783,7 +783,9 @@ export class QuickTunnelManager {
       });
       if (!response.ok) {
         await response.body?.cancel();
-        return { reason: "HTTP " + response.status };
+        const retry = response.status === 429 ? String(response.headers?.get("retry-after") || "").trim() : "";
+        const retryAt = /^\d+$/.test(retry) ? Date.now() + Number(retry) * 1000 : Date.parse(retry);
+        return { reason: "HTTP " + response.status, retryAt: Number.isFinite(retryAt) ? retryAt : 0 };
       }
       const body = await response.json();
       if (body?.ok === true && body.service === "agent-control" && typeof body.bootId === "string" && body.bootId) {
@@ -797,7 +799,11 @@ export class QuickTunnelManager {
   }
 
   async #publicHealth(publicUrl, local, signal) {
+    const active = this.#active;
     const remote = await this.#health(publicUrl, signal);
+    if (remote.retryAt && active === this.#active && active?.publicUrl === publicUrl) {
+      active.retryAt = remote.retryAt;
+    }
     if (remote.reason) return remote.reason;
     return remote.bootId === local.bootId ? "" : "公网返回了其他 Cantor 实例";
   }
@@ -819,6 +825,9 @@ export class QuickTunnelManager {
   #scheduleMonitor() {
     if (!this.#controller || this.#controller.signal.aborted || !this.#active || this.#monitorTimer || this.#monitorPromise) return;
     const { signal } = this.#controller;
+    const delay = this.#failedProbes || this.#active.healthState === "checking"
+      ? Math.min(3_000, this.#healthIntervalMs) : this.#healthIntervalMs;
+    const retryAfter = (this.#active.retryAt || 0) - Date.now();
     this.#monitorTimer = setTimeout(() => {
       this.#monitorTimer = null;
       this.#monitorPromise = this.#monitor(signal).catch((err) => {
@@ -827,7 +836,7 @@ export class QuickTunnelManager {
         this.#monitorPromise = null;
         this.#scheduleMonitor();
       });
-    }, this.#healthIntervalMs);
+    }, Math.min(2_147_483_647, Math.max(delay, retryAfter)));
     this.#monitorTimer.unref?.();
   }
 
@@ -835,9 +844,25 @@ export class QuickTunnelManager {
     const active = this.#active;
     if (!active || signal.aborted) return;
     const local = await this.#health(this.#targetOrigin, signal);
-    if (local.reason) return;
+    if (active !== this.#active || signal.aborted) return;
+    // A slow local service or a rate-limited health endpoint cannot prove that
+    // the transport process needs replacement.
+    if (local.reason) {
+      this.#failedProbes = 0;
+      this.#failure(active.provider, "本机探活失败: " + local.reason);
+      active.healthState = "degraded";
+      this.#emitState();
+      return;
+    }
     const reason = await this.#publicHealth(active.publicUrl, local, signal);
     if (active !== this.#active || signal.aborted) return;
+    if (reason === "HTTP 429") {
+      this.#failedProbes = 0;
+      this.#failure(active.provider, "公网探活受限: " + reason);
+      active.healthState = "degraded";
+      this.#emitState();
+      return;
+    }
     if (reason) {
       this.#failedProbes += 1;
       this.#failure(active.provider, "公网探活失败 " + this.#failedProbes + "/3: " + reason);
@@ -871,6 +896,8 @@ export class QuickTunnelManager {
 
   #markDisconnected(active, reason) {
     if (this.#active !== active) return;
+    clearTimeout(this.#monitorTimer);
+    this.#monitorTimer = null;
     this.#active = null;
     this.#state = "error";
     this.#failure(active.provider, reason);
@@ -882,7 +909,7 @@ export class QuickTunnelManager {
   #scheduleReconnect() {
     if (!this.#autoReconnect || !this.#controller || this.#controller.signal.aborted || this.#reconnectTimer) return;
     const { signal } = this.#controller;
-    const delay = Math.min(30_000, this.#retryDelayMs * (2 ** Math.min(this.#consecutiveRetries, 4)));
+    const delay = Math.min(15_000, this.#retryDelayMs * (2 ** Math.min(this.#consecutiveRetries, 4)));
     this.#consecutiveRetries += 1;
     this.#reconnectTimer = setTimeout(() => {
       this.#reconnectTimer = null;
