@@ -4,6 +4,7 @@ import os from "node:os";
 import { resolve } from "node:path";
 import test from "node:test";
 import vm from "node:vm";
+import { createHistory } from "../public/mobile-sync.js";
 import { normalizeCodexUserMessageItem } from "../src/codex-input-clean.mjs";
 import { readLargeThreadPreview } from "../src/providers/codex-large-preview.mjs";
 
@@ -146,6 +147,7 @@ test("mobile.js renders non-steer pending user messages before their target turn
 
   let renderedParts = [];
   const sandbox = {
+    chatHistory: createHistory(),
     Date,
     Math,
     Number,
