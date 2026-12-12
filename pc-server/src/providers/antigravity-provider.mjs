@@ -128,6 +128,7 @@ export class AntigravityProvider {
   #clientWatchTimer = null;
   #activePrompts = new Map();
   #preparingSessions = new Set();
+  #admittingSessions = new Set();
   #recentlyEndedPrompts = new Map();
   #legacyProfiles = new Map();
   #modelsCache = null;
@@ -255,14 +256,23 @@ export class AntigravityProvider {
         return existing;
       }
     }
+    if (this.#closed) throw Object.assign(new Error("Antigravity 已关闭"), { status: 409 });
+    const replacement = this.#clients.get(key);
+    if (replacement) return replacement;
     const client = new AntigravityAcpClient({
       appDataDir: profile.home,
       env: this.#env,
       skipPermissions: Boolean(skipPermissions),
     });
-    client.on("sessionUpdate", (params) => this.#handleSessionUpdate(resolvedProfileId, params));
-    client.on("serverRequest", (msg) => this.#handleServerRequest(profile, client, key, msg));
+    const isCurrent = () => !this.#closed && this.#clients.get(key) === client;
+    client.on("sessionUpdate", (params) => {
+      if (isCurrent()) this.#handleSessionUpdate(resolvedProfileId, params, key);
+    });
+    client.on("serverRequest", (msg) => {
+      if (isCurrent()) this.#handleServerRequest(profile, client, key, msg);
+    });
     client.on("exit", (info) => {
+      if (!isCurrent()) return;
       this.#onEvent({
         type: "provider_exit",
         provider: "antigravity",
@@ -288,7 +298,7 @@ export class AntigravityProvider {
     this.#pendingAuthRecycleKeys.delete(key);
     if (client) {
       for (const [sessKey, mappedClient] of this.#sessionClients.entries()) {
-        if (mappedClient === client) this.#sessionClients.delete(sessKey);
+        if (mappedClient === key) this.#sessionClients.delete(sessKey);
       }
       await client.close().catch(() => {});
     }
@@ -340,11 +350,12 @@ export class AntigravityProvider {
     }
   }
 
-  #handleSessionUpdate(profileId, params) {
+  #handleSessionUpdate(profileId, params, clientKey) {
     const rawId = String(params?.sessionId || "");
     const update = params?.update || {};
     const compositeId = rawId ? formatCompositeThreadId("antigravity", profileId, rawId) : "";
-    const active = this.#activePrompts.get(rawId);
+    const active = this.#activePrompts.get(`${profileId}:${rawId}`);
+    if (active && active.clientKey !== clientKey) return;
     const updateType = update.sessionUpdate || "";
 
     if (updateType === "session_info_update" && update.title && rawId) {
@@ -531,7 +542,7 @@ export class AntigravityProvider {
 
   #isStalePostTurnDiskLive(profile, rawId) {
     const cleanId = String(rawId || "").trim();
-    if (!profile?.id || !cleanId || this.#activePrompts.has(cleanId)) return false;
+    if (!profile?.id || !cleanId || this.#activePrompts.has(`${profile.id}:${cleanId}`)) return false;
     const key = `${profile.id}:${cleanId}`;
     const ended = this.#recentlyEndedPrompts.get(key);
     if (!ended) return false;
@@ -568,11 +579,11 @@ export class AntigravityProvider {
     if (!cleanId) return "";
     const rootId = resolveAntigravityRootConversationId(profile?.home, cleanId);
     if (rootId && rootId !== cleanId) return rootId;
-    if (!this.#activePrompts.has(cleanId)) {
+    if (!this.#activePrompts.has(`${profile.id}:${cleanId}`)) {
       const sameProfileActive = [];
-      for (const [promptRawId, entry] of this.#activePrompts.entries()) {
+      for (const entry of this.#activePrompts.values()) {
         if (!entry?.profileId || entry.profileId === profile?.id) {
-          sameProfileActive.push(promptRawId);
+          sameProfileActive.push(entry.rawId);
         }
       }
       if (sameProfileActive.length === 1) {
@@ -591,8 +602,6 @@ export class AntigravityProvider {
     const isSubagentRequest = Boolean(rawId && ownerRawId && ownerRawId !== rawId);
     const permMode = this.#sessionPermissionModes.get(`${profileId}:${rawId}`)
       || this.#sessionPermissionModes.get(`${profileId}:${ownerRawId}`)
-      || this.#sessionPermissionModes.get(rawId)
-      || this.#sessionPermissionModes.get(ownerRawId)
       || "";
     if (isBypassPermissionMode(permMode)) {
       if (client) {
@@ -779,7 +788,7 @@ export class AntigravityProvider {
 
   #normalizeThread(profile, rawThread) {
     const rawId = String(rawThread.id || "");
-    const active = this.#activePrompts.get(rawId);
+    const active = this.#activePrompts.get(`${profile.id}:${rawId}`);
     const known = this.#knownSessions.get(`${profile.id}:${rawId}`);
     const permMode = this.#sessionPermissionModes.get(`${profile.id}:${rawId}`) || rawThread.permissionMode || "";
     const live = Boolean(active || (rawThread.live && !this.#isStalePostTurnDiskLive(profile, rawId)));
@@ -911,7 +920,7 @@ export class AntigravityProvider {
       profileType,
     }) || this.#knownSessions.get(`${profile.id}:${rawId}`) || null;
 
-    const active = this.#activePrompts.get(rawId);
+    const active = this.#activePrompts.get(`${profile.id}:${rawId}`);
     const preparing = this.#preparingSessions.has(`${profile.id}:${rawId}`);
     const rawDiskLive = await readAntigravityLiveActivity(profile.home, rawId, {
       indexedThread: indexed,
@@ -1003,7 +1012,7 @@ export class AntigravityProvider {
     const profile = await this.#getProfile(profileId);
     const profileType = profile.profileType || profile.id;
     const compositeId = formatCompositeThreadId("antigravity", profile.id, rawId);
-    const active = this.#activePrompts.get(rawId);
+    const active = this.#activePrompts.get(`${profile.id}:${rawId}`);
     const preparing = this.#preparingSessions.has(`${profile.id}:${rawId}`);
     const indexed = this.#knownSessions.get(`${profile.id}:${rawId}`) || null;
     const rawDiskLive = await readAntigravityLiveActivity(profile.home, rawId, {
@@ -1077,8 +1086,21 @@ export class AntigravityProvider {
     return { thread, turn: null };
   }
 
-  async sendTurn({
-    profileId = "desktop",
+  async sendTurn(input = {}) {
+    const profile = await this.#getProfile(input.profileId ?? "desktop");
+    const key = `${profile.id}:${input.rawId}`;
+    if (this.#admittingSessions.has(key)) {
+      throw Object.assign(new Error("Antigravity 正在准备当前会话"), { status: 409, code: "thread_busy" });
+    }
+    this.#admittingSessions.add(key);
+    try {
+      return await this.#sendPrompt(profile, key, input);
+    } finally {
+      this.#admittingSessions.delete(key);
+    }
+  }
+
+  async #sendPrompt(profile, sessionKey, {
     rawId,
     cwd = "",
     text = "",
@@ -1087,15 +1109,15 @@ export class AntigravityProvider {
     effort = "",
     permissionMode = "workspace",
     steer = false,
+    allowInterruptOnSteerFallback = true,
     autoCompact = null,
     autoRetryAuth401 = false,
   } = {}) {
     if (this.#closed) {
       throw Object.assign(new Error("Antigravity 提供方已关闭"), { status: 409 });
     }
-    const profile = await this.#getProfile(profileId);
     const resolvedProfileId = profile.id;
-    if (steer && this.#activePrompts.has(rawId)) {
+    if (steer && allowInterruptOnSteerFallback && this.#activePrompts.has(sessionKey)) {
       await this.interrupt({
         profileId: resolvedProfileId,
         rawId,
@@ -1103,7 +1125,7 @@ export class AntigravityProvider {
         forceRelease: true,
       }).catch(() => {});
     }
-    if (this.#activePrompts.has(rawId)) {
+    if (this.#activePrompts.has(sessionKey)) {
       throw Object.assign(new Error("Antigravity 会话当前正在运行，请等待完成或先中断"), {
         status: 409,
         code: "thread_busy",
@@ -1159,6 +1181,7 @@ export class AntigravityProvider {
     const turnId = `agy-turn-${Date.now()}-${randomUUID().slice(0, 8)}`;
     const startedAt = Math.floor(Date.now() / 1000);
     const activeEntry = {
+      rawId,
       profileId: resolvedProfileId,
       clientKey,
       turnId,
@@ -1175,7 +1198,7 @@ export class AntigravityProvider {
       interrupted: false,
       settled: false,
     };
-    this.#activePrompts.set(rawId, activeEntry);
+    this.#activePrompts.set(sessionKey, activeEntry);
     const compositeId = formatCompositeThreadId("antigravity", resolvedProfileId, rawId);
 
     this.#onEvent({
@@ -1198,11 +1221,11 @@ export class AntigravityProvider {
       },
     });
 
-      const finalizePrompt = ({ status, stopReason = "", error = null }) => {
+    const finalizePrompt = ({ status, stopReason = "", error = null }) => {
       if (activeEntry.settled) return;
       activeEntry.settled = true;
-      if (this.#activePrompts.get(rawId) === activeEntry) {
-        this.#activePrompts.delete(rawId);
+      if (this.#activePrompts.get(sessionKey) === activeEntry) {
+        this.#activePrompts.delete(sessionKey);
       }
       if (activeEntry?.clientKey && this.#clientLastUsedAt.has(activeEntry.clientKey)) {
         this.#clientLastUsedAt.set(activeEntry.clientKey, Date.now());
@@ -1210,6 +1233,7 @@ export class AntigravityProvider {
       if (this.#pendingAuthRecycleKeys.size > 0 && this.#activePrompts.size === 0 && this.#preparingSessions.size === 0) {
         void this.#checkAndRecycleStaleClients();
       }
+      if (this.#activePrompts.has(sessionKey)) return;
       this.#recordEndedPrompt(profile, rawId, { interrupted: status === "interrupted" });
       this.#onEvent({
         type: "turn_completed",
@@ -1358,7 +1382,7 @@ export class AntigravityProvider {
 
   async interrupt({ profileId = "desktop", rawId, waitMs = 2_000, forceRelease = true } = {}) {
     const profile = await this.#getProfile(profileId);
-    const active = this.#activePrompts.get(rawId);
+    const active = this.#activePrompts.get(`${profile.id}:${rawId}`);
     const sessionKey = `${profile.id}:${rawId}`;
     const trackedKey = active?.clientKey || this.#sessionClients.get(sessionKey) || "";
     const trackedClient = trackedKey ? this.#clients.get(trackedKey) : null;
@@ -1370,19 +1394,19 @@ export class AntigravityProvider {
     await client.cancel(rawId).catch(() => {});
     if (active && waitMs > 0) {
       const deadline = Date.now() + waitMs;
-      while (this.#activePrompts.get(rawId) === active && Date.now() < deadline) {
+      while (this.#activePrompts.get(sessionKey) === active && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 50));
       }
     }
     let forceReleased = false;
-    if (forceRelease && active && this.#activePrompts.get(rawId) === active) {
+    if (forceRelease && active && this.#activePrompts.get(sessionKey) === active) {
       forceReleased = client.abortSessionPrompt(rawId, "中断等待超时，已强制释放会话") > 0;
       await new Promise((r) => setTimeout(r, 10));
-      if (this.#activePrompts.get(rawId) === active) {
-        this.#activePrompts.delete(rawId);
+      if (this.#activePrompts.get(sessionKey) === active) {
+        this.#activePrompts.delete(sessionKey);
       }
     }
-    this.#recordEndedPrompt(profile, rawId, { interrupted: true });
+    if (!this.#activePrompts.has(sessionKey)) this.#recordEndedPrompt(profile, rawId, { interrupted: true });
     return { ok: true, turnId: active?.turnId || "", forceReleased };
   }
 
@@ -1426,17 +1450,9 @@ export class AntigravityProvider {
   }
 
   async recycleIdleClients() {
-    if (this.#closed || this.#activePrompts.size > 0) return;
-    this.#stopClientWatchTimer();
-    for (const client of this.#clients.values()) {
-      await client.close().catch(() => {});
-    }
-    this.#clients.clear();
-    this.#clientTokenStamps.clear();
-    this.#clientHomes.clear();
-    this.#clientLastUsedAt.clear();
-    this.#pendingAuthRecycleKeys.clear();
-    this.#sessionClients.clear();
+    if (this.#closed || this.#activePrompts.size || this.#preparingSessions.size || this.#admittingSessions.size) return;
+    const keys = [...this.#clients.keys()];
+    await Promise.all(keys.map(key => this.#disposeClientKey(key)));
   }
 
   async close() {

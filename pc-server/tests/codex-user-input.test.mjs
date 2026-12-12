@@ -573,7 +573,10 @@ test("ProviderHub routes Codex async answers via steer, queue fallback, preserve
 import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
-if (process.argv[2] === "queue") process.exit(1);
+if (process.argv[2] === "queue") {
+  console.error("error: unrecognized subcommand 'queue'");
+  process.exit(1);
+}
 
 const steerLog = ${JSON.stringify(steerLogPath)};
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
@@ -1093,7 +1096,10 @@ test("ProviderHub.respondToRequest never interrupts active Codex turn when steer
   const mockCliPath = resolve(dir, "mock-codex-noid.mjs");
   await writeFile(mockCliPath, `#!/usr/bin/env node
 import { createInterface } from "node:readline";
-if (process.argv[2] === "queue") process.exit(1);
+if (process.argv[2] === "queue") {
+  console.error("error: unrecognized subcommand 'queue'");
+  process.exit(1);
+}
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("line", (line) => {

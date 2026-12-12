@@ -1,4 +1,5 @@
-import { spawn } from "node:child_process";
+import { spawnCrossPlatform } from "./platform.mjs";
+import { StringDecoder } from "node:string_decoder";
 import { randomUUID } from "node:crypto";
 
 /**
@@ -15,6 +16,7 @@ export class NdjsonWorkerClient {
   #resolveLaunch;
   #child = null;
   #readyPromise = null;
+  #abortStartup = null;
   #stdoutBuf = "";
   #pending = new Map();
 
@@ -23,7 +25,7 @@ export class NdjsonWorkerClient {
     readyTimeoutMs = 30_000,
     defaultRequestTimeoutMs = 20_000,
     stderrLimit = 600,
-    spawnImpl = spawn,
+    spawnImpl = spawnCrossPlatform,
     isClosed = () => false,
     resolveLaunch,
   } = {}) {
@@ -42,6 +44,8 @@ export class NdjsonWorkerClient {
   reset(reason = `${this.#label} 进程已关闭`) {
     const child = this.#child;
     this.#child = null;
+    this.#abortStartup?.(reason);
+    this.#abortStartup = null;
     this.#readyPromise = null;
     this.#stdoutBuf = "";
     if (child && !child.killed) {
@@ -99,6 +103,13 @@ export class NdjsonWorkerClient {
       }
 
       this.#child = child;
+      this.#abortStartup = (reason) => {
+        clearTimeout(readyTimer);
+        if (settledReady) return;
+        settledReady = true;
+        rejectReady(new Error(reason));
+      };
+      const decoder = new StringDecoder("utf8");
       child.stdin?.on?.("error", () => {});
       let stderrTail = "";
 
@@ -108,7 +119,7 @@ export class NdjsonWorkerClient {
 
       child.stdout.on("data", (chunk) => {
         if (this.#child !== child) return;
-        this.#stdoutBuf += chunk.toString("utf8");
+        this.#stdoutBuf += decoder.write(chunk);
         while (true) {
           const nl = this.#stdoutBuf.indexOf("\n");
           if (nl === -1) break;
@@ -121,6 +132,7 @@ export class NdjsonWorkerClient {
           } catch {
             continue;
           }
+          if (!msg || typeof msg !== "object") continue;
           if (Object.hasOwn(msg, "ready") && !settledReady) {
             settledReady = true;
             clearTimeout(readyTimer);
@@ -183,7 +195,9 @@ export class NdjsonWorkerClient {
   } = {}) {
     const child = await this.ensureReady(launchArg);
     const reqId = id || (idPrefix ? `${idPrefix}${randomUUID().slice(0, 10)}` : randomUUID());
-    const encoded = `${JSON.stringify({ id: reqId, ...payload })}\n`;
+if (child !== this.#child || child.killed) throw new Error(this.#label + " 进程已重置");
+    if (this.#pending.has(reqId)) throw new Error(this.#label + " 请求编号重复");
+    const encoded = `${JSON.stringify({ ...payload, id: reqId })}\n`;
     const effectiveTimeout = Math.max(200, Number(timeoutMs) || this.#defaultRequestTimeoutMs);
     return new Promise((resolveDone, rejectDone) => {
       const timer = setTimeout(() => {

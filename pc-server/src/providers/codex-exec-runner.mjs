@@ -125,6 +125,10 @@ export function buildCodexExecArgs({
  * 通过本机原生 `codex exec` / `codex exec resume` 子命令运行 Codex 轮次并桥接标准通知事件。
  */
 export class CodexExecRunner {
+  #key(rawId, profileId) {
+    return JSON.stringify([profileId, rawId]);
+  }
+
   #env;
   #platform;
   #spawnImpl;
@@ -143,12 +147,12 @@ export class CodexExecRunner {
     this.#onNotification = onNotification;
   }
 
-  isActive(rawId) {
-    return Boolean(rawId && this.#activeByThread.has(rawId));
+  isActive(rawId, profileId = "default") {
+    return Boolean(rawId && this.#activeByThread.has(this.#key(rawId, profileId)));
   }
 
-  getActiveTurnId(rawId) {
-    return this.#activeByThread.get(rawId)?.turnId || "";
+  getActiveTurnId(rawId, profileId = "default") {
+    return this.#activeByThread.get(this.#key(rawId, profileId))?.turnId || "";
   }
 
   async runTurn({
@@ -204,7 +208,7 @@ export class CodexExecRunner {
     };
 
     if (!isNewThread) {
-      this.#activeByThread.set(cleanRawId, entry);
+      this.#activeByThread.set(this.#key(cleanRawId, profileId), entry);
     }
 
     const promptText = String(text || "").trim() ? String(text || "") : "请查看附图";
@@ -219,8 +223,8 @@ export class CodexExecRunner {
     const pendingNotifications = [];
 
     const emitNow = (method, params) => {
-      if (method === "turn/completed" && entry.threadId && this.#activeByThread.get(entry.threadId) === entry) {
-        this.#activeByThread.delete(entry.threadId);
+      if (method === "turn/completed" && entry.threadId && this.#activeByThread.get(this.#key(entry.threadId, profileId)) === entry) {
+        this.#activeByThread.delete(this.#key(entry.threadId, profileId));
       }
       this.#onNotification(profileId, { method, params });
     };
@@ -354,7 +358,7 @@ export class CodexExecRunner {
         if (startedId) {
           entry.threadId = startedId;
           if (!entry.terminalEmitted) {
-            this.#activeByThread.set(startedId, entry);
+            this.#activeByThread.set(this.#key(startedId, profileId), entry);
           }
           if (isNewThread && !startSettled) {
             resolveStart({
@@ -452,8 +456,8 @@ export class CodexExecRunner {
     });
 
     proc.on("error", (error) => {
-      if (entry.threadId && this.#activeByThread.get(entry.threadId) === entry) {
-        this.#activeByThread.delete(entry.threadId);
+      if (entry.threadId && this.#activeByThread.get(this.#key(entry.threadId, profileId)) === entry) {
+        this.#activeByThread.delete(this.#key(entry.threadId, profileId));
       }
       if (!startSettled) {
         rejectStart(error);
@@ -477,8 +481,8 @@ export class CodexExecRunner {
         handleEventLine(buffer.trim());
         buffer = "";
       }
-      if (entry.threadId && this.#activeByThread.get(entry.threadId) === entry) {
-        this.#activeByThread.delete(entry.threadId);
+      if (entry.threadId && this.#activeByThread.get(this.#key(entry.threadId, profileId)) === entry) {
+        this.#activeByThread.delete(this.#key(entry.threadId, profileId));
       }
       const cleanStderr = stderrTail.trim();
       const failureMsg = lastStreamError || cleanStderr || `codex exec 已退出 (${code ?? signal})`;
@@ -531,8 +535,8 @@ export class CodexExecRunner {
     return startPromise;
   }
 
-  async interrupt(rawId) {
-    const entry = this.#activeByThread.get(rawId);
+  async interrupt(rawId, profileId = "default") {
+    const entry = this.#activeByThread.get(this.#key(rawId, profileId));
     if (!entry) return null;
     entry.interrupted = true;
     const proc = entry.proc;
@@ -559,8 +563,8 @@ export class CodexExecRunner {
   }
 
   async close() {
-    const entries = [...this.#activeByThread.keys()];
-    await Promise.all(entries.map((rawId) => this.interrupt(rawId).catch(() => {})));
+    const entries = [...this.#activeByThread.values()];
+    await Promise.all(entries.map(({ threadId, profileId }) => this.interrupt(threadId, profileId).catch(() => {})));
     this.#activeByThread.clear();
   }
 }

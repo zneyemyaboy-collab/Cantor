@@ -361,6 +361,8 @@ export class ClaudeProvider {
   #quotaProbeInflight = new Map();
   #rateLimitsLoaded = false;
   #rateLimitsLoadPromise = null;
+  #pendingLimitEvents = new Set();
+  #limitWrites = Promise.resolve();
   #onEvent;
   #onServerRequest;
 
@@ -481,7 +483,10 @@ export class ClaudeProvider {
     });
 
     this.#runner.on("rateLimitEvent", ({ profileId, rateLimitInfo, observedAtMs }) => {
-      void this.#recordRateLimitEvent(profileId, rateLimitInfo, observedAtMs);
+      const task = this.#recordRateLimitEvent(profileId, rateLimitInfo, observedAtMs);
+      this.#pendingLimitEvents.add(task);
+      const done = () => this.#pendingLimitEvents.delete(task);
+      task.then(done, done);
     });
 
     this.#runner.on("turnCompleted", ({ profileId, rawId, turnId, status, lastAgentMessage, error, durationMs, result }) => {
@@ -553,19 +558,14 @@ export class ClaudeProvider {
   async #persistRateLimits() {
     const filePath = this.#rateLimitsFilePath();
     if (!filePath) return;
-    try {
-      await mkdir(dirname(filePath), { recursive: true });
-      const payload = {
-        version: 1,
-        updatedAt: Math.floor(Date.now() / 1000),
-        profiles: Object.fromEntries(this.#rateLimitsByProfile.entries()),
-      };
-      const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-      await writeFile(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-      await rename(tmpPath, filePath);
-    } catch {
-      // Persistence errors must never interrupt CLI execution.
-    }
+    // Several windows can arrive in the same tick. A late rename must not
+    // overwrite the newest snapshot or leave a temporary file on shutdown.
+    this.#limitWrites = this.#limitWrites.then(() => writeJsonAtomicPrivate(filePath, {
+      version: 1,
+      updatedAt: Math.floor(Date.now() / 1000),
+      profiles: Object.fromEntries(this.#rateLimitsByProfile.entries()),
+    })).catch(() => { /* A cache failure must not interrupt an active turn. */ });
+    await this.#limitWrites;
   }
 
   async #recordRateLimitEvent(profileId, rawInfo, observedAtMs = Date.now()) {
@@ -579,6 +579,7 @@ export class ClaudeProvider {
     if (!parsed) return null;
 
     const prev = this.#rateLimitsByProfile.get(profileId) || null;
+    if (prev && tsMs < prev.updatedAtMs) return prev;
     const prevFiveHour = prev?.fiveHour && (!prev.fiveHour.resetsAt || prev.fiveHour.resetsAt > nowSec)
       ? prev.fiveHour
       : null;
@@ -622,8 +623,7 @@ export class ClaudeProvider {
       // 登录态测通不发消息，拿不到 rate_limit_event；手动刷新额度时发一条最小请求补采。
       const profile = await this.#getProfile(profileId).catch(() => null);
       if (profile) {
-        await this.#quotaProbeInflight.get(profileId)
-          ?? await this.#probeQuota(profile);
+        await (this.#quotaProbeInflight.get(profileId) ?? this.#probeQuota(profile));
       }
     }
     return this.#rateLimitsByProfile.get(profileId) || cached;
@@ -1214,5 +1214,7 @@ export class ClaudeProvider {
 
   async close() {
     await this.#runner.close();
+    await Promise.allSettled([...this.#pendingLimitEvents, ...this.#quotaProbeInflight.values()]);
+    await this.#limitWrites;
   }
 }

@@ -106,6 +106,10 @@ rl.on("line", async (line) => {
     if (!sessions.has(sid)) {
       sessions.set(sid, { cwd: msg.params?.cwd || process.cwd(), model: "mock-fast" });
     }
+    if (process.env.MOCK_ACP_REPLAY) {
+      emitUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "history-before-prompt" } });
+    }
+    if (process.env.MOCK_ACP_LOAD_DELAY) await new Promise(r => setTimeout(r, Number(process.env.MOCK_ACP_LOAD_DELAY)));
     writeMsg({ jsonrpc: "2.0", id: msg.id, result: { sessionId: sid } });
     return;
   }

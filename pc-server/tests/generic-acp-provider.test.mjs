@@ -1,3 +1,4 @@
+import { deferCleanup } from "./helpers/cleanup.mjs";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { chmod, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
@@ -31,6 +32,11 @@ function waitFor(predicate, timeoutMs = 8_000) {
 }
 
 async function createMockShim(binDir, name) {
+  if (process.platform === "win32") {
+    const target = join(binDir, name + ".cmd");
+    await writeFile(target, `@"${process.execPath}" "${MOCK_ACP_CLI}" %*\r\n`, "utf8");
+    return target;
+  }
   const target = join(binDir, name);
   const script = `#!/bin/sh\nexec "${process.execPath}" "${MOCK_ACP_CLI}" "$@"\n`;
   await writeFile(target, script, { encoding: "utf8", mode: 0o755 });
@@ -46,7 +52,7 @@ test("discoverAutoAcpSpecs detects installed catalog CLIs and applies custom-cli
     mkdir(binDir, { recursive: true }),
     mkdir(dataDir, { recursive: true }),
   ]);
-  t.after(() => rm(root, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   await createMockShim(binDir, "gemini");
   await createMockShim(binDir, "opencode");
@@ -64,7 +70,7 @@ test("discoverAutoAcpSpecs detects installed catalog CLIs and applies custom-cli
 
   const isolatedResolve = ({ binaryName }) => {
     if (!binaryName) return null;
-    const p = join(binDir, binaryName);
+    const p = join(binDir, binaryName + (process.platform === "win32" ? ".cmd" : ""));
     return existsSync(p) ? p : null;
   };
 
@@ -114,7 +120,7 @@ test("GenericAcpProvider runs full ACP lifecycle, approvals, fs/terminal handler
   ]);
   const sampleFile = resolve(workDir, "hello.txt");
   await writeFile(sampleFile, "hello generic acp\n", "utf8");
-  t.after(() => rm(root, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   const events = [];
   const serverRequests = [];
@@ -143,7 +149,7 @@ test("GenericAcpProvider runs full ACP lifecycle, approvals, fs/terminal handler
     onEvent: (evt) => events.push(evt),
     onServerRequest: (req) => serverRequests.push(req),
   });
-  t.after(() => provider.close());
+  deferCleanup(t, () => provider.close());
 
   const probe = await provider.probeProfile("default");
   assert.equal(probe.ok, true);
@@ -200,7 +206,7 @@ test("GenericAcpProvider runs full ACP lifecycle, approvals, fs/terminal handler
 
   // 5. Embedded terminal login
   const terminals = new TerminalService({ env });
-  t.after(() => terminals.closeAll());
+  deferCleanup(t, () => terminals.closeAll());
   const loginRes = await provider.startProfileLogin("default", {
     mode: "embedded",
     createLoginTerminal: (opts) => terminals.createSession({ ...opts, kind: "login" }),
@@ -218,7 +224,7 @@ test("GenericAcpProvider runs full ACP lifecycle, approvals, fs/terminal handler
     onEvent: (evt) => events.push(evt),
     onServerRequest: (req) => serverRequests.push(req),
   });
-  t.after(() => restartedProvider.close());
+  deferCleanup(t, () => restartedProvider.close());
 
   const resumed = await restartedProvider.sendTurn({
     profileId: "default",
@@ -240,14 +246,15 @@ test("ProviderHub auto-discovers CLIs at startup, indexes mirrored threads, and 
     mkdir(binDir, { recursive: true }),
     mkdir(dataDir, { recursive: true }),
   ]);
-  t.after(() => rm(root, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   const opencodeBin = await createMockShim(binDir, "opencode");
 
   const env = {
     HOME: root,
     USERPROFILE: root,
-    PATH: binDir,
+    PATH: process.platform === "win32" ? binDir + ";" + join(process.env.SystemRoot, "System32") : binDir,
+    ...(process.platform === "win32" ? { SystemRoot: process.env.SystemRoot } : {}),
     OPENCODE_BIN: opencodeBin,
     AGENT_CONTROL_AUTO_INSTALL_CLI: "0",
     AGENT_CONTROL_ZCODE_HOME: resolve(root, "zcode"),
@@ -262,7 +269,7 @@ test("ProviderHub auto-discovers CLIs at startup, indexes mirrored threads, and 
     enableQueueDrain: false,
   });
   await hub.init();
-  t.after(() => hub.close());
+  deferCleanup(t, () => hub.close());
 
   const summary = await hub.listProvidersAndProfiles();
   const opencodeMeta = summary.providers.find((p) => p.id === "opencode");
@@ -296,4 +303,61 @@ test("ProviderHub auto-discovers CLIs at startup, indexes mirrored threads, and 
   assert.ok(rescanRes.added.includes("auggie"));
   assert.ok(rescanRes.providers.some((p) => p.id === "auggie" && p.installed));
   assert.equal(rescanRes.cliStatus.auggie.cliInstalled, true);
+});
+
+async function createGeneric(t) {
+  const root = await mkdtemp(resolve(os.tmpdir(), "ac-generic-isolation-"));
+  const events = [];
+  const provider = new GenericAcpProvider({
+    spec: { id: "gemini", label: "Test ACP", binaryName: "gemini", envVar: "GEMINI_BIN", acpArgs: ["--acp"] },
+    env: { ...process.env, HOME: root, USERPROFILE: root, GEMINI_BIN: MOCK_ACP_CLI,
+      MOCK_ACP_REPLAY: "1", MOCK_ACP_LOAD_DELAY: "130" },
+    dataDir: root, onEvent: e => events.push(e),
+  });
+  t.after(async () => {
+    await provider.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  });
+  return { provider, root, events };
+}
+
+test("process-local ACP IDs cannot overwrite two separate threads", async t => {
+  const { provider, root, events } = await createGeneric(t);
+  const one = await provider.startThread({ cwd: root, text: "first" });
+  await waitFor(() => events.some(e => e.type === "turn_completed"));
+  const two = await provider.startThread({ cwd: root, text: "second" });
+  await waitFor(() => events.filter(e => e.type === "turn_completed").length === 2);
+  assert.notEqual(two.thread.rawId, one.thread.rawId);
+  assert.equal((await provider.listThreads()).length, 2);
+  assert.doesNotMatch(JSON.stringify(await provider.readThread("default", one.thread.rawId)), /second/);
+  assert.doesNotMatch(JSON.stringify(await provider.readThread("default", two.thread.rawId)), /first"/);
+  await provider.closeThreadClient(two.thread.rawId);
+  await provider.sendTurn({ rawId: two.thread.rawId, text: "third" });
+  await waitFor(() => events.filter(e => e.type === "turn_completed").length === 3);
+  assert.equal((await provider.readThread("default", two.thread.rawId)).thread.turns.length, 2);
+});
+
+test("session/load replay is never appended as a new response", async t => {
+  const { provider, root, events } = await createGeneric(t);
+  const { thread } = await provider.startThread({ cwd: root });
+  const rawId = thread.rawId;
+  await provider.closeThreadClient(rawId);
+  await provider.sendTurn({ rawId, text: "current prompt" });
+  await waitFor(() => events.some(e => e.type === "turn_completed"));
+  assert.doesNotMatch(JSON.stringify(events), /history-before-prompt/);
+  assert.doesNotMatch(JSON.stringify(await provider.readThread("default", rawId)), /history-before-prompt/);
+});
+
+test("cancelling while a session is still loading cannot start a prompt later", async t => {
+  const { provider, root, events } = await createGeneric(t);
+  const { thread } = await provider.startThread({ cwd: root });
+  const rawId = thread.rawId;
+  await provider.closeThreadClient(rawId);
+  const sent = provider.sendTurn({ rawId, text: "cancel during load" });
+  await new Promise(done => setImmediate(done));
+  assert.equal((await provider.getActivity("default", rawId)).live, true);
+  await provider.interrupt({ rawId });
+  await assert.rejects(sent, { code: "turn_cancelled" });
+  assert.equal(events.filter(e => e.type === "turn_started").length, 0);
+  assert.equal((await provider.getActivity("default", rawId)).live, false);
 });

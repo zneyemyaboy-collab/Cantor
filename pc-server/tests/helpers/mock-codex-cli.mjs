@@ -339,6 +339,11 @@ rl.on("line", (line) => {
   if (method === "initialized") return;
 
   if (method === "initialize") {
+    const trace = resolve(process.env.CODEX_HOME || "", ".mock-start-trace");
+    if (existsSync(trace)) {
+      appendFileSync(trace, String(process.pid) + "\n");
+      setTimeout(() => process.exit(1), 5_000).unref();
+    }
     send({ id, result: { serverInfo: { name: "mock-codex", version: "0.0.1" } } });
     return;
   }

@@ -1,3 +1,4 @@
+import { deferCleanup } from "./helpers/cleanup.mjs";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -26,7 +27,7 @@ function waitFor(predicate, timeoutMs = 5_000) {
 
 test("claude-history parses tool_use/tool_result/custom-title and filters noisy records", async (t) => {
   const dir = await mkdtemp(resolve(os.tmpdir(), "ac-claude-hist-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(dir, { recursive: true, force: true }));
 
   const projDir = resolve(dir, "projects", "-tmp-demo");
   await mkdir(projDir, { recursive: true });
@@ -230,7 +231,7 @@ test("ClaudeProvider streams deltas, handles tool approval & AskUserQuestion, an
     },
     onServerRequest: (req) => serverRequests.push(req),
   });
-  t.after(async () => {
+  deferCleanup(t, async () => {
     await provider.close();
     await rm(dir, { recursive: true, force: true });
   });
@@ -301,7 +302,7 @@ test("ClaudeProvider.listModels dynamically reads local model-catalog and settin
       AGENT_CONTROL_CLAUDE_CONFIG_DIRS: JSON.stringify([{ id: "default", label: "Claude 默认", home: claudeDir }]),
     },
   });
-  t.after(async () => {
+  deferCleanup(t, async () => {
     await provider.close();
     await rm(dir, { recursive: true, force: true });
   });
@@ -433,7 +434,7 @@ test("claude-history exposes firstUserText/lastUserText for drift detection and 
     },
   });
   const hub = new ProviderHub({ dataDir: resolve(dir, "hub-data"), providers: [provider], enableQueueDrain: false });
-  t.after(async () => {
+  deferCleanup(t, async () => {
     await hub.close();
     await rm(dir, { recursive: true, force: true });
   });
@@ -457,7 +458,7 @@ test("claude-history prefers real entry.cwd/relocatedCwd over lossy slug fallbac
   ]);
   let hub = null;
   let badBinHub = null;
-  t.after(async () => {
+  deferCleanup(t, async () => {
     await badBinHub?.close().catch(() => {});
     await hub?.close().catch(() => {});
     await rm(dir, { recursive: true, force: true }).catch(() => {});
@@ -564,7 +565,7 @@ test("claude-history prefers real entry.cwd/relocatedCwd over lossy slug fallbac
 
 test("claude readThread and getActivity stay live when external session is busy or subagents write", async (t) => {
   const dir = await mkdtemp(resolve(os.tmpdir(), "ac-claude-ext-live-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(dir, { recursive: true, force: true }));
 
   const claudeDir = resolve(dir, "claude");
   const slugDir = resolve(claudeDir, "projects", "-tmp-ext-proj");
@@ -667,7 +668,7 @@ test("claudeEnvironment preserves default keychain path and Cockpit desktop inst
   const { classifyProfileError } = await import("../src/profile-health.mjs");
 
   const fakeHome = await mkdtemp(resolve(os.tmpdir(), "ac-claude-multi-"));
-  t.after(() => rm(fakeHome, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(fakeHome, { recursive: true, force: true }));
 
   const defaultClaudeDir = resolve(fakeHome, ".claude");
   const desktopDefaultDir = resolve(fakeHome, "Library", "Application Support", "Claude");
@@ -743,7 +744,7 @@ test("claudeEnvironment preserves default keychain path and Cockpit desktop inst
   const providerLoggedOut = new ClaudeProvider({
     env: testEnv,
   });
-  t.after(() => providerLoggedOut.close());
+  deferCleanup(t, () => providerLoggedOut.close());
 
   const profilesOut = await providerLoggedOut.listProfiles();
   const pDefOut = profilesOut.find((p) => p.id === "default");
@@ -775,7 +776,7 @@ test("claudeEnvironment preserves default keychain path and Cockpit desktop inst
   const providerHotmailAuthed = new ClaudeProvider({
     env: testEnv,
   });
-  t.after(() => providerHotmailAuthed.close());
+  deferCleanup(t, () => providerHotmailAuthed.close());
 
   const profilesIn = await providerHotmailAuthed.listProfiles();
   const pHotIn = profilesIn.find((p) => p.id === "claude-hotmail");
@@ -807,7 +808,7 @@ test("claudeEnvironment preserves default keychain path and Cockpit desktop inst
   await mkdir(customDir, { recursive: true });
   await writeFile(resolve(customDir, ".mock-probe-error"), "CLI_LOGGED_OUT", "utf8");
   const providerExistingCli = new ClaudeProvider({ env: testEnv });
-  t.after(() => providerExistingCli.close());
+  deferCleanup(t, () => providerExistingCli.close());
   const existingProfiles = await providerExistingCli.listProfiles();
   assert.equal(existingProfiles.find((p) => p.id === "claude-hotmail")?.cliConfigDir, existingCliDir);
   assert.equal(existingProfiles.find((p) => p.id === "default")?.cliConfigDir, defaultClaudeDir);
@@ -817,7 +818,7 @@ test("claudeEnvironment preserves default keychain path and Cockpit desktop inst
 
 test("claude-history keeps structured <task-notification>/<cross-session-message>/<bash-input> clean in previews while preserving turn structure", async (t) => {
   const dir = await mkdtemp(resolve(os.tmpdir(), "ac-claude-xml-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(dir, { recursive: true, force: true }));
 
   const projDir = resolve(dir, "projects", "-tmp-xml");
   await mkdir(projDir, { recursive: true });
@@ -931,7 +932,7 @@ test("claude-history attaches per-turn primary model while ignoring sidechain ov
 
 test("claude-provider readThread preserves file mtime updatedAt consistent with listThreads", async (t) => {
   const dir = await mkdtemp(resolve(os.tmpdir(), "ac-claude-mtime-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(dir, { recursive: true, force: true }));
 
   const projDir = resolve(dir, "projects", "-tmp-mtime-demo");
   await mkdir(projDir, { recursive: true });
@@ -980,7 +981,7 @@ test("claude-provider readThread preserves file mtime updatedAt consistent with 
 
 test("discoverClaudeProfiles merges Cockpit desktop dedicated CLI dirs without creating duplicate -2 profiles", async (t) => {
   const fakeHome = await mkdtemp(resolve(os.tmpdir(), "ac-claude-dedup-"));
-  t.after(() => rm(fakeHome, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(fakeHome, { recursive: true, force: true }));
 
   const defaultClaudeDir = resolve(fakeHome, ".claude");
   const defaultDesktopDir = resolve(fakeHome, "Library", "Application Support", "Claude");
@@ -1071,7 +1072,7 @@ test("discoverClaudeProfiles merges Cockpit desktop dedicated CLI dirs without c
   delete testEnv.CLAUDE_CONFIG_DIR;
 
   const provider = new ClaudeProvider({ env: testEnv });
-  t.after(() => provider.close());
+  deferCleanup(t, () => provider.close());
 
   const profiles = await provider.listProfiles();
   assert.deepEqual(profiles.map((p) => p.id), ["default", "claude-hotmail", "work"]);
@@ -1098,7 +1099,7 @@ test("ClaudeProvider captures rate_limit_event from CLI stream-json & probe, per
     mkdir(claudeDir, { recursive: true }),
     mkdir(dataDir, { recursive: true }),
   ]);
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(dir, { recursive: true, force: true }));
 
   const rlEvents = [];
   const completions = [];
@@ -1152,7 +1153,7 @@ test("ClaudeProvider captures rate_limit_event from CLI stream-json & probe, per
       if (evt.type === "turn_completed") completions2.push(evt);
     },
   });
-  t.after(() => provider2.close());
+  deferCleanup(t, () => provider2.close());
   const reloaded = await provider2.readRateLimits("default");
   assert.equal(reloaded?.fiveHour?.utilization, 0.75);
   assert.equal(reloaded?.sevenDay?.utilization, 0.34);
@@ -1172,7 +1173,7 @@ test("ClaudeProvider captures rate_limit_event from CLI stream-json & probe, per
 
 test("ClaudeSessionHistoryIndex negatively caches ping/empty files and invalidates when file changes", async (t) => {
   const dir = await mkdtemp(resolve(os.tmpdir(), "ac-claude-neg-cache-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(dir, { recursive: true, force: true }));
 
   const projDir = resolve(dir, "projects", "-tmp-neg-cache");
   await mkdir(projDir, { recursive: true });

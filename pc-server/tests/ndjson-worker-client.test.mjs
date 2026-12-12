@@ -8,10 +8,9 @@ import { NdjsonWorkerClient } from "../src/ndjson-worker-client.mjs";
 test("NdjsonWorkerClient handles ready handshake, id-matched concurrency, timeout reset, and SIGTERM cleanup", async (t) => {
   const dir = await mkdtemp(join(os.tmpdir(), "ac-ndjson-worker-"));
   const pidFile = join(dir, "worker.pid");
-  const scriptPath = join(dir, "mock-worker.mjs");
+  const scriptPath = join(dir, "mock-worker.cjs");
 
-  await writeFile(scriptPath, `#!/bin/sh
-exec node -e '
+  await writeFile(scriptPath, `#!/usr/bin/env node
 const fs = require("fs");
 const readline = require("readline");
 fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
@@ -31,7 +30,6 @@ rl.on("line", (line) => {
   }, delayMs);
 });
 process.on("SIGTERM", () => process.exit(0));
-'
 `, "utf8");
   await chmod(scriptPath, 0o755);
 

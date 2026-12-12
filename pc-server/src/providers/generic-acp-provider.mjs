@@ -244,6 +244,8 @@ export class GenericAcpProvider {
   #clients = new Map();
   #runtimeSessionIds = new Map();
   #active = new Map();
+  #opening = new Set();
+  #closed = false;
   #operations = new Map();
   #discoveredModels = [];
   #onEvent;
@@ -453,7 +455,7 @@ export class GenericAcpProvider {
   }
 
   #summary(thread, includeTurns = false) {
-    const { turns, ...summary } = thread;
+    const { turns, requiresFreshSession, ...summary } = thread;
     return {
       ...summary,
       id: formatCompositeThreadId(this.id, "default", thread.rawId),
@@ -483,6 +485,7 @@ export class GenericAcpProvider {
   }
 
   async #client(thread) {
+    if (this.#closed) throw Object.assign(new Error("会话服务已关闭"), { status: 409 });
     const settings = JSON.stringify([thread.model, thread.reasoningEffort, thread.permissionMode]);
     const previous = this.#clients.get(thread.rawId);
     if (previous?.settings === settings && previous.client.isConnected) return previous.client;
@@ -522,7 +525,8 @@ export class GenericAcpProvider {
       spawnImpl: this.#spawnImpl,
       authorize: (msg) => new Promise((done) => {
         const id = `operation-${randomUUID()}`;
-        this.#operations.set(id, { done, rawId: thread.rawId, thread });
+        if (this.#clients.get(thread.rawId)?.client !== client) return done(false);
+        this.#operations.set(id, { done, rawId: thread.rawId, client });
         this.#onServerRequest({
           id,
           rawId: id,
@@ -547,10 +551,11 @@ export class GenericAcpProvider {
       }),
     });
 
-    client.on("sessionUpdate", (params) => this.#update(thread, params));
+    const isCurrent = () => !this.#closed && this.#clients.get(thread.rawId)?.client === client;
+    client.on("sessionUpdate", (params) => { if (isCurrent()) this.#update(thread, params); });
     client.on("terminalOutput", ({ terminalId, command, output, exitStatus }) => {
       const active = this.#active.get(thread.rawId);
-      if (!active) return;
+      if (!active?.promptSent || !isCurrent()) return;
       const id = `terminal-${terminalId}`;
       let item = active.turn.items.find((entry) => entry.id === id);
       if (!item) {
@@ -565,6 +570,7 @@ export class GenericAcpProvider {
       }
     });
     client.on("serverRequest", (msg) => {
+      if (!isCurrent()) return;
       const runtimeSid = this.#runtimeSessionIdFor(thread.rawId);
       if (msg.method === "session/request_permission") {
         const request = {
@@ -595,7 +601,7 @@ export class GenericAcpProvider {
         this.#runtimeSessionIds.delete(thread.rawId);
       }
       for (const [opId, op] of [...this.#operations.entries()]) {
-        if (op?.thread === thread || op?.rawId === thread.rawId) {
+        if (op?.client === client) {
           this.#operations.delete(opId);
           try { op.done(false); } catch {}
         }
@@ -611,7 +617,7 @@ export class GenericAcpProvider {
     const expectedRuntimeSid = this.#runtimeSessionIdFor(thread.rawId);
     if (incomingSid && incomingSid !== thread.rawId && incomingSid !== expectedRuntimeSid) return;
     const active = this.#active.get(thread.rawId);
-    if (!active) return;
+    if (!active?.promptSent) return;
     const update = params?.update || {};
     const type = update.sessionUpdate;
     active.seq += 1;
@@ -828,12 +834,20 @@ export class GenericAcpProvider {
       turns: [],
     };
     const client = await this.#client(thread);
+    this.#opening.add(client);
     try {
       const created = await client.newSession({ cwd: thread.cwd });
       this.#captureDiscoveredModels(created);
       if (!created?.sessionId) throw new Error(`${this.label} 未返回会话 ID`);
       const draft = thread.rawId;
-      thread.rawId = created.sessionId;
+      // Some ACP processes number sessions from 1 on every launch. Preserve
+      // the first history and keep the new runtime ID local to this client.
+      if (this.#threads.has(created.sessionId) || this.#clients.has(created.sessionId)) {
+        thread.rawId = "local-" + randomUUID();
+        thread.requiresFreshSession = true;
+      } else {
+        thread.rawId = created.sessionId;
+      }
       this.#clients.set(thread.rawId, this.#clients.get(draft));
       this.#clients.delete(draft);
       this.#runtimeSessionIds.set(thread.rawId, created.sessionId);
@@ -849,6 +863,8 @@ export class GenericAcpProvider {
       this.#clients.delete(thread.rawId);
       this.#runtimeSessionIds.delete(thread.rawId);
       throw error;
+    } finally {
+      this.#opening.delete(client);
     }
   }
 
@@ -870,9 +886,12 @@ export class GenericAcpProvider {
     if (!thread && this.id === "deepseek") {
       const nativeThread = await readDeepSeekNativeSession(rawId, { env: this.#env }).catch(() => null);
       if (nativeThread) {
-        thread = nativeThread;
+        thread = this.#threads.get(rawId) || nativeThread;
         this.#threads.set(rawId, thread);
       }
+    }
+    if (this.#active.has(rawId)) {
+      throw Object.assign(new Error(`${this.label} 会话正在运行，请加入排队`), { status: 409, code: "thread_busy" });
     }
     if (!thread) throw Object.assign(new Error(`找不到 ${this.label} 会话`), { status: 404 });
 
@@ -909,6 +928,12 @@ export class GenericAcpProvider {
       const existingRuntime = this.#runtimeSessionIds.get(rawId);
       if (existingRuntime) {
         sessionIdToPrompt = existingRuntime;
+      } else if (thread.requiresFreshSession) {
+        const fresh = await client.newSession({ cwd: thread.cwd });
+        if (!fresh?.sessionId) throw new Error(`${this.label} 未返回会话 ID`);
+        this.#runtimeSessionIds.set(rawId, fresh.sessionId);
+        sessionIdToPrompt = fresh.sessionId;
+        usedFreshFallback = true;
       } else if (resumeSupported) {
         try {
           const resumed = await client.request("session/resume", {
@@ -966,6 +991,9 @@ export class GenericAcpProvider {
         prompt.push({ type: "image", mimeType: match[1], data: match[2] });
       }
 
+      if (active.interrupted || this.#closed) {
+        throw Object.assign(new Error("已取消尚未提交的指令"), { status: 409, code: "turn_cancelled" });
+      }
       thread.turns.push(turn);
       thread.updatedAt = turn.startedAt;
       thread.preview = cleanPreviewText(text);
@@ -980,6 +1008,7 @@ export class GenericAcpProvider {
         if (error && turn.status === "failed") turn.error = { message: error.message };
         thread.updatedAt = turn.completedAt;
         await this.#save();
+        if (this.#active.get(rawId) !== active) return;
         this.#active.delete(rawId);
         this.#emit("turn_completed", rawId, {
           turnId: turn.id,
@@ -989,16 +1018,25 @@ export class GenericAcpProvider {
         });
       };
 
+      if (active.interrupted || this.#closed) {
+        await finish(null, { stopReason: "cancelled" });
+        return { thread: this.#summary(thread), turn: { id: turn.id, status: "interrupted", startedAt: turn.startedAt } };
+      }
+      active.promptSent = true;
       void client.sendPrompt(sessionIdToPrompt, prompt)
         .then((response) => finish(null, response), (error) => finish(error))
         .catch((error) => {
+          if (this.#active.get(rawId) !== active) return;
           this.#active.delete(rawId);
           this.#emit("turn_completed", rawId, { turnId: turn.id, status: "failed", error: { message: error.message } });
         });
 
       return { thread: this.#summary(thread), turn: { id: turn.id, status: "inProgress", startedAt: turn.startedAt } };
     } catch (error) {
-      this.#active.delete(rawId);
+      if (this.#active.get(rawId) === active) this.#active.delete(rawId);
+      if (thread.turns.at(-1) === turn && !active.promptSent && turn.status === "inProgress") {
+        thread.turns.pop();
+      }
       throw error;
     }
   }
@@ -1029,7 +1067,7 @@ export class GenericAcpProvider {
       }
     }
     const targetSessionId = this.#runtimeSessionIdFor(rawId);
-    await this.#clients.get(rawId)?.client.cancel(targetSessionId);
+    if (active.promptSent) await this.#clients.get(rawId)?.client.cancel(targetSessionId);
     return { ok: true, turnId: active.turn.id };
   }
 
@@ -1109,7 +1147,7 @@ export class GenericAcpProvider {
 
   async recycleIdleClients() {
     for (const [rawId, entry] of [...this.#clients.entries()]) {
-      if (this.#active.has(rawId)) continue;
+      if (this.#active.has(rawId) || this.#opening.has(entry.client) || this.#clients.get(rawId) !== entry) continue;
       this.#clients.delete(rawId);
       this.#runtimeSessionIds.delete(rawId);
       await entry.client.close().catch(() => {});
@@ -1117,6 +1155,7 @@ export class GenericAcpProvider {
   }
 
   async close() {
+    this.#closed = true;
     for (const pending of this.#operations.values()) pending.done(false);
     this.#operations.clear();
     const entries = [...this.#clients.values()];

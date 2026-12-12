@@ -255,9 +255,11 @@ export function detectCliInstallSource(executablePath, {
 export function resolveSiblingTool(executablePath, toolName, { existsSyncImpl = fs.existsSync } = {}) {
   if (!executablePath || !toolName) return "";
   try {
-    const dir = path.dirname(String(executablePath));
+    const input = String(executablePath);
+    const paths = input.startsWith("/") ? path.posix : /^(?:[A-Za-z]:|\\\\)/.test(input) ? path.win32 : path;
+    const dir = paths.dirname(input);
     if (!dir || dir === ".") return "";
-    const candidate = path.join(dir, toolName);
+    const candidate = paths.join(dir, toolName);
     if (existsSyncImpl(candidate)) {
       return candidate;
     }

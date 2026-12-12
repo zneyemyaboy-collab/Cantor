@@ -327,13 +327,9 @@ function mergeCodexRolloutRateLimits(bucketRl, latestRl) {
 function extractCodexReachedType(rl, byLimit) {
   const direct = String(rl?.rateLimitReachedType || rl?.rate_limit_reached_type || "").trim();
   if (direct) return direct;
-  if (byLimit && typeof byLimit === "object") {
-    for (const entry of Object.values(byLimit)) {
-      const candidate = String(entry?.rateLimitReachedType || entry?.rate_limit_reached_type || "").trim();
-      if (candidate) return candidate;
-    }
-  }
-  return "";
+  const id = rl?.limitId || rl?.limit_id || "codex";
+  const matching = byLimit?.[id];
+  return String(matching?.rateLimitReachedType || matching?.rate_limit_reached_type || "").trim();
 }
 
 function profileAuthSig(profile) {
@@ -532,6 +528,7 @@ export class QuotaService {
   #nowFn;
   #cache = null;
   #inFlight = null;
+  #readVersion = 0;
   #antigravityCliInFlight = null;
   #lastAntigravityCliUsage = null;
 
@@ -562,6 +559,7 @@ export class QuotaService {
 
   async collectAll(profiles = [], { refresh = false } = {}) {
     const nowMs = this.#nowFn();
+    const signature = JSON.stringify(profiles.map(p => [p.provider, p.id, profileAuthSig(p), p.installed, p.health?.disabled]));
     const changedAuthKeys = new Set();
     if (this.#cache?.authSigByKey) {
       for (const p of profiles) {
@@ -597,18 +595,18 @@ export class QuotaService {
       }
     }
 
-    if (this.#inFlight && !refresh && changedAuthKeys.size === 0) {
-      return this.#inFlight;
+    if (this.#inFlight?.signature === signature && (!refresh || this.#inFlight.refresh)) {
+      return this.#inFlight.run;
     }
-
-    const run = this.#collectFresh(profiles, { refresh, nowMs, changedAuthKeys }).finally(() => {
-      if (this.#inFlight === run) this.#inFlight = null;
+    const version = ++this.#readVersion;
+    const run = this.#collectFresh(profiles, { refresh, nowMs, changedAuthKeys, version }).finally(() => {
+      if (this.#inFlight?.run === run) this.#inFlight = null;
     });
-    this.#inFlight = run;
+    this.#inFlight = { run, signature, refresh };
     return run;
   }
 
-  async #collectFresh(profiles, { refresh, nowMs, changedAuthKeys = new Set() }) {
+  async #collectFresh(profiles, { refresh, nowMs, changedAuthKeys = new Set(), version }) {
     const [codexAccounts, claudeAccounts, grokAccounts, agyAccounts] = await Promise.all([
       readCockpitAccountRows(join(this.#cockpitDir, "codex_accounts.sqlite")),
       readCockpitAccountRows(join(this.#cockpitDir, "claude_accounts.sqlite")),
@@ -669,7 +667,7 @@ export class QuotaService {
       byKey.set(formatProfileKey(q.provider, q.profileId), q);
     }
     const updatedAt = Math.floor(nowMs / 1000);
-    this.#cache = { at: nowMs, updatedAt, byKey, authSigByKey };
+    if (version === this.#readVersion) this.#cache = { at: nowMs, updatedAt, byKey, authSigByKey };
     return {
       updatedAt,
       quotas,
@@ -1349,8 +1347,12 @@ export class QuotaService {
       }
     }
 
-    const rl = rawData?.rateLimits || null;
-    const byLimit = rawData?.rateLimitsByLimitId || rl?.rateLimitsByLimitId || rl?.rate_limits_by_limit_id || null;
+    if (expectedAccountId && rawData?.accountId && rawData.accountId !== expectedAccountId) rawData = null;
+    const direct = rawData?.rateLimits || null;
+    const byLimit = rawData?.rateLimitsByLimitId || direct?.rateLimitsByLimitId || direct?.rate_limits_by_limit_id || null;
+    const primaryId = direct?.limitId || direct?.limit_id || "codex";
+    const rl = hasCodexBucketData(byLimit?.codex) && (primaryId !== "codex" || !hasCodexBucketData(direct))
+      ? byLimit.codex : direct;
     const workspaceId = String(rawData?.accountId || expectedAccountId || "").trim();
     const planLabel = formatPlanLabel(rl?.planType || rl?.plan_type || profile.account?.planType || matchedAcct?.plan_type)
       || (profile.endpointHost && profile.endpointLabel !== "官方" ? profile.endpointLabel : "");
@@ -1387,6 +1389,7 @@ export class QuotaService {
     ) {
       for (const [limitId, limitEntry] of Object.entries(byLimit)) {
         if (!limitEntry || typeof limitEntry !== "object") continue;
+        if (hasCodexBucketData(rl) && limitId !== (rl?.limitId || rl?.limit_id || "codex")) continue;
         for (const [slotKey, slotRaw, slotFallback] of [
           ["primary", limitEntry.primary, "主限额"],
           ["secondary", limitEntry.secondary, "次限额"],
@@ -1401,7 +1404,7 @@ export class QuotaService {
 
     const reachedType = extractCodexReachedType(rl, byLimit);
     const isReachedDepleted = Boolean(reachedType && CODEX_DEPLETED_REACHED_RE.test(reachedType));
-    const isSpendControl = Boolean(rl?.spendControlReached ?? rl?.spend_control_reached);
+    const isSpendControl = Boolean(rl?.spendControlReached ?? rl?.spend_control_reached ?? direct?.spendControlReached ?? direct?.spend_control_reached);
     const isDepleted = Boolean(isReachedDepleted || rawData?.ordinaryUsageAllowed === false || isSpendControl);
 
     const primary = pickLowestRemainingBucket(buckets);
@@ -1416,7 +1419,12 @@ export class QuotaService {
       : (credits?.label || "");
     let statusDetail = "";
 
-    if (isDepleted) {
+    const usageRestricted = isDepleted && primary?.remainingPercent > 0;
+    if (usageRestricted) {
+      statusTone = "warn";
+      summaryText = "使用受限";
+      statusDetail = isSpendControl ? "当前工作空间已触达消费上限" : "常规额度有剩余，服务另报使用限制，请刷新核对";
+    } else if (isDepleted) {
       statusTone = "exhausted";
       summaryText = "耗尽";
       statusDetail = /workspace/i.test(reachedType)
@@ -1430,6 +1438,7 @@ export class QuotaService {
       accountLabel: profile.account?.email || base.accountLabel,
       ...(workspaceId ? { workspaceId } : {}),
       ...(reachedType ? { rateLimitReachedType: reachedType } : {}),
+      ...(usageRestricted ? { usageRestricted: true } : {}),
       ...(statusDetail ? { statusDetail } : {}),
       statusTone,
       primary,

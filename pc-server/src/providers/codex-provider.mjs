@@ -53,8 +53,10 @@ function hasRateLimitWindowBuckets(rl) {
   );
 }
 
-export function mergeCodexRateLimitUpdate(prevEntry, incomingRl, incomingByLimit = null, nowSec = Math.floor(Date.now() / 1000)) {
+export function mergeCodexRateLimitUpdate(prevEntry, incomingRl, incomingByLimit = null, nowSec = Math.floor(Date.now() / 1000), envelope = {}) {
   if (!incomingRl || typeof incomingRl !== "object") return prevEntry || null;
+  const accountId = String(envelope.accountId || envelope.account_id || incomingRl.accountId || incomingRl.account_id || "").trim();
+  if (accountId && prevEntry?.accountId && accountId !== prevEntry.accountId) prevEntry = null;
   const prevRl = prevEntry?.rateLimits && typeof prevEntry.rateLimits === "object"
     ? prevEntry.rateLimits
     : null;
@@ -82,6 +84,17 @@ export function mergeCodexRateLimitUpdate(prevEntry, incomingRl, incomingByLimit
     || incomingRl.spend_control_reached,
   );
 
+  const previousId = String(prevRl?.limitId || prevRl?.limit_id || "codex");
+  const explicitAllowed = envelope.ordinaryUsageAllowed ?? envelope.ordinary_usage_allowed
+    ?? incomingRl.ordinaryUsageAllowed ?? incomingRl.ordinary_usage_allowed;
+  const otherLimit = incomingLimitId && incomingLimitId !== previousId && previousId === "codex" && prevHasBuckets;
+  const positive = [prevRl?.primary, prevRl?.secondary].filter(Boolean)
+    .every(w => Number(w.usedPercent ?? w.used_percent) < 100);
+  // A separate premium budget can be empty even when regular usage is available.
+  if (otherLimit && (positive || incomingHasBuckets)) {
+    return { ...prevEntry, rateLimitsByLimitId: mergedByLimit, accountId: accountId || prevEntry.accountId || "",
+      ...(typeof explicitAllowed === "boolean" ? { ordinaryUsageAllowed: explicitAllowed } : {}) };
+  }
   let nextRateLimits;
   if (!incomingHasBuckets && prevHasBuckets) {
     nextRateLimits = {
@@ -105,10 +118,11 @@ export function mergeCodexRateLimitUpdate(prevEntry, incomingRl, incomingByLimit
   return {
     rateLimits: nextRateLimits,
     rateLimitsByLimitId: Object.keys(mergedByLimit).length ? mergedByLimit : null,
-    ordinaryUsageAllowed: isDepleted
-      ? false
-      : (typeof prevEntry?.ordinaryUsageAllowed === "boolean" ? prevEntry.ordinaryUsageAllowed : null),
-    accountId: String(prevEntry?.accountId || "").trim(),
+    // A fresh ordinary-window push supersedes the old denial. Missing
+    // permission is unknown, never infer approval from a nonzero percentage.
+    ordinaryUsageAllowed: typeof explicitAllowed === "boolean" ? explicitAllowed
+      : isDepleted ? false : incomingHasBuckets ? null : (prevEntry?.ordinaryUsageAllowed ?? null),
+    accountId: accountId || String(prevEntry?.accountId || "").trim(),
     rateLimitUpsell: prevEntry?.rateLimitUpsell || null,
     updatedAt: nowSec,
     source: "rpc-push",
@@ -145,6 +159,11 @@ function normalizeCodexTurnError(error, { steer = false, idleLock = false } = {}
         idleLock: Boolean(idleLock),
       },
     );
+  }
+  // The RPC peer explicitly declined the operation. A lost response or an
+  // internal transport failure cannot establish non-delivery.
+  if (error?.code === -32000 && /\b(?:rejected by policy|permission denied|not allowed by policy)\b/i.test(msg)) {
+    return Object.assign(new Error(msg), { status: 422, code: "turn_rejected" });
   }
   return error;
 }
@@ -227,6 +246,8 @@ export class CodexProvider {
   #dataDir;
   #profiles = [];
   #clients = new Map();
+  #openingClients = new Map();
+  #closed = false;
   #clientAuthFingerprint = new Map();
   #writers = new CodexThreadWriterRegistry();
   #modelsCache = new Map();
@@ -340,21 +361,39 @@ export class CodexProvider {
   }
 
   async #getClient(profileId) {
+    if (this.#closed) throw new Error("Codex 服务已关闭");
     const existing = this.#clients.get(profileId);
     if (existing) return existing;
-    const profile = await this.#getProfile(profileId);
+    const pending = this.#openingClients.get(profileId);
+    if (pending) return pending;
+    const opening = this.#getProfile(profileId).then((profile) => {
+      if (this.#closed || this.#openingClients.get(profileId) !== opening) {
+        throw new Error("Codex 实例已切换，请刷新后再试");
+      }
+      return this.#createClient(profileId, profile);
+    }).finally(() => {
+      if (this.#openingClients.get(profileId) === opening) this.#openingClients.delete(profileId);
+    });
+    this.#openingClients.set(profileId, opening);
+    return opening;
+  }
+
+  #createClient(profileId, profile) {
     const authFp = String(profile.account?.authFingerprint || "");
     const client = new CodexAppServerClient({
       codexHome: profile.home,
       env: this.#env,
     });
-    client.on("notification", (msg) => this.#handleNotification(profileId, msg));
-    client.on("serverRequest", (msg) => this.#handleServerRequest(profileId, msg));
+    client.on("notification", (msg) => {
+      if (this.#clients.get(profileId) === client) this.#handleNotification(profileId, msg);
+    });
+    client.on("serverRequest", (msg) => {
+      if (this.#clients.get(profileId) === client) this.#handleServerRequest(profileId, msg);
+    });
     client.on("exit", (info) => {
-      if (this.#clients.get(profileId) === client) {
-        this.#clients.delete(profileId);
-        this.#clientAuthFingerprint.delete(profileId);
-      }
+      if (this.#clients.get(profileId) !== client) return;
+      this.#clients.delete(profileId);
+      this.#clientAuthFingerprint.delete(profileId);
       this.#resumedThreads.forEach((key) => {
         if (key.startsWith(`${profileId}:`)) this.#resumedThreads.delete(key);
       });
@@ -377,7 +416,7 @@ export class CodexProvider {
     const compositeId = rawId ? formatCompositeThreadId("codex", profileId, rawId) : "";
 
     if (method === "turn/started" && rawId) {
-      this.#writers.markActive(rawId, { turnId: params.turn?.id || "" });
+      this.#writers.markActive(compositeId, { turnId: params.turn?.id || "" });
       this.#recentlyEmittedAsyncAsk.delete(`${profileId}:${rawId}`);
       this.#onEvent({
         type: "ask_question_cleared",
@@ -387,7 +426,7 @@ export class CodexProvider {
         threadId: compositeId,
       });
     } else if (method === "turn/completed" && rawId) {
-      this.#writers.clearActive(rawId, params.turn?.id || "");
+      this.#writers.clearActive(compositeId, params.turn?.id || "");
     } else if (method === "account/login/completed" || method === "account/updated") {
       this.#modelsCache.delete(profileId);
       this.#modelsRefreshInFlight.delete(profileId);
@@ -405,7 +444,14 @@ export class CodexProvider {
       const byLimit = params?.rateLimitsByLimitId || params?.rate_limits_by_limit_id || null;
       if (rl && typeof rl === "object") {
         const prev = this.#rateLimitsByProfile.get(profileId) || null;
-        const merged = mergeCodexRateLimitUpdate(prev, rl, byLimit, Math.floor(Date.now() / 1000));
+        const account = this.#profiles.find(p => p.id === profileId)?.account;
+        const expected = String(account?.accountId || "");
+        const recorded = this.#clientAuthFingerprint.get(profileId);
+        if (recorded && account?.authFingerprint && recorded !== account.authFingerprint) return;
+        const received = String(params.accountId || params.account_id || rl.accountId || rl.account_id || "");
+        if (received && expected && received !== expected) return;
+        const merged = mergeCodexRateLimitUpdate(prev, rl, byLimit, Math.floor(Date.now() / 1000),
+          { ...params, accountId: received || expected });
         if (merged) {
           this.#rateLimitsByProfile.set(profileId, merged);
         }
@@ -605,7 +651,7 @@ export class CodexProvider {
     if (!execChanged && !clientAuthChanged) {
       return { recycled: false, authChanged };
     }
-    if (this.#writers.hasAnyActive()) {
+    if (this.#writers.hasAnyActive(profileId)) {
       return { recycled: false, authChanged, busy: true };
     }
     this.#clients.delete(profileId);
@@ -678,10 +724,12 @@ export class CodexProvider {
           }
           if (extra.length) items.unshift(...extra);
         }
-        this.#modelsCache.set(profileId, { at: Date.now(), items });
+        if (this.#clients.get(profileId) === client && this.#modelsRefreshInFlight.get(profileId) === pending) {
+          this.#modelsCache.set(profileId, { at: Date.now(), items });
+        }
         return items;
       })().finally(() => {
-        this.#modelsRefreshInFlight.delete(profileId);
+        if (this.#modelsRefreshInFlight.get(profileId) === pending) this.#modelsRefreshInFlight.delete(profileId);
       });
       this.#modelsRefreshInFlight.set(profileId, pending);
     }
@@ -691,11 +739,12 @@ export class CodexProvider {
   async readRateLimits(profileId = "default", { refresh = false, timeoutMs = 3_000 } = {}) {
     const recycleState = await this.#maybeRecycleStaleClient(profileId).catch(() => ({ recycled: false, authChanged: false }));
     const authInvalidated = Boolean(recycleState?.recycled || recycleState?.authChanged);
+    if (recycleState?.busy && recycleState.authChanged) return null;
     const effectiveRefresh = Boolean(refresh || authInvalidated);
 
     if (!effectiveRefresh) {
       const cached = this.#rateLimitsByProfile.get(profileId);
-      if (cached) return cached;
+      if (cached && Date.now() / 1000 - cached.updatedAt < 60) return cached;
     }
 
     const existingClient = this.#clients.get(profileId);
@@ -713,6 +762,7 @@ export class CodexProvider {
       let timer;
       try {
         const client = this.#clients.get(profileId) || await this.#getClient(profileId);
+        const before = this.#rateLimitsByProfile.get(profileId);
         const res = await Promise.race([
           client.request("account/rateLimits/read", {}),
           new Promise((_, reject) => {
@@ -740,6 +790,11 @@ export class CodexProvider {
             profile.account = postAccount;
           }
         }
+        if (this.#clients.get(profileId) !== client) return null;
+        const latest = this.#rateLimitsByProfile.get(profileId);
+        if (latest && latest !== before) return latest;
+        const currentAccount = this.#profiles.find((p) => p.id === profileId)?.account?.accountId;
+        if (currentAccount && accountId && currentAccount !== accountId) return null;
         const entry = {
           rateLimits: rateLimits && typeof rateLimits === "object" ? rateLimits : {},
           rateLimitsByLimitId: byLimit && typeof byLimit === "object" ? byLimit : null,
@@ -753,7 +808,7 @@ export class CodexProvider {
         return entry;
       } catch (error) {
         const msg = String(error?.message || error || "");
-        if (allowRetry && CODEX_AUTH_RETRY_RE.test(msg) && !this.#writers.hasAnyActive()) {
+        if (allowRetry && CODEX_AUTH_RETRY_RE.test(msg) && !this.#writers.hasAnyActive(profileId)) {
           await this.closeProfile(profileId).catch(() => {});
           await this.refreshProfiles().catch(() => {});
           return queryOnce(false);
@@ -863,7 +918,7 @@ export class CodexProvider {
       threadSource: rawThread.threadSource || "",
       rolloutPath: rawThread.rolloutPath || rawThread.path || "",
       archived: Boolean(rawThread.archived),
-      live: Boolean(this.#writers.getActive(rawId) || rawThread.live),
+      live: Boolean(this.#writers.getActive(formatCompositeThreadId("codex", profile.id, rawId)) || rawThread.live),
       ...(rawThread.livePhase ? { livePhase: String(rawThread.livePhase) } : {}),
       ...(rawThread.liveDetail ? { liveDetail: String(rawThread.liveDetail) } : {}),
       gitInfo: rawThread.gitInfo || null,
@@ -874,16 +929,16 @@ export class CodexProvider {
     return thread;
   }
 
-  #resolveRolloutLiveSnapshot(rawId, snapshot) {
-    const activeWriter = this.#writers.getActive(rawId);
+  #resolveRolloutLiveSnapshot(compositeId, snapshot) {
+    const activeWriter = this.#writers.getActive(compositeId);
     const cursor = String(snapshot?.cursor || "");
-    const dismissedCursor = this.#dismissedRolloutCursor.get(rawId);
+    const dismissedCursor = this.#dismissedRolloutCursor.get(compositeId);
     if (activeWriter) {
-      if (dismissedCursor !== undefined) this.#dismissedRolloutCursor.delete(rawId);
+      if (dismissedCursor !== undefined) this.#dismissedRolloutCursor.delete(compositeId);
       return { isLive: true, activity: snapshot?.activity || null };
     }
     if (dismissedCursor !== undefined && cursor && cursor !== dismissedCursor) {
-      this.#dismissedRolloutCursor.delete(rawId);
+      this.#dismissedRolloutCursor.delete(compositeId);
     }
     const suppressed = Boolean(
       dismissedCursor !== undefined
@@ -918,7 +973,7 @@ export class CodexProvider {
     const snap = await readRolloutActivitySnapshot(rolloutPath).catch(() => null);
     const cursor = String(snap?.cursor || "");
     if (cursor && cursor !== "0") {
-      this.#dismissedRolloutCursor.set(rawId, cursor);
+      this.#dismissedRolloutCursor.set(formatCompositeThreadId("codex", profile.id, rawId), cursor);
     }
   }
 
@@ -943,7 +998,7 @@ export class CodexProvider {
     if (recentCandidates.length) {
       await Promise.all(recentCandidates.map(async (row) => {
         const snap = await readRolloutActivitySnapshot(row.rolloutPath).catch(() => null);
-        const resolved = this.#resolveRolloutLiveSnapshot(row.id, snap);
+        const resolved = this.#resolveRolloutLiveSnapshot(formatCompositeThreadId("codex", profile.id, row.id), snap);
         if (resolved.isLive) {
           row.live = true;
           row.livePhase = resolved.activity?.phase || "Codex 执行中";
@@ -998,7 +1053,7 @@ export class CodexProvider {
     const activitySnapshot = (preloadedActivitySnapshot && resolvedRolloutPath === indexedRolloutPath)
       ? preloadedActivitySnapshot
       : await readRolloutActivitySnapshot(resolvedRolloutPath);
-    const resolvedActivity = this.#resolveRolloutLiveSnapshot(rawId, activitySnapshot);
+    const resolvedActivity = this.#resolveRolloutLiveSnapshot(formatCompositeThreadId("codex", profile.id, rawId), activitySnapshot);
     const isLive = resolvedActivity.isLive;
     const effectiveActivity = resolvedActivity.activity;
     const hasRolloutEvidence = Boolean(resolvedRolloutPath || activitySnapshot?.activity);
@@ -1068,7 +1123,7 @@ export class CodexProvider {
     const queueSig = nativeQueuedTurns.map((item) => item.id).join(",");
     const baseCursor = String(snapshot.cursor || "");
     const combinedCursor = queueSig ? `${baseCursor}|q=${queueSig}` : baseCursor;
-    const resolvedActivity = this.#resolveRolloutLiveSnapshot(rawId, snapshot);
+    const resolvedActivity = this.#resolveRolloutLiveSnapshot(formatCompositeThreadId("codex", profile.id, rawId), snapshot);
     const live = resolvedActivity.isLive;
     const changed = Boolean(snapshot.changed || (cursor && cursor !== combinedCursor));
     return {
@@ -1120,9 +1175,9 @@ export class CodexProvider {
       const rawId = String(started?.rawId || "");
       const turn = started?.turn || { id: `exec-turn-${Date.now()}`, status: "inProgress" };
       const now = Math.floor(Date.now() / 1000);
-      const isLive = this.#execRunner.isActive(rawId);
+      const isLive = this.#execRunner.isActive(rawId, profileId);
       if (isLive) {
-        this.#writers.markActive(rawId, { turnId: turn.id || "" });
+        this.#writers.markActive(formatCompositeThreadId("codex", profileId, rawId), { turnId: turn.id || "" });
       }
       const thread = this.#normalizeThread(profile, {
         id: rawId,
@@ -1220,11 +1275,17 @@ export class CodexProvider {
     const profile = await this.#getProfile(profileId);
     const indexed = readIndexedThreadById(profile.home, rawId);
     const resolvedCwd = cwd || indexed?.cwd || "";
-    const inMemoryActive = this.#writers.getActive(rawId);
+    const inMemoryActive = this.#writers.getActive(formatCompositeThreadId("codex", profileId, rawId));
+    if (steer && expectedTurnId && inMemoryActive?.turnId && expectedTurnId !== inMemoryActive.turnId) {
+      throw Object.assign(new Error("任务已切换，请核对后再追加"), { status: 409, code: "turn_changed" });
+    }
     const ownAppServerPid = this.#clients.get(profileId)?.pid || null;
     const ignorePids = ownAppServerPid ? [ownAppServerPid] : [];
 
     if (executionMode === "exec") {
+      if (steer && expectedTurnId && !inMemoryActive && !allowInterruptOnSteerFallback) {
+        throw Object.assign(new Error("上一轮已结束，请核对后再发送"), { status: 409, code: "turn_changed" });
+      }
       if (steer && inMemoryActive) {
         if (!allowInterruptOnSteerFallback) {
           throw Object.assign(new Error("当前会话正在运行，等待当前轮次完成后自动发送"), {
@@ -1233,7 +1294,7 @@ export class CodexProvider {
           });
         }
         await this.interrupt({ profileId, rawId }).catch(() => {});
-        this.#writers.clearActive(rawId, inMemoryActive.turnId || "");
+        this.#writers.clearActive(formatCompositeThreadId("codex", profileId, rawId), inMemoryActive.turnId || "");
       } else if (!steer && inMemoryActive && writerConflictPolicy === "reject") {
         throw Object.assign(new Error("当前会话正在运行，请等待完成、插入引导或加入排队"), {
           status: 409,
@@ -1265,9 +1326,9 @@ export class CodexProvider {
         permissionMode,
       });
       const turn = started?.turn || { id: `exec-turn-${Date.now()}`, status: "inProgress" };
-      if (this.#execRunner.isActive(rawId)) {
-        this.#dismissedRolloutCursor.delete(rawId);
-        this.#writers.markActive(rawId, { turnId: turn.id || "" });
+      if (this.#execRunner.isActive(rawId, profileId)) {
+        this.#dismissedRolloutCursor.delete(formatCompositeThreadId("codex", profileId, rawId));
+        this.#writers.markActive(formatCompositeThreadId("codex", profileId, rawId), { turnId: turn.id || "" });
       }
       return {
         turn,
@@ -1323,8 +1384,11 @@ export class CodexProvider {
       } catch (error) {
         const msg = String(error?.message || error || "");
         if (CODEX_STEER_FALLBACK_RE.test(msg)) {
+          if (!allowInterruptOnSteerFallback) {
+            throw Object.assign(new Error("任务已切换，请核对后再追加"), { status: 409, code: "turn_changed" });
+          }
           this.#resumedThreads.delete(`${profileId}:${rawId}`);
-          this.#writers.clearActive(rawId, activeTurnId);
+          this.#writers.clearActive(formatCompositeThreadId("codex", profileId, rawId), activeTurnId);
           shouldFallbackToTurnStart = true;
         } else {
           const idleLock = Boolean(!inMemoryActive && !externalBusy);
@@ -1339,7 +1403,7 @@ export class CodexProvider {
       }
     }
 
-    const activeAfterSteerAttempt = this.#writers.getActive(rawId);
+    const activeAfterSteerAttempt = this.#writers.getActive(formatCompositeThreadId("codex", profileId, rawId));
     if (steer && activeAfterSteerAttempt) {
       if (!allowInterruptOnSteerFallback) {
         throw Object.assign(new Error("当前会话正在运行，等待当前轮次完成后自动发送"), {
@@ -1348,7 +1412,7 @@ export class CodexProvider {
         });
       }
       await this.interrupt({ profileId, rawId }).catch(() => {});
-      this.#writers.clearActive(rawId, activeAfterSteerAttempt.turnId || "");
+      this.#writers.clearActive(formatCompositeThreadId("codex", profileId, rawId), activeAfterSteerAttempt.turnId || "");
     } else if (!steer && activeAfterSteerAttempt && writerConflictPolicy === "reject") {
       throw Object.assign(new Error("当前会话正在运行，请等待完成、插入引导或加入排队"), {
         status: 409,
@@ -1383,7 +1447,7 @@ export class CodexProvider {
     } catch (error) {
       const msg = String(error?.message || error || "");
       let idleLock = false;
-      if (!this.#writers.getActive(rawId) && CODEX_ACTIVE_WRITER_RE.test(msg)) {
+      if (!this.#writers.getActive(formatCompositeThreadId("codex", profileId, rawId)) && CODEX_ACTIVE_WRITER_RE.test(msg)) {
         const conflict = await this.#writers.detectExternalWriter({
           rolloutPath: indexed?.rolloutPath || "",
           ignorePids,
@@ -1393,8 +1457,8 @@ export class CodexProvider {
       throw normalizeCodexTurnError(error, { steer: false, idleLock });
     }
     const turn = result?.turn || result || { id: `turn-${Date.now()}`, status: "inProgress" };
-    this.#dismissedRolloutCursor.delete(rawId);
-    this.#writers.markActive(rawId, { turnId: turn.id || "" });
+    this.#dismissedRolloutCursor.delete(formatCompositeThreadId("codex", profileId, rawId));
+    this.#writers.markActive(formatCompositeThreadId("codex", profileId, rawId), { turnId: turn.id || "" });
     return {
       turn,
       thread: this.#normalizeThread(profile, indexed || { id: rawId, cwd }),
@@ -1404,32 +1468,44 @@ export class CodexProvider {
   async queueNative({ profileId = "default", rawId, text = "" } = {}) {
     const profile = await this.#getProfile(profileId);
     const env = { ...this.#env, CODEX_HOME: profile.home };
-    const { stdout = "" } = await this.#execFileImpl(
-      appServerExecutable(env),
-      ["queue", "--thread", rawId, "--message", String(text || ""), "--resume"],
-      { env, shell: false, timeout: 15_000, maxBuffer: 64 * 1024 },
-    );
+    let stdout;
+    try {
+      ({ stdout = "" } = await this.#execFileImpl(
+        appServerExecutable(env),
+        ["queue", "--thread", rawId, "--message", String(text || ""), "--resume"],
+        { env, shell: false, timeout: 15_000, maxBuffer: 64 * 1024 },
+      ));
+    } catch (error) {
+      // Only a definite CLI capability rejection is safe to queue locally.
+      if (error?.code === "ENOENT" || /(?:unrecognized|unknown|invalid) subcommand ['"`]?queue\b/i.test(error?.stderr || "")) {
+        return { supported: false };
+      }
+      throw error;
+    }
     const messageId = String(stdout).match(/Queued message\s+(\S+)\s+for thread/i)?.[1] || "";
     return { supported: true, messageId };
   }
 
   async interrupt({ profileId = "default", rawId, turnId = "" } = {}) {
     const profile = await this.#getProfile(profileId).catch(() => null);
-    if (this.#execRunner.isActive(rawId)) {
-      const res = await this.#execRunner.interrupt(rawId);
+    if (this.#execRunner.isActive(rawId, profileId)) {
+      if (turnId && this.#execRunner.getActiveTurnId(rawId, profileId) !== turnId) {
+        throw Object.assign(new Error("任务已切换，请刷新后再停止"), { code: "turn_changed", status: 409 });
+      }
+      const res = await this.#execRunner.interrupt(rawId, profileId);
       const interruptedTurnId = res?.turnId || turnId || "";
-      this.#writers.clearActive(rawId, interruptedTurnId);
+      this.#writers.clearActive(formatCompositeThreadId("codex", profileId, rawId), interruptedTurnId);
       await this.#markRolloutDismissed(profile, rawId);
       return { ok: true, turnId: interruptedTurnId };
     }
     const client = await this.#getClient(profileId);
-    const activeWriter = this.#writers.getActive(rawId);
+    const activeWriter = this.#writers.getActive(formatCompositeThreadId("codex", profileId, rawId));
     const resolvedTurnId = turnId || activeWriter?.turnId || "";
     if (!resolvedTurnId) {
       const read = await this.readThread(profileId, rawId, { detail: "auto" }).catch(() => null);
       const active = (read?.thread?.turns || []).find((item) => item.status === "inProgress");
       if (!active?.id) {
-        this.#writers.clearActive(rawId, "");
+        this.#writers.clearActive(formatCompositeThreadId("codex", profileId, rawId), "");
         await this.#markRolloutDismissed(profile, rawId, read?.thread?.rolloutPath || "");
         return { ok: true, alreadyIdle: true };
       }
@@ -1437,11 +1513,11 @@ export class CodexProvider {
         await client.request("turn/interrupt", { threadId: rawId, turnId: active.id });
       } catch (err) {
         if (activeWriter) throw err;
-        this.#writers.clearActive(rawId, active.id);
+        this.#writers.clearActive(formatCompositeThreadId("codex", profileId, rawId), active.id);
         await this.#markRolloutDismissed(profile, rawId, read?.thread?.rolloutPath || "");
         return { ok: true, alreadyIdle: true };
       }
-      this.#writers.clearActive(rawId, active.id);
+      this.#writers.clearActive(formatCompositeThreadId("codex", profileId, rawId), active.id);
       await this.#markRolloutDismissed(profile, rawId, read?.thread?.rolloutPath || "");
       return { ok: true, turnId: active.id };
     }
@@ -1449,11 +1525,11 @@ export class CodexProvider {
       await client.request("turn/interrupt", { threadId: rawId, turnId: resolvedTurnId });
     } catch (err) {
       if (activeWriter) throw err;
-      this.#writers.clearActive(rawId, resolvedTurnId);
+      this.#writers.clearActive(formatCompositeThreadId("codex", profileId, rawId), resolvedTurnId);
       await this.#markRolloutDismissed(profile, rawId);
       return { ok: true, alreadyIdle: true };
     }
-    this.#writers.clearActive(rawId, resolvedTurnId);
+    this.#writers.clearActive(formatCompositeThreadId("codex", profileId, rawId), resolvedTurnId);
     await this.#markRolloutDismissed(profile, rawId);
     return { ok: true, turnId: resolvedTurnId };
   }
@@ -1755,6 +1831,10 @@ export class CodexProvider {
   }
 
   async closeProfile(profileId = "default") {
+    this.#openingClients.delete(profileId);
+    for (const key of this.#resumedThreads) {
+      if (key.startsWith(`${profileId}:`)) this.#resumedThreads.delete(key);
+    }
     this.#modelsCache.delete(profileId);
     this.#modelsRefreshInFlight.delete(profileId);
     this.#rateLimitsByProfile.delete(profileId);
@@ -1767,6 +1847,8 @@ export class CodexProvider {
   }
 
   async close() {
+    this.#closed = true;
+    this.#openingClients.clear();
     await this.#execRunner.close().catch(() => {});
     for (const client of this.#clients.values()) {
       await client.close();

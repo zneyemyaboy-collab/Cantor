@@ -15,7 +15,7 @@ export class CodexThreadWriterRegistry {
 
   markActive(rawId, info = {}) {
     const turnId = String(info.turnId || "");
-    if (turnId && this.#completedTurnIds.has(turnId)) return;
+    if (turnId && this.#completedTurnIds.has(JSON.stringify([rawId, turnId]))) return;
     this.#activeTurns.set(rawId, {
       turnId,
       startedAt: Date.now(),
@@ -26,11 +26,11 @@ export class CodexThreadWriterRegistry {
   clearActive(rawId, turnId = "") {
     const cleanTurnId = String(turnId || "");
     if (cleanTurnId) {
-      if (this.#completedTurnIds.size > 500) {
+      if (this.#completedTurnIds.size >= 500) {
         const first = this.#completedTurnIds.values().next().value;
         if (first !== undefined) this.#completedTurnIds.delete(first);
       }
-      this.#completedTurnIds.add(cleanTurnId);
+      this.#completedTurnIds.add(JSON.stringify([rawId, cleanTurnId]));
     }
     const existing = this.#activeTurns.get(rawId);
     if (!existing) return;
@@ -42,8 +42,11 @@ export class CodexThreadWriterRegistry {
     return this.#activeTurns.get(rawId) || null;
   }
 
-  hasAnyActive() {
-    return this.#activeTurns.size > 0;
+  hasAnyActive(profileId = "") {
+    if (!profileId) return this.#activeTurns.size > 0;
+    const prefix = `codex:${profileId}:`;
+    for (const id of this.#activeTurns.keys()) if (id.startsWith(prefix)) return true;
+    return false;
   }
 
   async detectExternalWriter({ rolloutPath = "", thread = null, ignorePids = [] } = {}) {

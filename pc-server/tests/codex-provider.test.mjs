@@ -1,3 +1,4 @@
+import { deferCleanup } from "./helpers/cleanup.mjs";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -34,7 +35,7 @@ function waitFor(predicate, timeoutMs = 5_000) {
 
 test("codex-thread-index, large-preview, and activity read SQLite/rollout fixtures cleanly", async (t) => {
   const dir = await mkdtemp(resolve(os.tmpdir(), "ac-codex-idx-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(dir, { recursive: true, force: true }));
 
   const db = new DatabaseSync(resolve(dir, "state_5.sqlite"));
   db.exec(`
@@ -118,7 +119,7 @@ test("CodexProvider drives multi-profile mock codex CLI for turns, approvals, us
   const homeWork = resolve(dir, "codex-work");
   await mkdir(homeDefault, { recursive: true });
   await mkdir(homeWork, { recursive: true });
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(dir, { recursive: true, force: true }));
 
   const events = [];
   const serverRequests = [];
@@ -139,7 +140,7 @@ test("CodexProvider drives multi-profile mock codex CLI for turns, approvals, us
     },
     onServerRequest: (req) => serverRequests.push(req),
   });
-  t.after(() => provider.close());
+  deferCleanup(t, () => provider.close());
 
   const profiles = await provider.listProfiles();
   assert.equal(profiles.length, 2);
@@ -284,7 +285,7 @@ test("codex-thread-index + ProviderHub detect topic drift in rollout files when 
     },
   });
   const hub = new ProviderHub({ dataDir, providers: [provider], enableQueueDrain: false });
-  t.after(async () => {
+  deferCleanup(t, async () => {
     await hub.close().catch(() => {});
     await rm(dir, { recursive: true, force: true });
   });
@@ -480,7 +481,7 @@ test("Codex image wrappers, Files mentioned headers, question replies, and /api/
     disableTunnel: true,
   });
   await srv.start();
-  t.after(async () => {
+  deferCleanup(t, async () => {
     await srv.close().catch(() => {});
     await rm(dir, { recursive: true, force: true });
   });
@@ -771,7 +772,7 @@ test("CodexProvider detects external running Codex turns from response_item tail
   const dir = await mkdtemp(resolve(os.tmpdir(), "ac-codex-ext-live-"));
   const codexHome = resolve(dir, "codex-default");
   await mkdir(codexHome, { recursive: true });
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(dir, { recursive: true, force: true }));
 
   const threadId = "01a1e999-0000-7000-8000-000000000099";
   const rolloutPath = resolve(codexHome, `rollout-${threadId}.jsonl`);
@@ -844,7 +845,7 @@ test("CodexProvider detects external running Codex turns from response_item tail
       AGENT_CONTROL_CODEX_HOMES: JSON.stringify([{ id: "default", label: "Codex 默认", home: codexHome }]),
     },
   });
-  t.after(() => provider.close());
+  deferCleanup(t, () => provider.close());
 
   const listed = await provider.listThreads("default");
   const item = listed.find((th) => th.rawId === threadId);
@@ -888,7 +889,7 @@ test("CodexProvider detects external running Codex turns from response_item tail
 
 test("large Codex history renders recorded execution details while running and after completion", async (t) => {
   const dir = await mkdtemp(resolve(os.tmpdir(), "ac-codex-preview-process-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(dir, { recursive: true, force: true }));
   const rolloutPath = resolve(dir, "rollout.jsonl");
   const turnId = "turn-process";
   const event = (type, fields = {}) => JSON.stringify({
@@ -945,7 +946,7 @@ test("large Codex history renders recorded execution details while running and a
 
 test("codex-thread-history and codex-large-preview enrich per-turn model and effort from turn_context", async (t) => {
   const dir = await mkdtemp(resolve(os.tmpdir(), "ac-codex-turn-model-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(dir, { recursive: true, force: true }));
 
   const rolloutPath = resolve(dir, "rollout-model.jsonl");
   const lines = [
@@ -997,7 +998,7 @@ test("codex-thread-history and codex-large-preview enrich per-turn model and eff
 
 test("Codex steer resumes unloaded thread and falls back to turn/start when stale turn ended, or reports busy writer clearly", async (t) => {
   const root = await mkdtemp(resolve(os.tmpdir(), "ac-codex-steer-resume-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const codexHome = resolve(root, "codex");
   await mkdir(codexHome, { recursive: true });
 
@@ -1010,7 +1011,7 @@ test("Codex steer resumes unloaded thread and falls back to turn/start when stal
       AGENT_CONTROL_CODEX_HOMES: JSON.stringify([{ id: "default", home: codexHome }]),
     },
   });
-  t.after(() => provider.close());
+  deferCleanup(t, () => provider.close());
 
   const seededRawId = "01900000-0000-7000-8000-000000000001";
   // 1. 当本地客户端实际占有锁导致 thread/resume 报 active writer 时，steer 应返回清晰的 409 thread_busy 而非 thread not found
@@ -1044,7 +1045,7 @@ test("Codex steer resumes unloaded thread and falls back to turn/start when stal
 
 test("readLargeThreadPreview skips oversized non-message lines across chunk boundaries and invalidates mtime/size cache on append", async (t) => {
   const dir = await mkdtemp(resolve(os.tmpdir(), "ac-codex-large-cache-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(dir, { recursive: true, force: true }));
 
   const rolloutPath = resolve(dir, "rollout-huge-lines.jsonl");
   const giantOutput = "A".repeat(48 * 1024);
@@ -1085,7 +1086,7 @@ test("readLargeThreadPreview skips oversized non-message lines across chunk boun
 
 test("managed multi-instance lifecycle supports Cockpit Codex discovery, isolated OAuth login, thread execution, and removal", async (t) => {
   const root = await mkdtemp(resolve(os.tmpdir(), "ac-codex-multi-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   const homeDir = resolve(root, "home");
   const dataDir = resolve(root, "data");
@@ -1110,6 +1111,7 @@ test("managed multi-instance lifecycle supports Cockpit Codex discovery, isolate
   const env = {
     ...process.env,
     HOME: homeDir,
+    USERPROFILE: homeDir,
     CODEX_BIN: MOCK_CODEX_BIN,
     AGENT_CONTROL_NO_HOST_OPEN: "1",
     AGENT_CONTROL_AUTO_INSTALL_CLI: "0",
@@ -1126,7 +1128,7 @@ test("managed multi-instance lifecycle supports Cockpit Codex discovery, isolate
     disableUpdateCheck: true,
   });
   await srv.start();
-  t.after(async () => {
+  deferCleanup(t, async () => {
     await srv.close().catch(() => {});
   });
 
@@ -1269,9 +1271,9 @@ test("archived Codex threads return thread_archived error on send, unarchive via
     disableUpdateCheck: true,
   });
   await srv.start();
-  t.after(async () => {
+  deferCleanup(t, async () => {
     await srv.close().catch(() => {});
-    await rm(root, { recursive: true, force: true }).catch(() => {});
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});
   });
 
   const baseUrl = srv.url;
@@ -1455,9 +1457,9 @@ test("official-client-only 403 triggers codexExecSuggested, toggles codexExecMod
     disableUpdateCheck: true,
   });
   await srv.start();
-  t.after(async () => {
+  deferCleanup(t, async () => {
     await srv.close().catch(() => {});
-    await rm(root, { recursive: true, force: true }).catch(() => {});
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});
   });
 
   const baseUrl = srv.url;
@@ -1494,7 +1496,7 @@ test("official-client-only 403 triggers codexExecSuggested, toggles codexExecMod
       }
     } catch {}
   })();
-  t.after(async () => {
+  deferCleanup(t, async () => {
     sseAbort.abort();
     await ssePump.catch(() => {});
   });
@@ -1688,7 +1690,7 @@ test("official-client-only 403 triggers codexExecSuggested, toggles codexExecMod
 
 test("CodexThreadWriterRegistry ignores own app-server PID while flagging external writers", async (t) => {
   const dir = await mkdtemp(resolve(os.tmpdir(), "ac-codex-ignore-pid-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(dir, { recursive: true, force: true }));
   const rolloutPath = resolve(dir, "rollout.jsonl");
   await writeFile(rolloutPath, "{}\n", "utf8");
 
@@ -1709,7 +1711,7 @@ test("CodexThreadWriterRegistry ignores own app-server PID while flagging extern
 
 test("codex-large-preview, rollout activity, and renderTurnHtml show live, completed, and aborted clock.sleep waits", async (t) => {
   const dir = await mkdtemp(resolve(os.tmpdir(), "ac-codex-sleep-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(dir, { recursive: true, force: true }));
 
   const turnId = "turn-sleep-1";
   const startIso = "2026-11-23T09:40:18.590Z";
@@ -1864,7 +1866,7 @@ test("readCompressedThreadPreview and loadCodexThreadHistory recover turns from 
     return;
   }
   const dir = await mkdtemp(resolve(os.tmpdir(), "ac-codex-zst-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(dir, { recursive: true, force: true }));
 
   const rolloutJsonlPath = resolve(dir, "rollout-2026-11-10T10-00-00-t-zst-1.jsonl");
   const rolloutZstPath = `${rolloutJsonlPath}.zst`;
@@ -2219,7 +2221,7 @@ test("resolveExecutable falls back when CODEX_BIN is stale and prefers newer Win
     });
     assert.equal(fromOlderStore, newStoreBin);
   } finally {
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2260,9 +2262,9 @@ rl.on("line", (line) => {
     CODEX_BIN: binV1,
   };
   const provider = new CodexProvider({ env, dataDir: root });
-  t.after(async () => {
+  deferCleanup(t, async () => {
     await provider.close().catch(() => {});
-    await rm(root, { recursive: true, force: true }).catch(() => {});
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});
   });
 
   const before = await provider.listModels("default");
@@ -2391,9 +2393,9 @@ rl.on("line", (line) => {
     CODEX_BIN: mockBin,
   };
   const provider = new CodexProvider({ env, dataDir: root });
-  t.after(async () => {
+  deferCleanup(t, async () => {
     await provider.close().catch(() => {});
-    await rm(root, { recursive: true, force: true }).catch(() => {});
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});
   });
 
   const before = await provider.readRateLimits("default", { refresh: true });

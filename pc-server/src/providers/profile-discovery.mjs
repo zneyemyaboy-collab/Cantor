@@ -199,6 +199,9 @@ export function resolveExecutable({
       }
       return resolvedExplicit;
     }
+    // Keep an explicit Claude target isolated. A missing override must not
+    // accidentally route a mock or another profile to the desktop CLI.
+    if (envVar === "CLAUDE_BIN") return explicit;
     const fallback = resolveExecutableCrossPlatform({
       envVar: "",
       candidates,
