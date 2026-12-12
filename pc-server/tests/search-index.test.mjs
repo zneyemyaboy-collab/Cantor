@@ -1,3 +1,4 @@
+import { deferCleanup } from "./helpers/cleanup.mjs";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -133,7 +134,7 @@ function makeAgySummaryDb(dbPath, rows = []) {
 
 test("search-extractors clean noise, deduplicate turns, and enforce message caps across all 5 providers", async (t) => {
   const root = await mkdtemp(resolve(os.tmpdir(), "ac-search-ext-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   // 1) Codex rollout + fallback scanner
   const codexHome = resolve(root, "codex");
@@ -319,7 +320,7 @@ test("search-extractors clean noise, deduplicate turns, and enforce message caps
 
 test("SearchIndexService indexes incrementally in worker, handles short CJK / multi-word AND / LIKE escapes, and closes cleanly", async (t) => {
   const root = await mkdtemp(resolve(os.tmpdir(), "ac-search-svc-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   const dataDir = resolve(root, "data");
   const codexHome = resolve(root, "codex");
@@ -370,7 +371,7 @@ test("SearchIndexService indexes incrementally in worker, handles short CJK / mu
     getProfileDescriptors: async () => profiles,
     sweepIntervalMs: 0,
   });
-  t.after(() => service.close());
+  deferCleanup(t, () => service.close());
 
   const firstSync = await service.syncNow();
   assert.equal(firstSync.ready, true);
@@ -477,7 +478,7 @@ test("SearchIndexService indexes incrementally in worker, handles short CJK / mu
 
 test("HTTP GET /api/threads/search searches history content, honors live rename & archive, and strips local file paths", async (t) => {
   const root = await mkdtemp(resolve(os.tmpdir(), "ac-search-http-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   const dataDir = resolve(root, "data");
   const codexHome = resolve(root, "codex");
@@ -521,7 +522,7 @@ test("HTTP GET /api/threads/search searches history content, honors live rename 
     },
   });
   await srv.start();
-  t.after(() => srv.close());
+  deferCleanup(t, () => srv.close());
 
   await srv.hub.syncSearchIndexNow();
 

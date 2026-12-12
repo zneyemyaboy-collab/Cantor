@@ -1,3 +1,4 @@
+import { deferCleanup } from "./helpers/cleanup.mjs";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -282,10 +283,10 @@ test("relay mobile send flow delivers Antigravity turns, returns explicit errors
     },
   });
   await srv.start();
-  t.after(async () => {
+  deferCleanup(t, async () => {
     await srv.close();
     await relay.close();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   const invite = await (await fetch(`${relay.url}/admin/invites`, {
@@ -1783,7 +1784,7 @@ test("multi-instance public endpoint extraction, manual /api/profile/probe, and 
     mkdir(claudeOk, { recursive: true }),
     mkdir(agyCli, { recursive: true }),
   ]);
-  t.after(() => rm(root, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   await writeFile(
     resolve(codexBad, "config.toml"),
@@ -1826,7 +1827,7 @@ test("multi-instance public endpoint extraction, manual /api/profile/probe, and 
     },
   });
   await srv.start();
-  t.after(() => srv.close());
+  deferCleanup(t, () => srv.close());
 
   const initialProvRes = await fetch(`${srv.url}/api/providers`);
   assert.equal(initialProvRes.status, 200);
@@ -1905,7 +1906,7 @@ test("hot-extension proxy routes (/api/voice/tts, /api/profile/probe, /api/threa
     mkdir(codexHome, { recursive: true }),
     mkdir(claudeHome, { recursive: true }),
   ]);
-  t.after(() => rm(root, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   const env = {
     ...process.env,
@@ -1932,7 +1933,7 @@ test("hot-extension proxy routes (/api/voice/tts, /api/profile/probe, /api/threa
     env,
   });
   await srv.start();
-  t.after(() => srv.close());
+  deferCleanup(t, () => srv.close());
 
   const hot = await createHotExtensionServer({
     port: 0,
@@ -1940,7 +1941,7 @@ test("hot-extension proxy routes (/api/voice/tts, /api/profile/probe, /api/threa
     dataDir,
     env,
   });
-  t.after(() => hot.close());
+  deferCleanup(t, () => hot.close());
 
   await writeFile(
     resolve(appsDir, "ac-hot.json"),
@@ -2189,7 +2190,7 @@ test("single-step tool failures never trigger turn-error red banner or stop /goa
 
   // GoalController must NOT stop /goal on recoverable single-step tool errors.
   const goalDir = await mkdtemp(resolve(os.tmpdir(), "ac-goal-toolerr-"));
-  t.after(() => rm(goalDir, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(goalDir, { recursive: true, force: true }));
   const goalCtrl = createGoalController({ filePath: resolve(goalDir, "goal-states.json") });
   const tid = "antigravity:cli:conv-goal-test";
   await goalCtrl.arm(tid, { maxTurns: 5 });
@@ -2351,7 +2352,7 @@ test("pending badge zeroing, live-progress feed rendering, ASCII detail banner, 
     mkdir(codexHome, { recursive: true }),
     mkdir(claudeHome, { recursive: true }),
   ]);
-  t.after(() => rm(root, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   const srv = await createAgentControlServer({
     port: 0,
@@ -2369,7 +2370,7 @@ test("pending badge zeroing, live-progress feed rendering, ASCII detail banner, 
     },
   });
   await srv.start();
-  t.after(() => srv.close());
+  deferCleanup(t, () => srv.close());
 
   const sseCtrl = new AbortController();
   const eventsRes = await fetch(`${srv.url}/api/events`, { signal: sseCtrl.signal });
@@ -2407,7 +2408,7 @@ test("pending badge zeroing, live-progress feed rendering, ASCII detail banner, 
       // Aborted during teardown.
     }
   })();
-  t.after(async () => {
+  deferCleanup(t, async () => {
     sseCtrl.abort();
     await reader.cancel().catch(() => {});
     await pumpEvents;
@@ -3358,8 +3359,8 @@ test("provider-hub summarizes queued images, strips huge base64 from SSE broadca
 
 test("compactThreadProcessItems & offloadOversizedThreadInlineImages shrink compact reads without losing live tail or rendering", async (t) => {
   const root = await mkdtemp(resolve(os.tmpdir(), "ac-compact-offload-"));
-  t.after(async () => {
-    await rm(root, { recursive: true, force: true }).catch(() => {});
+  deferCleanup(t, async () => {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});
   });
 
   const makeCommands = (count, prefix) => Array.from({ length: count }, (_, idx) => ({
@@ -3789,9 +3790,9 @@ test("adaptive VAD adapts threshold in quiet environment", () => {
 test("local Whisper ASR worker endpoint /api/voice/transcribe executes without tokens", async (t) => {
   const root = await mkdtemp(resolve(os.tmpdir(), "ac-local-voice-"));
   let srv = null;
-  t.after(async () => {
+  deferCleanup(t, async () => {
     await srv?.close().catch(() => {});
-    await rm(root, { recursive: true, force: true }).catch(() => {});
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});
   });
   const dataDir = resolve(root, "data");
   const agyCli = resolve(root, "agy-cli");
@@ -3947,9 +3948,9 @@ test("apiGet ETag cache reuses 304 payloads safely and versioned static assets u
   const codexHome = resolve(root, "codex");
   await Promise.all([mkdir(dataDir, { recursive: true }), mkdir(codexHome, { recursive: true })]);
   clearApiEtagCache();
-  t.after(async () => {
+  deferCleanup(t, async () => {
     clearApiEtagCache();
-    await rm(root, { recursive: true, force: true }).catch(() => {});
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});
   });
 
   const srv = await createAgentControlServer({
@@ -3965,7 +3966,7 @@ test("apiGet ETag cache reuses 304 payloads safely and versioned static assets u
     },
   });
   await srv.start();
-  t.after(() => srv.close());
+  deferCleanup(t, () => srv.close());
 
   const first = await apiGet(`${srv.url}/api/projects/meta`);
   assert.deepEqual(first.projectsMeta, {});
@@ -4804,7 +4805,7 @@ test("multi-profile colliding handles auto-disambiguate to distinct short aliase
 
   // ProviderHub schedules lightweight AI naming for colliding multi-profiles and persists aliases cleanly without overwriting user alias.
   const dir = await mkdtemp(resolve(os.tmpdir(), "ac-auto-alias-"));
-  t.after(async () => rm(dir, { recursive: true, force: true }).catch(() => {}));
+  deferCleanup(t, async () => rm(dir, { recursive: true, force: true }).catch(() => {}));
   const metaStore = createThreadMetaStore({ filePath: resolve(dir, "thread-meta.json") });
   await metaStore.load();
   await metaStore.setProfileMeta("codex:guuguo", { alias: "guuguo自用" });
@@ -4851,7 +4852,11 @@ test("multi-profile colliding handles auto-disambiguate to distinct short aliase
   assert.equal(initial.profiles.find((p) => p.key === "claude:claude-hotmail")?.health?.alias, "Hotmail");
   assert.equal(initial.profiles.find((p) => p.key === "codex:guuguo")?.health?.alias, "guuguo自用");
 
-  await new Promise((r) => setTimeout(r, 40));
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline && (!metaStore.getProfileMeta("claude:claude-hotmail")?.alias ||
+    !metaStore.getProfileMeta("codex:default")?.alias)) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
   const afterAi = await hub.listProvidersAndProfiles();
   assert.equal(afterAi.profiles.find((p) => p.key === "claude:default")?.health?.alias, "果云号");
   assert.equal(afterAi.profiles.find((p) => p.key === "claude:claude-hotmail")?.health?.alias, "微软号");
@@ -4863,7 +4868,7 @@ test("multi-profile colliding handles auto-disambiguate to distinct short aliase
 
 test("queued turn steer endpoint delivers directly with images/goal and preserves entry on send failure", async (t) => {
   const dir = await mkdtemp(resolve(os.tmpdir(), "ac-queue-steer-"));
-  t.after(async () => rm(dir, { recursive: true, force: true }).catch(() => {}));
+  deferCleanup(t, async () => rm(dir, { recursive: true, force: true }).catch(() => {}));
 
   let failSteer = false;
   const sentPayloads = [];
@@ -4912,7 +4917,7 @@ test("queued turn steer endpoint delivers directly with images/goal and preserve
   const srv = await createAgentControlServer({ hub, host: "127.0.0.1", port: 0, disableRelay: true, dataDir: dir });
   await hub.init();
   await srv.start();
-  t.after(async () => {
+  deferCleanup(t, async () => {
     await srv.close();
     await hub.close();
   });
@@ -5331,7 +5336,7 @@ test("expanded telemetry cards show reset dates inline without duplicate drawer 
 
   // Stale v1 auto aliases (e.g. QQ / 163 / 热邮) upgrade cleanly to v2 without overwriting manual aliases.
   const dir = await mkdtemp(resolve(os.tmpdir(), "ac-alias-upgrade-"));
-  t.after(async () => rm(dir, { recursive: true, force: true }).catch(() => {}));
+  deferCleanup(t, async () => rm(dir, { recursive: true, force: true }).catch(() => {}));
   const metaStore = createThreadMetaStore({ filePath: resolve(dir, "thread-meta.json") });
   await metaStore.load();
   await metaStore.setProfileMeta("codex:codex", { alias: "QQ", autoAliasSource: "ai", autoAliasSignature: "v1-old" });
@@ -5387,7 +5392,7 @@ test("expanded telemetry cards show reset dates inline without duplicate drawer 
 
 test("restarted ProviderHub prioritizes interrupted inflight turns ahead of queued turns without auto-resuming manual interrupts", async (t) => {
   const dir = await mkdtemp(resolve(os.tmpdir(), "ac-inflight-resume-"));
-  t.after(async () => rm(dir, { recursive: true, force: true }).catch(() => {}));
+  deferCleanup(t, async () => rm(dir, { recursive: true, force: true }).catch(() => {}));
 
   const createMockHubEnv = ({ unfinishedOnRead = true } = {}) => {
     const sent = [];
@@ -5511,7 +5516,7 @@ test("restarted ProviderHub prioritizes interrupted inflight turns ahead of queu
 
 test("queued turns support fetching full images via /entry and updating in place without losing position or attachments", async (t) => {
   const dir = await mkdtemp(resolve(os.tmpdir(), "ac-queue-edit-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(dir, { recursive: true, force: true }));
 
   const mockProvider = {
     name: "antigravity",
@@ -5545,7 +5550,7 @@ test("queued turns support fetching full images via /entry and updating in place
   const srv = await createAgentControlServer({ hub, host: "127.0.0.1", port: 0, disableRelay: true, dataDir: dir });
   await hub.init();
   await srv.start();
-  t.after(async () => {
+  deferCleanup(t, async () => {
     await srv.close();
     await hub.close();
   });

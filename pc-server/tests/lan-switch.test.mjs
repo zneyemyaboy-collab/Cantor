@@ -1,3 +1,4 @@
+import { deferCleanup } from "./helpers/cleanup.mjs";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
@@ -71,7 +72,7 @@ test("listLanUrls 识别监听地址并按内网段优先级排序", () => {
 test("lan-switch 在仅回环监听时返回 409，在 0.0.0.0 监听时下发带会话跳转的配对链接并记录回切地址", async (t) => {
   const dataDirA = await mkdtemp(resolve(os.tmpdir(), "ac-lan-loopback-"));
   const dataDirB = await mkdtemp(resolve(os.tmpdir(), "ac-lan-open-"));
-  t.after(async () => {
+  deferCleanup(t, async () => {
     await rm(dataDirA, { recursive: true, force: true });
     await rm(dataDirB, { recursive: true, force: true });
   });
@@ -86,7 +87,7 @@ test("lan-switch 在仅回环监听时返回 409，在 0.0.0.0 监听时下发�
     providers: [],
   });
   await loopbackSrv.start();
-  t.after(() => loopbackSrv.close());
+  deferCleanup(t, () => loopbackSrv.close());
 
   const deniedRes = await fetch(`${loopbackSrv.url}/api/remote/lan-switch`, {
     method: "POST",
@@ -105,7 +106,7 @@ test("lan-switch 在仅回环监听时返回 409，在 0.0.0.0 监听时下发�
     providers: [],
   });
   await openSrv.start();
-  t.after(() => openSrv.close());
+  deferCleanup(t, () => openSrv.close());
 
   const openPort = new URL(openSrv.url).port;
   const localBase = `http://127.0.0.1:${openPort}`;
@@ -139,7 +140,7 @@ test("relay 同公网 IP 自动标记 sameLan，反伪造头，且 /apps/:id/_ac
   const dataDir = resolve(root, "data");
   const appsDir = resolve(dataDir, "apps");
   await mkdir(appsDir, { recursive: true });
-  t.after(() => rm(root, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   let lastUpstreamHeaders = null;
   const upstreamServer = http.createServer((req, res) => {
@@ -148,7 +149,7 @@ test("relay 同公网 IP 自动标记 sameLan，反伪造头，且 /apps/:id/_ac
     res.end(JSON.stringify({ ok: true, url: req.url }));
   });
   await new Promise((resolveListen) => upstreamServer.listen(0, "127.0.0.1", resolveListen));
-  t.after(() => new Promise((resolveClose) => upstreamServer.close(resolveClose)));
+  deferCleanup(t, () => new Promise((resolveClose) => upstreamServer.close(resolveClose)));
   const upstreamPort = upstreamServer.address().port;
 
   await writeFile(resolve(appsDir, "demo-app.json"), JSON.stringify({
@@ -168,7 +169,7 @@ test("relay 同公网 IP 自动标记 sameLan，反伪造头，且 /apps/:id/_ac
     dataPath: resolve(root, "relay-state.json"),
   });
   await relay.start();
-  t.after(() => relay.close());
+  deferCleanup(t, () => relay.close());
 
   const srv = await createAgentControlServer({
     host: "0.0.0.0",
@@ -181,7 +182,7 @@ test("relay 同公网 IP 自动标记 sameLan，反伪造头，且 /apps/:id/_ac
     providers: [],
   });
   await srv.start();
-  t.after(() => srv.close());
+  deferCleanup(t, () => srv.close());
 
   const srvPort = new URL(srv.url).port;
   const localBase = `http://127.0.0.1:${srvPort}`;

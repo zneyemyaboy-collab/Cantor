@@ -205,6 +205,7 @@ test("mobile.js renders non-steer pending user messages before their target turn
       extractTopLevelFunction(src, "normalizeMsgText"),
       extractTopLevelFunction(src, "countMatchingUserMessages"),
       extractTopLevelFunction(src, "addPendingUserMessage"),
+      extractTopLevelFunction(src, "pendingTurnIndex"),
       extractTopLevelFunction(src, "matchesPendingUserItem"),
       extractTopLevelFunction(src, "reconcilePendingUserMessages"),
       extractTopLevelFunction(src, "renderOptimisticBubbleHtml"),

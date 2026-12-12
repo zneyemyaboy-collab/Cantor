@@ -172,9 +172,9 @@ test("lint reports stale facts, broken links, idle wip and sync-conflict copies"
 test("vault path is opt-in via env or data-dir config and rejects escaping paths", async (t) => {
   const { root, vault } = await tempVault(t);
   assert.equal(await resolveVaultPath({ env: {}, dataDir: root }), "");
-  await writeMemoryConfig(root, { vaultPath: "/tmp/vault-x" });
-  assert.equal(await resolveVaultPath({ env: {}, dataDir: root }), "/tmp/vault-x");
-  assert.equal(await resolveVaultPath({ env: { AC_MEMORY_VAULT: "/tmp/vault-y" }, dataDir: root }), "/tmp/vault-y");
+  await writeMemoryConfig(root, { vaultPath: join(root, "vault-x") });
+  assert.equal(await resolveVaultPath({ env: {}, dataDir: root }), join(root, "vault-x"));
+  assert.equal(await resolveVaultPath({ env: { AC_MEMORY_VAULT: join(root, "vault-y") }, dataDir: root }), join(root, "vault-y"));
   await assert.rejects(() => vault.read("../etc/passwd"), /越出/);
 });
 

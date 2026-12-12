@@ -29,7 +29,7 @@ test("ProviderHub forkThread truncates following turns and materializes with cle
   });
   t.after(async () => {
     await hub.close();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   await hub.init();
 
@@ -103,7 +103,7 @@ test("换 Agent 通过 HTTP 新建独立接续会话，保留目录与上下文�
   await Promise.all(["codex", "claude", "project"].map((name) => mkdir(resolve(root, name), { recursive: true })));
   const server = await createAgentControlServer({ port: 0, env, dataDir: resolve(root, "data"), disableRelay: true, disableTunnel: true, disableUpdateCheck: true });
   await server.start();
-  t.after(async () => { await server.close(); await rm(root, { recursive: true, force: true }); });
+  t.after(async () => { await server.close(); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   const { hub } = server;
   const original = await hub.startThread({ provider: "codex", profileId: "default", cwd: resolve(root, "project"),
     model: "gpt-6.1-sol", effort: "high", permissionMode: "safe", text: "尚未完成的原项目任务 [REQUEST_APPROVAL]" });

@@ -75,7 +75,12 @@ internal static class LoomaHiddenHost
     private static string InstanceDirectory(int port)
     {
         string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        string looma = Path.Combine(local, "Looma");
+        // A newly created user profile may not have a shell folder yet.
+        // Relative paths would split host and server data across two working directories.
+        if (String.IsNullOrWhiteSpace(local)) local = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        if (String.IsNullOrWhiteSpace(local) || !Path.IsPathRooted(local))
+            throw new InvalidOperationException("A local application data directory is required.");
+        string looma = Path.Combine(Path.GetFullPath(local), "Looma");
         return port == DefaultPort ? looma : Path.Combine(looma, "instances", port.ToString(CultureInfo.InvariantCulture));
     }
 

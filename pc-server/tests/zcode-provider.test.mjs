@@ -1,3 +1,4 @@
+import { deferCleanup } from "./helpers/cleanup.mjs";
 import assert from "node:assert/strict";
 import { chmod, mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -36,9 +37,9 @@ async function setupEnv(t, cleanupHook = null) {
   };
   const dataDir = resolve(root, "data");
   await mkdir(dataDir, { recursive: true });
-  t.after(async () => {
+  deferCleanup(t, async () => {
     await cleanupHook?.();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   return { root, cwd, zcodeHome, dataDir, env };
 }
@@ -56,7 +57,7 @@ async function waitFor(check, timeoutMs = 6000) {
 test("ZCode 支持协议流式输出、图文附件、动态模型同步与多轮参数切换", async (t) => {
   const opts = await setupEnv(t);
   const provider = new ZCodeProvider({ env: opts.env });
-  t.after(() => provider.close());
+  deferCleanup(t, () => provider.close());
 
   const events = [];
   provider.setCallbacks({ onEvent: (evt) => events.push(evt) });
@@ -295,7 +296,7 @@ test("ZCode 支持桌面端内嵌 zcode.cjs 自动注入双配置环境变量、
 
   // 2) Missing binary returns zcode_not_installed
   const missingProvider = new ZCodeProvider({ env: { ...opts.env, ZCODE_BIN: resolve(opts.cwd, "missing-zcode") } });
-  t.after(() => missingProvider.close());
+  deferCleanup(t, () => missingProvider.close());
   await assert.rejects(
     missingProvider.startThread({ cwd: opts.cwd, text: "hi" }),
     (err) => err.code === "zcode_not_installed" && err.status === 503,
@@ -305,13 +306,13 @@ test("ZCode 支持桌面端内嵌 zcode.cjs 自动注入双配置环境变量、
 
   // 3) Probe & embedded zcode login URL capture
   const provider = new ZCodeProvider({ env: opts.env });
-  t.after(() => provider.close());
+  deferCleanup(t, () => provider.close());
   const probe = await provider.probeProfile("default");
   assert.equal(probe.ok, true);
   assert.equal(probe.signedIn, true);
 
   const terminals = new TerminalService({ env: opts.env, usePty: false });
-  t.after(() => terminals.closeAll());
+  deferCleanup(t, () => terminals.closeAll());
   const loginRes = await provider.startProfileLogin("default", {
     mode: "embedded",
     createLoginTerminal: (o) => terminals.createSession({ ...o, kind: "login" }),

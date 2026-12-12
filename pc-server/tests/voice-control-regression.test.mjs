@@ -131,7 +131,7 @@ out = {
 }
 print(json.dumps(out, ensure_ascii=False))
 `;
-  const raw = execFileSync("python3", ["-c", pyScript, workerPath], { encoding: "utf8" });
+  const raw = execFileSync(process.platform === "win32" ? "python" : "python3", ["-X", "utf8", "-c", pyScript, workerPath], { encoding: "utf8" });
   const parsed = JSON.parse(raw);
   assert.equal(parsed.h1, "");
   assert.equal(parsed.h2, "");
@@ -146,7 +146,7 @@ test("Silero VAD rejects car road-hum + turn-signal clicks and sprite-audio-pipe
   assert.match(spriteAudioSource, /mic\.filterNodes\s*=\s*filterNodes/);
   assert.match(spriteAudioSource, /mic\.silentGain\s*=\s*silentGain/);
 
-  const pyBin = "/opt/homebrew/bin/python3.12";
+  const pyBin = process.env.VOICE_PYTHON_BIN || (process.platform === "win32" ? "python" : "python3");
   const workerPath = fileURLToPath(new URL("../src/voice-asr-worker.py", import.meta.url));
   const pyCheck = `
 import importlib.util, json, sys
@@ -246,12 +246,11 @@ test("loud speech never locks RMS or VAD at max, recovers over AGC tail noise, a
 test("edge-tts resident worker starts on warmAssistantCall, serves synthesizeSpeech, and shuts down on close", async (t) => {
   const dir = await mkdtemp(join(os.tmpdir(), "ac-edge-resident-"));
   const markerPidFile = join(dir, "worker.pid");
-  const fakePython = join(dir, "fake-python");
-  const fakeEdgeCli = join(dir, "edge-tts");
+  const fakePython = join(dir, "fake-python.cjs");
+  const fakeEdgeCli = join(dir, "edge-tts.cjs");
 
   // Fake python binary ignores worker script path and implements the NDJSON edge-tts worker contract.
-  await writeFile(fakePython, `#!/bin/sh
-node -e '
+  await writeFile(fakePython, `#!/usr/bin/env node
 const fs = require("fs");
 const readline = require("readline");
 fs.writeFileSync(${JSON.stringify(markerPidFile)}, String(process.pid));
@@ -268,7 +267,6 @@ rl.on("line", (line) => {
   }) + "\\n");
 });
 process.on("SIGTERM", () => process.exit(0));
-'
 `, "utf8");
   await chmod(fakePython, 0o755);
 
@@ -325,10 +323,9 @@ process.on("SIGTERM", () => process.exit(0));
 test("Kokoro-82M resident worker serves offline TTS fallback and shuts down on close", async (t) => {
   const dir = await mkdtemp(join(os.tmpdir(), "ac-kokoro-resident-"));
   const markerPidFile = join(dir, "kokoro.pid");
-  const fakeKokoro = join(dir, "fake-kokoro");
+  const fakeKokoro = join(dir, "fake-kokoro.cjs");
 
-  await writeFile(fakeKokoro, `#!/bin/sh
-node -e '
+  await writeFile(fakeKokoro, `#!/usr/bin/env node
 const fs = require("fs");
 const readline = require("readline");
 fs.writeFileSync(${JSON.stringify(markerPidFile)}, String(process.pid));
@@ -345,7 +342,6 @@ rl.on("line", (line) => {
   }) + "\\n");
 });
 process.on("SIGTERM", () => process.exit(0));
-'
 `, "utf8");
   await chmod(fakeKokoro, 0o755);
 
@@ -396,4 +392,25 @@ process.on("SIGTERM", () => process.exit(0));
     alive = false;
   }
   assert.equal(alive, false);
+});
+
+test("voice model discovery scopes the hub query to one profile and consumes its data array", async (t) => {
+  const dir = await mkdtemp(join(os.tmpdir(), "voice-model-scoped-"));
+  const calls = [];
+  const profile = { provider: "codex", installed: true, authenticated: true, id: "one" };
+  const svc = new VoiceCallService({ env: {}, dataDir: dir, hub: {
+    listProvidersAndProfiles: async () => ({ profiles: [profile] }),
+    listModels: async (query) => {
+      calls.push(query);
+      return { data: [{ id: "fixture-" + profile.id, displayName: "Model" }] };
+    },
+  } });
+  t.after(async () => { await svc.close(); await rm(dir, { force: true, recursive: true, maxRetries: 5 }); });
+  const first = await svc.listVoiceModelOptions();
+  assert.ok(first.options.some(item => item.model === "fixture-one"));
+  profile.id = "two";
+  const next = await svc.listVoiceModelOptions();
+  assert.ok(next.options.some(item => item.model === "fixture-two"));
+  assert.ok(!next.options.some(item => item.model === "fixture-one"));
+  assert.deepEqual(calls, [{ provider: "codex", profileId: "one" }, { provider: "codex", profileId: "two" }]);
 });

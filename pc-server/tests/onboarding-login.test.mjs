@@ -22,7 +22,7 @@ async function waitFor(fn, timeoutMs = 8000) {
 }
 
 async function writeExecutable(dir, name, content) {
-  const filePath = join(dir, name);
+  const filePath = join(dir, name + ".cjs");
   await writeFile(filePath, content, { encoding: "utf8", mode: 0o755 });
   await chmod(filePath, 0o755);
   return filePath;

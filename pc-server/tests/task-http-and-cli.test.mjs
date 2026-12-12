@@ -204,7 +204,7 @@ test("Task HTTP APIs: lazy sibling/child thread creation, same-cwd warning, plan
     { cwd: repoRootDir, env: { ...env, AGENT_CONTROL_THREAD_ID: "codex:default:auto-th-1" } },
   );
   const cliRealTask = JSON.parse(cliRealCwdOut);
-  assert.equal(cliRealTask.cwd, repoRootDir.replace(/\/+$/, ""));
+  assert.equal(cliRealTask.cwd, resolve(repoRootDir));
   assert.deepEqual(cliRealTask.threadIds, ["codex:default:auto-th-1"]);
 
   const { stdout: cliLooseOut } = await execFileAsync(

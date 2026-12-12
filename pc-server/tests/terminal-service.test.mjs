@@ -59,7 +59,7 @@ test("TerminalService supports input, resize, scrollback replay, auth URL detect
   const session = svc.createSession({
     cwd: process.cwd(),
     title: "Echo Test",
-    command: process.env.PYTHON || "python3",
+    command: process.env.PYTHON || (process.platform === "win32" ? "python" : "python3"),
     args: ["-c", script],
     cols: 90,
     rows: 24,

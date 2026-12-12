@@ -178,7 +178,7 @@ test("GrokProvider enforces auth gate, executes headless streaming turns, and su
   const root = await mkdtemp(resolve(os.tmpdir(), "ac-grok-prov-"));
   t.after(() => rm(root, { recursive: true, force: true }));
 
-  const fakeBin = resolve(root, "fake-grok");
+  const fakeBin = resolve(root, "fake-grok.cjs");
   await createFakeGrokCli(fakeBin);
 
   const authedHome = resolve(root, "authed");

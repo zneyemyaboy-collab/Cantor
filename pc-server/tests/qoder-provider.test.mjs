@@ -1,5 +1,6 @@
+import { deferCleanup } from "./helpers/cleanup.mjs";
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, mkdir, readFile, realpath, rm, symlink } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,7 +17,7 @@ async function setup(t, beforeCleanup = null) {
   await mkdir(cwd); await chmod(mock, 0o755);
   const env = { ...process.env, HOME: root, USERPROFILE: root, QODER_BIN: mock, AGENT_CONTROL_QODER_CONFIG_DIR: resolve(root, "config") };
   const dataDir = resolve(root, "data");
-  t.after(async () => { await beforeCleanup?.(); await rm(root, { recursive: true, force: true }); });
+  deferCleanup(t, async () => { await beforeCleanup?.(); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   return { env, dataDir, cwd };
 }
 async function waitFor(check) {
@@ -28,7 +29,7 @@ async function waitFor(check) {
 test("Qoder 使用官方 ACP 参数，支持图文、流式工具和思考，并在重启后继续原会话", async (t) => {
   const options = await setup(t);
   let provider = new QoderProvider(options);
-  t.after(() => provider.close());
+  deferCleanup(t, () => provider.close());
   const events = [];
   provider.setCallbacks({ onEvent: (event) => events.push(event) });
   const first = await provider.startThread({ cwd: options.cwd, text: "检查", images: [{ dataUrl: "data:image/png;base64,AA==" }], model: "lite", effort: "high", permissionMode: "turbo" });
@@ -84,7 +85,7 @@ test("Qoder 审批、中断与控制端排队通过 Hub 路由，不创建新会
 test("Qoder ACP 文件与终端能力可用，工作区外写入和只读模式不被越过", async (t) => {
   const options = await setup(t);
   const provider = new QoderProvider(options);
-  t.after(() => provider.close());
+  deferCleanup(t, () => provider.close());
   const events = [];
   provider.setCallbacks({ onEvent: (event) => events.push(event), onServerRequest: (request) => {
     assert.equal(request.method, "client/operation");
@@ -111,7 +112,7 @@ test("Qoder ACP 文件与终端能力可用，工作区外写入和只读模式�
 test("Qoder 未安装时返回明确错误，发现和模型目录不运行真实推理", async (t) => {
   const options = await setup(t);
   const provider = new QoderProvider({ ...options, env: { ...options.env, QODER_BIN: resolve(options.cwd, "missing") } });
-  t.after(() => provider.close());
+  deferCleanup(t, () => provider.close());
   assert.equal((await provider.listProfiles())[0].installed, false);
   assert.equal((await provider.listModels())[0].id, "auto");
   await assert.rejects(provider.startThread({ cwd: options.cwd, text: "不会发送" }), (error) => error.code === "qoder_not_installed");
@@ -121,9 +122,13 @@ test("Qoder 未安装时返回明确错误，发现和模型目录不运行真�
 test("Qoder 同时发现旧版 qodercli 入口，规划模式不使用 CLI 不支持的 plan 权限参数", async (t) => {
   const options = await setup(t);
   await mkdir(resolve(options.env.HOME, ".local/bin"), { recursive: true });
-  await symlink(mock, resolve(options.env.HOME, ".local/bin/qodercli"));
+  if (process.platform === "win32") {
+    await writeFile(resolve(options.env.HOME, ".local/bin/qodercli.cmd"), `@"${process.execPath}" "${mock}" %*\r\n`);
+  } else {
+    await symlink(mock, resolve(options.env.HOME, ".local/bin/qodercli"));
+  }
   const provider = new QoderProvider({ ...options, env: { ...options.env, QODER_BIN: "" } });
-  t.after(() => provider.close());
+  deferCleanup(t, () => provider.close());
   assert.equal((await provider.listProfiles())[0].installed, true);
   const events = [];
   provider.setCallbacks({ onEvent: (event) => events.push(event), onServerRequest: () => assert.fail("规划模式不能放行工具授权") });

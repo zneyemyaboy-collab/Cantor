@@ -537,6 +537,8 @@ test("proxyLocalApp enforces concurrency bulkhead, bounded wait queue, SSE limit
 
   // Fill concurrency (2) and queue (1).
   const hold1 = fetch(`${baseUrl}/hold`);
+  // Match each response to its request even if TCP connections open out of order.
+  await waitForCondition(() => heldHandlers.length === 1);
   const hold2 = fetch(`${baseUrl}/hold`);
   await waitForCondition(() => heldHandlers.length === 2);
 

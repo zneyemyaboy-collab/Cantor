@@ -1,3 +1,4 @@
+import { deferCleanup } from "./helpers/cleanup.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -33,7 +34,7 @@ function gitSync(cwd, args) {
 
 async function setupLocalGitRemoteFixture(t) {
   const baseDir = await mkdtemp(resolve(os.tmpdir(), "ac-update-git-"));
-  t.after(() => rm(baseDir, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(baseDir, { recursive: true, force: true }));
 
   const bareDir = resolve(baseDir, "remote.git");
   const authorDir = resolve(baseDir, "author");
@@ -109,7 +110,7 @@ test("UpdateService detects remote commits, blocks dirty apply, and updates clea
     },
     onStatusChange: (snap) => events.push(snap),
   });
-  t.after(() => service.close());
+  deferCleanup(t, () => service.close());
 
   const initial = await service.load();
   assert.equal(initial.isGitRepo, true);
@@ -159,7 +160,7 @@ test("UpdateService detects remote commits, blocks dirty apply, and updates clea
 
   // Persisted settings survive reload.
   const reloaded = new UpdateService({ rootDir: appDir, dataDir });
-  t.after(() => reloaded.close());
+  deferCleanup(t, () => reloaded.close());
   const loadedState = await reloaded.load();
   assert.equal(loadedState.autoUpdateEnabled, true);
   assert.equal(loadedState.checkIntervalHours, 3);
@@ -189,7 +190,7 @@ test("HTTP /api/update/* endpoints and SSE ready payload expose check, config, a
     },
   });
   await srv.start();
-  t.after(() => srv.close());
+  deferCleanup(t, () => srv.close());
 
   const initialRes = await fetch(`${srv.url}/api/update`);
   assert.equal(initialRes.status, 200);
@@ -248,7 +249,7 @@ test("bump-version scripts sync package.json, UI version, and CHANGELOG cleanly"
   assert.equal(nextUiVersion("20261115z", day), "20261116a");
 
   const tempRoot = await mkdtemp(resolve(os.tmpdir(), "ac-bump-ver-"));
-  t.after(() => rm(tempRoot, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(tempRoot, { recursive: true, force: true }));
   await mkdir(resolve(tempRoot, "public"), { recursive: true });
   await writeFile(resolve(tempRoot, "package.json"), JSON.stringify({ name: "agent-control", version: "0.1.0" }, null, 2), "utf8");
   await writeFile(resolve(tempRoot, "public", "index.html"), '<meta name="ac-ui-version" content="20261116af" />\n<script type="module" src="./app.js?v=20261116af"></script>\n', "utf8");
@@ -356,7 +357,7 @@ test("UpdateService detects desktop shell drift, builds via /api/update/desktop,
     },
   });
   await srv.start();
-  t.after(() => srv.close());
+  deferCleanup(t, () => srv.close());
 
   const beforeStatus = await (await fetch(`${srv.url}/api/update`)).json();
   assert.equal(beforeStatus.desktopApp.needsUpdate, true);
@@ -432,7 +433,7 @@ test("UpdateService detects desktop shell drift, builds via /api/update/desktop,
 test("readInstalledDesktopAppInfo and applyDesktopUpdate support Windows and Linux desktop wrappers", async (t) => {
   const { readInstalledDesktopAppInfo, computeDesktopSourceHash } = await import("../src/update-service.mjs");
   const baseDir = await mkdtemp(resolve(os.tmpdir(), "ac-desktop-cross-"));
-  t.after(async () => {
+  deferCleanup(t, async () => {
     await rm(baseDir, { recursive: true, force: true });
   });
 
@@ -478,7 +479,7 @@ test("readInstalledDesktopAppInfo and applyDesktopUpdate support Windows and Lin
       }), "utf8");
     },
   });
-  t.after(() => winSvc.close());
+  deferCleanup(t, () => winSvc.close());
   const winBuilt = await winSvc.applyDesktopUpdate({ reason: "manual", relaunchIfRunning: false });
   assert.equal(winBuilt.ok, true);
   assert.equal(winBuilt.desktopApp.installed, true);
@@ -512,7 +513,7 @@ test("readInstalledDesktopAppInfo and applyDesktopUpdate support Windows and Lin
       }), "utf8");
     },
   });
-  t.after(() => linuxSvc.close());
+  deferCleanup(t, () => linuxSvc.close());
   const linuxBuilt = await linuxSvc.applyDesktopUpdate({ reason: "manual", relaunchIfRunning: false });
   assert.equal(linuxBuilt.ok, true);
   assert.equal(linuxBuilt.desktopApp.installed, true);
@@ -658,7 +659,7 @@ test("UpdateService reads local and remote RELEASE_NOTES.md across checkForUpdat
       restarted = true;
     },
   });
-  t.after(() => service.close());
+  deferCleanup(t, () => service.close());
 
   const initial = await service.load();
   assert.equal(initial.releaseNotes.file, "RELEASE_NOTES.md");
@@ -771,7 +772,7 @@ test("parseReleaseNotes and UpdateService support bilingual RELEASE_NOTES.en.md 
     execNpm: async () => ({ stdout: "", stderr: "" }),
     restartService: () => {},
   });
-  t.after(() => svc.close());
+  deferCleanup(t, () => svc.close());
 
   const initial = await svc.load();
   assert.equal(initial.releaseNotes.current?.title, "初始版本");
@@ -827,7 +828,7 @@ test("rewritten upstream history realigns clean clients on official commits and 
     canAutoUpdateIdle: () => true,
     restartService: () => {},
   });
-  t.after(() => service.close());
+  deferCleanup(t, () => service.close());
   await service.load();
 
   // A client with its own local commit must NOT be realigned.
@@ -850,7 +851,7 @@ test("rewritten upstream history realigns clean clients on official commits and 
 
 test("Windows desktop info strips UTF-8 BOM, resolves USERPROFILE, and exposes launch metadata", async (t) => {
   const baseDir = await mkdtemp(resolve(os.tmpdir(), "ac-win-bom-"));
-  t.after(async () => {
+  deferCleanup(t, async () => {
     await rm(baseDir, { recursive: true, force: true });
   });
 
@@ -923,7 +924,7 @@ test("Windows desktop info strips UTF-8 BOM, resolves USERPROFILE, and exposes l
 
 test("resolveDesktopLaunchSpec selects Windows shortcut, browser fallback, and respects auto sync", async (t) => {
   const baseDir = await mkdtemp(resolve(os.tmpdir(), "ac-win-launch-"));
-  t.after(async () => {
+  deferCleanup(t, async () => {
     await rm(baseDir, { recursive: true, force: true });
   });
 
@@ -995,7 +996,20 @@ test("Windows desktop installer script and icon/manifest assets satisfy invarian
   assert.equal(winIco.readUInt16LE(0), 0);
   assert.equal(winIco.readUInt16LE(2), 1);
   assert.equal(winIco.readUInt16LE(4), 6);
-  assert.equal(Buffer.compare(winIco, pubIco), 0);
+  // The browser uses the small Cantor icon. The desktop shortcut also ships
+  // high DPI frames, so validate both directories and each payload boundary.
+  for (const [icon, sizes] of [[winIco, [16, 32, 48, 64, 128, 256]], [pubIco, [16, 32, 48, 64]]]) {
+    assert.equal(icon.readUInt32LE(0), 0x00010000);
+    assert.equal(icon.readUInt16LE(4), sizes.length);
+    for (const [index, size] of sizes.entries()) {
+      const offset = 6 + index * 16;
+      assert.equal(icon[offset] || 256, size);
+      assert.equal(icon[offset + 1] || 256, size);
+      const start = icon.readUInt32LE(offset + 12);
+      const bytes = icon.readUInt32LE(offset + 8);
+      assert.ok(bytes > 0 && start >= 6 + sizes.length * 16 && start + bytes <= icon.length);
+    }
+  }
 
   const icon192 = await readFile(resolve(repoRoot, "public", "icon-192.png"));
   assert.deepEqual(icon192.subarray(0, 8), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
@@ -1066,7 +1080,7 @@ test("POST /api/update/desktop honors explicit openAfterBuild flag for remote vs
     },
   });
   await srv.start();
-  t.after(() => srv.close());
+  deferCleanup(t, () => srv.close());
 
   const silentRes = await fetch(`${srv.url}/api/update/desktop`, {
     method: "POST",
@@ -1100,7 +1114,7 @@ test("Windows native launcher and Linux/cross-platform desktop shells maintain f
 
   // 1. resolveDesktopLaunchSpec prefers launcherExePath before direct browserPath when .lnk is absent.
   const tmpDir = await mkdtemp(resolve(os.tmpdir(), "ac-win-exe-launch-"));
-  t.after(() => rm(tmpDir, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(tmpDir, { recursive: true, force: true }));
   const exePath = resolve(tmpDir, "RemoDeck.exe");
   const browserPath = resolve(tmpDir, "msedge.exe");
   await writeFile(exePath, "mz", "utf8");
