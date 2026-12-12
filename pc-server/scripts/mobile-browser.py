@@ -12,6 +12,7 @@ from playwright.sync_api import sync_playwright
 assets = Path(__file__).resolve().parents[1] / "public"
 parser = argparse.ArgumentParser()
 parser.add_argument("--screens", type=Path)
+parser.add_argument("--gallery-only", action="store_true")
 args = parser.parse_args()
 if args.screens:
     args.screens.mkdir(parents=True, exist_ok=True)
@@ -143,8 +144,165 @@ window.fetch=async (path, opt={})=>{
 };
 """
 
-def check(browser, prefix, width, dark):
+
+def gallery_sample(cool):
+    # Local placeholder artwork. No remote requests or personal media.
+    sky,water,back,front = (("#a7c9cc","#f7e0b9","#6c9195","#284d56") if cool else
+                          ("#e69774","#ffe4b1","#bb6c4e","#683c38"))
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 288" width="360" height="288">
+    <defs><linearGradient id="sky" x2="0" y2="1"><stop stop-color="{sky}"/><stop offset=".65" stop-color="{water}"/></linearGradient></defs>
+    <path fill="url(#sky)" d="M0 0H360V288H0Z"/>
+    <circle cx="{117 if cool else 238}" cy="{120 if cool else 91}" r="39" fill="#fff7df"/>
+    <path fill="{back}" opacity=".35" d="M0 97L55 128 107 104 187 161 256 119 360 152V201H0Z"/>
+    <path fill="{back}" d="M0 135L33 142 96 128 217 180 306 139 360 125V198H0Z"/>
+    <path fill="{water}" d="M0 185H360V288H0Z"/>
+    <path fill="{back}" opacity=".45" d="M0 189H360L255 212 214 206 138 213 0 239Z"/>
+    <path fill="{front}" d="M0 148Q56 169 118 177L189 200 73 205 0 227ZM360 151L301 174 260 191 208 208 360 215ZM0 227L65 231 103 247 190 252 360 226V288H0Z"/>
+    <path fill="none" stroke="#fff3d0" stroke-width="3" d="M150 212h81m-112 11h104m-81 9h47"/>
+    </svg>"""
+
+def check_gallery(page, prefix, provider, width, errors):
+    ev,wait=page.evaluate,page.wait_for_function
+    name="Antigravity" if provider=="antigravity" else "Codex"
+    def shot(kind):
+        if args.screens:
+            page.screenshot(path=str(args.screens / f"Cantor_会话对照_{name}_{width}_{kind}_v4.png"))
+    ev("""provider => {
+        const f=fixture, a=provider==='antigravity';
+        const image=i=>({kind:"image",path:"C:/workspace/valley-study-"+i+".png"});
+        const t=f.threads[0];
+        t.name="山谷晨雾 · 光线对照";
+        t.live=true; f.running=true;
+        const message=(id,text,phase='commentary')=>({type:'agentMessage',id,text,phase});
+        const think=(id)=>({id,type:"reasoning",content:["核对两张预览的画面比例。"]});
+        const commands=Array.from({length:6},(_,i)=>({id:"run"+i,type:"commandExecution",command:"echo sample-"+i,status:"completed",aggregatedOutput:"done"}));
+        // Different wire formats should produce the same caption and gallery.
+        const tools=a?[think("a"),...commands.slice(0,3),think("b"),...commands.slice(3),
+            {id:"photo",type:"reasoning",content:["检查光线。"],media:[image(1),image(2)]}]
+          :[{type:"mobileTrace",key:"batch",count:5,start:2},{...commands[5],media:[image(1),image(2)]}];
+        const intro=message("intro","两版都保留了远山和水面的层次，左边是清晨的薄雾，右边是傍晚的暖光。");
+        t.turns=[{id:"view",status:"inProgress",items:[
+          {type:"userMessage",id:"ask",content:[{type:"text",text:"对比一下清晨和黄昏的光线。"}]},
+          message("early","正在准备画面。"),message("adjust","已核对构图。"),intro
+        ]}];
+        f.deliver=()=>{
+            t.turns[0].items.push(...tools,message("caption","清晨版更安静，黄昏版的轮廓更鲜明。我在核对原图的尺寸。"));
+            f.sentAt=performance.now();
+            f.fire(a?"acp_tool_update":"item/completed",a
+                ?{update:{sessionUpdate:"tool_call_update",title:"generate_image",status:"completed"}}
+                :{item:tools.at(-1)});
+        };
+        f.fire=(type,data)=>f.source.fire("provider_event",{threadId:t.id,provider,...(a?{type,...data}:{type:"codex_notification",method:type,params:{threadId:t.id,turnId:"view",...data}})});
+        f.next=()=>{
+            const item=message('answer','两张预览已核对，点开可以查看大图。','final_answer');
+            const turn=t.turns[0];turn.items.push(item);turn.status="completed";f.running=false;t.live=false;
+            f.fire(a?"turn_completed":"turn/completed",{turn});
+        };
+    }""",provider)
+    page.locator(f'[data-open-thread="{provider}:a:sample"]').first.click()
+    wait('document.querySelector("#chatStream").innerText.includes("两版都保留了")')
+    assert not page.locator("#chatStream .is-trace-surface").count()
+    assert page.locator("#chatStream .progress-log > summary").inner_text().strip()=="执行过程"
+    assert "正在准备画面" not in page.inner_text("#chatStream")
+    assert "最新进度" not in page.inner_text("#chatScroll")
+    ev("fixture.deliver()")
+    wait('document.querySelector("#chatStream .is-trace-surface.is-grid")')
+    appeared=round(ev("performance.now()-fixture.sentAt"))
+    assert ev('Array.from(document.querySelectorAll("#chatStream .is-trace-surface img")).every(i=>new URL(i.src).searchParams.get("w")==="768")')
+    wait('Array.from(document.querySelectorAll("#chatStream .is-trace-surface img")).every(i=>i.naturalWidth>0)')
+    wait('document.fonts.status==="loaded"')
+    def check_pair():
+        assert page.locator("#chatStream .is-trace-surface img:visible").count()==2
+        assert page.locator("#chatStream details .is-trace-surface").count()==0
+        assert ev("""() => {
+          const a=Array.from(document.querySelectorAll("#chatStream .is-trace-surface img"),i=>i.getBoundingClientRect());
+          return a.length===2 && a[0].width>100 && Math.abs(a[0].y-a[1].y)<2 && a[1].x>a[0].right && document.body.scrollWidth<=innerWidth+1
+        }""")
+    check_pair()
+    title="运行了 6 条命令，生成了 2 张图片"
+    group=page.locator("#chatStream > .cc-trace-group").first
+    assert title in group.inner_text()
+    assert ev('fixture.requests.filter(x=>x.route==="/api/thread/turn").length===0')
+    assert not group.locator(".cc-step-item").count()
+    assert "两版都保留了" in page.inner_text("#chatStream")
+    assert not any(text in page.inner_text("#chatScroll") for text in ("条更新","进度更新","最新进度","此前进度"))
+    shot("运行中")
+    page.locator(".is-trace-surface button").first.click()
+    page.locator("#mediaLightbox").wait_for(state="visible")
+    assert ev('new URL(document.querySelector("#lightboxImg").src).searchParams.get("w")==="1280"')
+    page.locator("#lightboxCloseBtn").click()
+    group.locator(":scope > summary").click()
+    wait('document.querySelectorAll("#chatStream .cc-step-item").length===6')
+    assert group.locator(".cc-step-verb").all_text_contents()==["运行命令"]*6
+    check_pair()
+    group.locator(":scope > summary").scroll_into_view_if_needed()
+    shot("展开")
+    group.locator(":scope > summary").click()
+    ev("fixture.next()")
+    wait('document.querySelector("#chatStream").innerText.includes("两张预览已核对")')
+    check_pair()
+    assert not group.evaluate("el=>el.open")
+    assert ev('fixture.requests.filter(x=>x.route==="/api/thread/turn").length')==(1 if provider=="codex" else 0)
+    assert not errors,errors[:2]
+    shot("完成")
+    # Long timelines must not build hidden rows or re-open other steps
+    # with the same title. Exercise paging and a second result boundary.
+    page.locator("#backBtn").click()
+    page.locator("#homeView").wait_for(state="visible")
+    ev("""() => {
+        const second=fixture.threads[1];
+        const body=Array.from({length:70},(_,i)=>({
+            id:"task"+i,type:"mcpToolCall",server:second.provider,tool:"read_file",
+            status:i===58?"failed":"completed",arguments:{AbsolutePath:"C:/workspace/study.md"},
+            result:{content:[{type:"text",text:"mock "+i}]}
+        }));
+        const pair=n=>({id:"pair"+n,type:"imageView",path:"C:/workspace/valley-study-"+n+".png"});
+        const note={id:"note",type:"reasoning",content:["核对画面。".repeat(50)]};
+        second.turns=[{id:"long",status:"completed",items:[
+            {id:"prompt",type:"userMessage",content:[{type:"text",text:"检查长任务"}]},...body,pair(1),pair(2),
+            note,pair(3),pair(4),
+            {id:"done",type:"agentMessage",phase:"final_answer",text:"已输出两组预览。"}
+        ]}];
+    }""")
+    page.locator(f'[data-open-thread="{provider}:b:sample"]').first.click()
+    wait('document.querySelector("#chatStream")?.innerText.includes("已输出两组预览")')
+    assert page.locator("#chatStream .is-trace-surface.is-grid:visible").count()==2
+    assert page.locator("#chatStream .cc-tl-node").count()==0
+    assert page.locator("#chatStream > .cc-trace-group > summary .is-fail").count()==1
+    long_group=page.locator("#chatStream > .cc-trace-group").first
+    long_group.locator(":scope > summary").click()
+    wait('document.querySelectorAll("#chatStream .cc-tl-node").length===32')
+    long_group.locator(".cc-step-item > summary").first.click()
+    long_group.locator("[data-more-activity]").click()
+    assert long_group.locator(".cc-tl-node").count()==64
+    assert long_group.locator(".cc-step-item[open]").count()==1
+    long_group.locator("[data-more-activity]").click()
+    assert long_group.locator(".cc-tl-node").count()==72
+    assert long_group.locator(".cc-step-item[open]").count()==1
+    assert not long_group.locator("[data-more-activity]").count()
+    # Stay at the current reading position when a new image appears.
+    ev("document.querySelector('#chatScroll').scrollTop=260")
+    page.wait_for_timeout(110)
+    anchor=ev("document.querySelector('#chatScroll').scrollTop")
+    assert anchor>150
+    ev("""() => {
+      const t=fixture.threads[1];t.live=true;fixture.running=true;
+      t.turns.push({id:"photo-turn",status:"inProgress",items:[{type:"imageView",id:"more",path:"C:/workspace/valley-study-5.png"}]});
+      const data=t.provider==="codex"
+        ? {type:"codex_notification",method:"item/completed",params:{turnId:"photo-turn",item:t.turns[1].items[0]}}
+        : {type:"acp_tool_update",update:{title:"generate_image",status:"completed"}};
+      fixture.source.fire("provider_event",{...data,provider:t.provider,threadId:t.id});
+    }""")
+    wait('document.querySelectorAll("#chatStream .is-trace-surface").length===3')
+    page.wait_for_timeout(180)
+    drift=abs(ev("document.querySelector('#chatScroll').scrollTop")-anchor)
+    assert drift<5,drift
+    assert not errors and not ev("fixture.errors.length"), errors[:2]
+    print(json.dumps(dict(provider=provider,width=width,relay=bool(prefix),paired=True,expanded=6,longTimeline=72,liveMs=appeared,scrollDrift=drift,ok=True)),flush=True)
+
+def check(browser, prefix, width, dark, provider=None):
     ctx = browser.new_context(viewport={"width":width,"height":855}, is_mobile=True, has_touch=True,
+                              device_scale_factor=2 if provider and args.screens else 1,
                               color_scheme="dark" if dark else "light", service_workers="block")
     page = ctx.new_page()
     page.set_default_timeout(5500)
@@ -156,6 +314,8 @@ def check(browser, prefix, width, dark):
             errors.append("unexpected asset outside chosen instance: " + url.path[:80])
             return route.abort()
         name = unquote(url.path[len(prefix)+1:])
+        if provider and name=="api/thread/image":
+            return route.fulfill(status=200,body=gallery_sample("study-1" in url.query),content_type="image/svg+xml")
         if name == "m":
             name = "mobile.html"
         path = (assets/name).resolve()
@@ -166,7 +326,12 @@ def check(browser, prefix, width, dark):
             path.suffix, mimetypes.guess_type(name)[0] or "application/octet-stream")
         route.fulfill(status=200,body=path.read_bytes(), content_type=typ)
     page.route("**/*", respond)
-    page.add_init_script(bootstrap)
+    start=bootstrap.replace("codex",provider) if provider else bootstrap
+    if provider:
+        start=start.replace("Cantor 额度与会话切换验证","山谷晨雾 · 光线对照")
+        if provider=="antigravity":
+            start=start.replace("GPT 模拟 ","Gemini 模拟 ")
+    page.add_init_script(start)
     ev = page.evaluate
     wait = page.wait_for_function
     def click(s):
@@ -188,6 +353,8 @@ def check(browser, prefix, width, dark):
         return ev('p => fixture.requests.filter(x=>x.route===p).length',path)
     try:
         page.goto("https://cantor.invalid"+prefix+"/m")
+        if provider:
+            return check_gallery(page,prefix,provider,width,errors)
         open_chat()
         click("#chatQuotaBtn")
         page.wait_for_selector("#quotaCardsRoot .quota-card")
@@ -195,7 +362,7 @@ def check(browser, prefix, width, dark):
         assert "98%" in card and "84%" in card and "耗尽" not in card, card
         if args.screens:
             page.wait_for_timeout(350)
-            page.screenshot(path=str(args.screens / ("Cantor_Team额度_模拟回归_v8_"+str(width)+".png")))
+            page.screenshot(path=str(args.screens / ("Cantor_Team额度_模拟回归_v9_"+str(width)+".png")))
         click("#closeQuotaSheetBtn")
         page.fill("#promptInput","A 留在原会话")
         page.set_input_files("#chatAttachInput",{"name":"样例.txt","mimeType":"text/plain","buffer":b"hello"})
@@ -252,7 +419,7 @@ def check(browser, prefix, width, dark):
           const history={id:"next",status:"inProgress",items:[{type:"userMessage",id:"ask",content:[{type:"text",text:"检查远程连接与额度显示"}]}]};
           thread.turns=[{id:"intro",status:"completed",items:[
             {type:"userMessage",id:"i1",content:[{type:"text",text:"手机上能看到实时进展吗？"}]},
-            {type:"agentMessage",phase:"final_answer",id:"i2",text:"可以。点开「此前进度」就能查看每一步的记录。"}
+            {type:"agentMessage",phase:"final_answer",id:"i2",text:"可以。点开操作摘要就能查看每一步的记录。"}
           ]},history]; thread.live=true;
           for (const [i,text] of ["正在核对所选工作空间。","会话列表已载入。","已核实 5 小时和周额度。","正在验证弱网重连。","已完成 20 轮断线恢复验证。"].entries()){
             const id="step-"+i;
@@ -268,25 +435,24 @@ def check(browser, prefix, width, dark):
         assert "正在核对所选" not in page.inner_text("#chatStream")
         assert "正在核对所选" not in page.inner_text("#liveTurnBox")
         assert page.locator(".progress-log:visible").count()==1
+        assert not any(s in page.inner_text("#chatScroll") for s in ("条更新","最新进度","进度更新","此前进度"))
         page.locator("#toast").wait_for(state="hidden")
         if args.screens:
-            page.screenshot(path=str(args.screens / ("Cantor_运行进度_模拟回归_v8_"+str(width)+".png")))
-        click(".progress-log summary")
-        assert "正在核对所选" in page.inner_text("#chatStream")
-        if args.screens:
-            page.screenshot(path=str(args.screens / ("Cantor_展开进度_模拟回归_v8_"+str(width)+".png")))
+            page.screenshot(path=str(args.screens / ("Cantor_运行进度_模拟回归_v9_"+str(width)+".png")))
         assert count("/api/thread/turn")==0
-        click("[data-trace-key] summary")
+        click(".progress-log > summary")
+        wait('document.querySelector(".progress-log").innerText.includes("正在核对所选")')
+        if args.screens:
+            page.screenshot(path=str(args.screens / ("Cantor_展开进度_模拟回归_v9_"+str(width)+".png")))
         wait('document.querySelector("[data-trace-key]").textContent.includes("sample-31")')
         assert count("/api/thread/turn")==1
         click("[data-load-steps]")
         wait('document.querySelector("[data-trace-key]").textContent.includes("sample-34")')
         assert count("/api/thread/turn")==2
-        click("[data-trace-key] summary")
-        click("[data-trace-key] summary")
+        click(".progress-log > summary")
+        click(".progress-log > summary")
         wait('document.querySelector("[data-trace-key]").textContent.includes("sample-34")')
         assert count("/api/thread/turn")==2
-        click("[data-trace-key] summary")
         ev("""const item={type:"agentMessage",phase:"commentary",id:"sixth",text:"最后核验附件。"};
           fixture.threads[0].turns.at(-1).items.push(item);fixture.add("item/completed",{item})""")
         wait('document.querySelector("#chatStream").innerText.includes("最后核验附件")')
@@ -379,5 +545,8 @@ with sync_playwright() as tool:
     except Exception: browser=tool.chromium.launch(headless=True)
     try:
         for settings in [("",390,True),("/i/line-02",360,False)]:
-            check(browser,*settings)
+            if not args.gallery_only:
+                check(browser,*settings)
+            for provider in ("codex","antigravity"):
+                check(browser,*settings,provider=provider)
     finally: browser.close()

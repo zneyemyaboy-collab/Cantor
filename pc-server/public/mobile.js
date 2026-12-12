@@ -3106,10 +3106,11 @@ function cleanToolDisplayName(rawName) {
   const s = String(rawName || "").trim();
   if (!s) return "Tool";
   if (/^(?:update_steps|todowrite|todo_write|update_plan|task_plan)$/i.test(s)) return "Plan";
-  if (/^read_file$|^view_file$|^view_code_item$/i.test(s)) return "Read";
-  if (/^edit_file$|^write_file$|^replace_file_content$|^multi_replace_file_content$|apply_edits$/i.test(s)) return "Edit";
-  if (/batch_search$|^grep_search$|^find_by_name$|^search_web$|quick_outline$|read_slices$/i.test(s)) return "Search";
-  if (/^run_command$|run_checks$/i.test(s)) return "Bash";
+  if (/^(?:read|read_file|view_file|view_file_outline|view_code_item|open_file)$/i.test(s)) return "Read";
+  if (/^(?:edit|edit_file|write_to_file|write_file|replace_file_content|multi_replace_file_content|apply_patch|apply_edits)$/i.test(s)) return "Edit";
+  if (/batch_search$|^(?:grep_search|find_by_name|search_web|search|web_search|search_files|list_dir)$|quick_outline$|read_slices$/i.test(s)) return "Search";
+  if (/^(?:bash|shell|exec_command|run_command|execute_command|shell_command|run_terminal_command)$|run_checks$/i.test(s)) return "Bash";
+  if (/^(?:view_image|image_view|generate_image|image_generation|imagegen)$/i.test(s)) return "Image";
   const stripped = s.replace(/^mcp_[a-z0-9_-]+?_(?:fast_)?/i, "").replace(/_/g, " ").trim();
   return stripped.length > 22 ? `${stripped.slice(0, 22)}…` : (stripped || s);
 }
@@ -3410,23 +3411,32 @@ function formatLivePhaseLabel(rawPhase, provider = "") {
     return labelProvider ? `${labelProvider} 思考中…` : "思考中…";
   }
 
+  // Label native calls and equivalent ACP events with the same verbs.
+  const called = stripped.match(/^(?:正在调用\s*)?(read_file|view_file|view_code_item|view_file_outline|write_file|edit_file|write_to_file|replace_file_content|run_command|exec_command|shell_command|generate_image|view_image|grep_search|find_by_name|search_web)(?:\s*[·:\-]\s*|\s+)?(.*)$/i);
+  if (called) {
+    const verb = cleanToolDisplayName(called[1]).toLowerCase();
+    const label = stepVerbs[verb];
+    const value = called[2].replace(/[…]+$/, "").trim();
+    if (label) return value ? `${label} · ${verb === "bash" ? summarizeCommand(value) : shortFileTarget(value)}` : label + "…";
+  }
+
   // 1. 识别 "File /C:/..." 或 "Read /C:/..." 等 ACP 文件事件
   const fileActMatch = stripped.match(/^(?:File|Read|View|Open|Inspect)\s*[·:\-]?\s*(.+)$/i);
   if (fileActMatch) {
     const rawTarget = fileActMatch[1].replace(/^[·:\-\s]+/, "").trim();
     const f = shortFileTarget(rawTarget);
-    return f ? `Read · ${f}` : "正在查阅文件…";
+    return f ? `查看文件 · ${f}` : "查看文件…";
   }
   const editActMatch = stripped.match(/^(?:Edit|Write|Patch|Modify|Update|Save)\s*[·:\-]?\s*(.+)$/i);
   if (editActMatch) {
     const rawTarget = editActMatch[1].replace(/^[·:\-\s]+/, "").trim();
     const f = shortFileTarget(rawTarget);
-    return f ? `Edit · ${f}` : "正在修改代码…";
+    return f ? `修改文件 · ${f}` : "修改文件…";
   }
   const bashActMatch = stripped.match(/^(?:Run|Exec|Bash|Shell|Terminal|Command|执行命令)\s*[·:\-]?\s*(.+)$/i);
   if (bashActMatch && !/^[正在]+/.test(bashActMatch[1])) {
     const rawCmd = bashActMatch[1].replace(/^[·:\-\s]+/, "").trim();
-    return `Bash · ${summarizeCommand(rawCmd)}`;
+    return `运行命令 · ${summarizeCommand(rawCmd)}`;
   }
 
   // 2. 替换文本中任意裸露的绝对长路径为短文件名，彻底杜绝路径撑爆屏幕
@@ -3527,14 +3537,16 @@ function extractVisualMediaFromTraceItem(item, threadId, fallbackText = "") {
   return out.slice(0, 8);
 }
 
-function collectTurnAgentVisualKeys(items, threadId) {
+function collectTurnAgentVisualKeys(items, threadId, prepared) {
   const keys = new Set();
   if (!Array.isArray(items) || !items.length || !threadId) return keys;
   for (const item of items) {
     if (item?.type !== "agentMessage") continue;
     const aText = stripAgentInternalMarkup(item.text || "", { allowIncomplete: false }).trim();
     if (!aText) continue;
-    for (const m of extractMediaFromText(aText, threadId)) {
+    const media = extractMediaFromText(aText, threadId);
+    prepared?.set(item, { text: aText, media });
+    for (const m of media) {
       if (m.kind !== "image" && m.kind !== "video") continue;
       if (m.key) keys.add(m.key);
       if (m.filePath) keys.add(m.filePath.replace(/\\/g, "/").toLowerCase());
@@ -3558,7 +3570,6 @@ function collectUniqueTraceVisualMedia(traces, excludeKeys = null) {
       seen.add(key);
       if (fpKey) seen.add(fpKey);
       out.push(m);
-      if (out.length >= 12) return out;
     }
   }
   return out;
@@ -3574,6 +3585,10 @@ function renderClaudeTraceMediaBlockHtml(mediaItems, { variant = "surface" } = {
     const safeName = escapeHtml(item.name || (item.kind === "video" ? "video" : "image"));
     const safeAlt = escapeHtml(item.name || (item.kind === "video" ? "视频" : "图片"));
     const safePrev = escapeHtml(item.previewUrl || "");
+    // Only resize our own thumb URL. Keep the lightbox and the original
+    // download link intact, including signed URLs and relay prefixes.
+    const thumb = isGrid && item.filePath && item.previewUrl?.startsWith(connectionBase + "/api/thread/image?")
+      ? escapeHtml(item.previewUrl.replace(/&w=1280$/, "&w=768")) : safePrev;
     const safeDl = escapeHtml(item.downloadUrl || item.previewUrl || "");
     if (item.kind === "video") {
       return `
@@ -3585,7 +3600,7 @@ function renderClaudeTraceMediaBlockHtml(mediaItems, { variant = "surface" } = {
     return `
       <div class="media-card is-trace-card is-image ${isGrid ? "is-compact" : ""}">
         <button type="button" class="media-img-btn" data-lightbox-src="${safePrev}" data-lightbox-dl="${safeDl}" data-lightbox-name="${safeName}">
-          <img class="media-img" loading="lazy" src="${safePrev}" alt="${safeAlt}" />
+          <img class="media-img" loading="lazy" decoding="async" src="${thumb}" alt="${safeAlt}" />
         </button>
       </div>
     `;
@@ -3672,7 +3687,9 @@ function buildTraceItem(item, threadId = "") {
     const cmd = String(item.command || "").trim();
     const out = String(item.aggregatedOutput || item.output || "").trim();
     const rawSt = String(item.status || "").toLowerCase();
-    const status = rawSt === "failed" ? "failed" : (rawSt === "inprogress" || rawSt === "running" ? "running" : "done");
+    const failed = rawSt === "failed" || rawSt === "error" || Boolean(item.error) || item.isError ||
+      (Number.isFinite(item.exitCode) && item.exitCode !== 0);
+    const status = failed ? "failed" : (rawSt === "inprogress" || rawSt === "running" ? "running" : "done");
     const detail = [cmd ? `$ ${cmd}` : "", out].filter(Boolean).join("\n\n");
     const media = extractVisualMediaFromTraceItem(item, threadId);
     return {
@@ -3731,9 +3748,9 @@ function buildTraceItem(item, threadId = "") {
   if (type === "mcpToolCall" || type === "toolCall" || type === "toolUse") {
     const rawTool = String(item.tool || item.name || item.toolName || "Tool").trim();
     const rawSt = String(item.status || "").toLowerCase();
-    const isFail = rawSt === "failed" || Boolean(item.error);
-    const status = isFail ? "failed" : (rawSt === "inprogress" || rawSt === "running" ? "running" : "done");
-    const argsObj = parseMaybeJson(item.arguments);
+    const isFail = rawSt === "failed" || rawSt === "error" || Boolean(item.error || item.isError);
+    const status = isFail ? "failed" : (/^(in_?progress|running)$/.test(rawSt) ? "running" : "done");
+    const argsObj = parseMaybeJson(item.arguments ?? item.input);
     const verb = cleanToolDisplayName(rawTool);
     let kind = "tool";
     let target = "";
@@ -3789,9 +3806,10 @@ function buildTraceItem(item, threadId = "") {
       }
     } else if (verb === "Bash") {
       kind = "bash";
-      const cmd = argsObj?.CommandLine || argsObj?.command || (Array.isArray(argsObj?.commands) ? argsObj.commands[0]?.command : "") || "";
+      const cmd = argsObj?.CommandLine || argsObj?.command || argsObj?.cmd || (Array.isArray(argsObj?.commands) ? argsObj.commands[0]?.command : "") || "";
       target = cmd ? summarizeCommand(cmd) : (argsObj?.toolSummary || "");
     } else {
+      if (verb === "Image") kind = "image";
       const hint = argsObj?.toolSummary || argsObj?.path || argsObj?.Path || argsObj?.query || "";
       target = typeof hint === "string" && hint.trim()
         ? (/[\\/]/.test(hint) ? shortFileTarget(hint) : (hint.length > 32 ? `${hint.slice(0, 32)}…` : hint))
@@ -3847,7 +3865,10 @@ function renderClaudeStepIconSvg(tr) {
   }
 }
 
-function renderClaudeStepRowHtml(tr, { inTimeline = false } = {}) {
+const stepVerbs = {
+  bash: "运行命令", read: "查看文件", edit: "修改文件", search: "搜索", image: "图片", plan: "更新计划",
+};
+function renderClaudeStepRowHtml(tr, { inTimeline = false, rowKey = "" } = {}) {
   const inlineMediaHtml = Array.isArray(tr.media) && tr.media.length
     ? renderClaudeTraceMediaBlockHtml(tr.media, { variant: "inline" })
     : "";
@@ -3855,10 +3876,10 @@ function renderClaudeStepRowHtml(tr, { inTimeline = false } = {}) {
     ? `<div class="cc-step-output is-plan"><span class="cc-elbow" aria-hidden="true">⎿</span>${renderTaskPlanChecklistHtml(tr.planSteps, { compact: true })}</div>`
     : `<div class="cc-step-output"><span class="cc-elbow" aria-hidden="true">⎿</span><pre class="cc-step-pre">${escapeHtml(tr.detail)}</pre></div>${inlineMediaHtml}`;
   const inner = `
-    <details class="cc-step-item">
+    <details class="cc-step-item"${rowKey ? ` data-progress-key="${escapeHtml(rowKey)}"` : ""}>
       <summary>
         ${inTimeline ? "" : `<span class="cc-step-icon-wrap">${renderClaudeStepIconSvg(tr)}</span>`}
-        <span class="cc-step-verb">${escapeHtml(tr.verb)}</span>
+        <span class="cc-step-verb">${escapeHtml(stepVerbs[tr.kind] || tr.verb)}</span>
         ${tr.target ? `<span class="cc-step-target">${escapeHtml(tr.target)}</span>` : ""}
         ${tr.meta ? `<span class="cc-step-meta">${escapeHtml(tr.meta)}</span>` : ""}
         ${tr.isFail ? `<span class="cc-step-badge is-fail">失败</span>` : ""}
@@ -3878,8 +3899,7 @@ function renderClaudeStepRowHtml(tr, { inTimeline = false } = {}) {
 
 function buildClaudeTraceSummary(traces) {
   const list = Array.isArray(traces) ? traces : [];
-  const stepItems = list.filter((x) => x.kind !== "thinking");
-  const thoughtItems = list.filter((x) => x.kind === "thinking");
+  const stepItems = list.filter((x) => x.kind !== "thinking" && x.kind !== "update");
   const uniqueMedia = collectUniqueTraceVisualMedia(list);
   let mediaImgCount = 0;
   let mediaVidCount = 0;
@@ -3888,42 +3908,54 @@ function buildClaudeTraceSummary(traces) {
     else if (m.kind === "image") mediaImgCount += 1;
   }
   if (!stepItems.length) {
-    return thoughtItems.length > 1 ? `思考过程（${thoughtItems.length} 段）` : "思考过程";
+    if (mediaImgCount || mediaVidCount) {
+      return [mediaImgCount && `生成了 ${mediaImgCount} 张图片`, mediaVidCount && `生成了 ${mediaVidCount} 段视频`].filter(Boolean).join("，");
+    }
+    return list.some(tr => tr.kind === "update") ? "执行过程" : "思考过程";
   }
   const counts = { read: 0, search: 0, edit: 0, bash: 0, plan: 0, image: 0, tool: 0 };
   for (const s of stepItems) {
-    if (s.kind in counts) counts[s.kind] += 1;
+    if (s.deferred) counts.bash += Number(s.deferred.count) || 0;
+    else if (s.kind in counts) counts[s.kind] += 1;
     else counts.tool += 1;
   }
+  const actionCount = Object.values(counts).reduce((sum, n) => sum + n, 0);
   const clauses = [];
   if (counts.read) clauses.push(counts.read > 1 ? `查看了 ${counts.read} 个文件` : "查看了文件");
   if (counts.search) clauses.push(counts.search > 1 ? `搜索了 ${counts.search} 次` : "搜索了代码");
   if (counts.edit) clauses.push(counts.edit > 1 ? `修改了 ${counts.edit} 个文件` : "修改了文件");
   if (counts.bash) clauses.push(counts.bash > 1 ? `运行了 ${counts.bash} 条命令` : "运行了命令");
-  if (mediaImgCount) clauses.push(mediaImgCount > 1 ? `生成了 ${mediaImgCount} 张图片` : "生成了图片");
-  if (mediaVidCount) clauses.push(mediaVidCount > 1 ? `生成了 ${mediaVidCount} 段视频` : "生成了视频");
+
   if (!mediaImgCount && counts.image) clauses.push(counts.image > 1 ? `查看了 ${counts.image} 张画面` : "查看了画面");
   if (counts.plan) clauses.push("更新了任务计划");
   if (counts.tool) clauses.push(counts.tool > 1 ? `调用了 ${counts.tool} 个工具` : "调用了工具");
-  if (clauses.length) return clauses.slice(0, 3).join("，");
-  return `完成了 ${stepItems.length} 项操作`;
+  const results = [];
+  if (mediaImgCount) results.push(mediaImgCount > 1 ? `生成了 ${mediaImgCount} 张图片` : "生成了图片");
+  if (mediaVidCount) results.push(mediaVidCount > 1 ? `生成了 ${mediaVidCount} 段视频` : "生成了视频");
+  if (clauses.length + results.length > 2) {
+    return [`执行了 ${actionCount} 项操作`, ...results].join("，");
+  }
+  return [...clauses, ...results].join("，");
 }
 
 // Lazy trace pages are scoped to a single visit. Changing A → B → A must
 // invalidate old promises even when both views have identical turn ids.
 const tracePages = new Map();
-function renderDeferredCommands(item, turnId) {
+function renderDeferredCommands(item, turnId, embedded = false, progressKey = "") {
   const count = Number(item.count);
   if (!turnId || !Number.isSafeInteger(count) || count < 3 || !item.key) return "";
   const key = escapeHtml(item.key);
-  return `<details class="cc-trace-group" data-progress-key="cmd-${key}" data-trace-key="${key}"
-    data-turn-id="${escapeHtml(turnId)}" data-start="${Number(item.start)}" data-count="${count}">
-    <summary><span class="cc-trace-summary-text">${count} 个已完成的步骤</span>${renderClaudeChevronSvg()}</summary>
-    <div class="cc-timeline" aria-live="polite"></div></details>`;
+  const data = `data-trace-key="${key}" data-turn-id="${escapeHtml(turnId)}" data-start="${Number(item.start)}" data-count="${count}"`;
+  const slot = '<div class="cc-timeline" aria-live="polite"></div>';
+  if (embedded) return `<div class="cc-command-page" ${data}>${slot}</div>`;
+  return `<details class="cc-trace-group" data-progress-key="${escapeHtml(progressKey)}" ${data}>
+    <summary><span class="cc-trace-summary-text">运行了 ${count} 条命令</span>${renderClaudeChevronSvg()}</summary>
+    ${slot}</details>`;
 }
 
 async function loadTracePage(group, more = false) {
-  if (!group?.open) return;
+  const owner = group?.closest("details.cc-trace-group");
+  if (!owner?.open) return;
   const view = viewVersion;
   const id = state.activeThreadId;
   const { traceKey: key, turnId, start, count } = group.dataset;
@@ -3939,10 +3971,12 @@ async function loadTracePage(group, more = false) {
   const paint = (message = "") => {
     if (!current()) return;
     const left = Number(count) - entry.rows.length;
-    const rows = entry.rows.map(row => renderClaudeStepRowHtml(row, { inTimeline: true })).join("");
+    const rows = entry.rows.map((row, index) => renderClaudeStepRowHtml(row, { inTimeline: true, rowKey: key + ":" + index })).join("");
     const next = message || (left > 0 ? `继续查看（剩余 ${left} 步）` : "");
+    const openRows = collectOpenDetailKeys(body);
     body.innerHTML = rows + (next ? `<button type="button" class="inline-retry-btn" data-load-steps
       ${entry.pending ? "disabled" : ""}>${escapeHtml(next)}</button>` : "");
+    restoreOpenDetailKeys(body, openRows);
   };
   const offset = entry.rows.length;
   if (!entry.pending && offset && (!more || offset >= Number(count))) {
@@ -3971,56 +4005,72 @@ async function loadTracePage(group, more = false) {
   }
 }
 
-function renderClaudeTraceGroupHtml(traces) {
-  const list = Array.isArray(traces) ? traces : [];
+function renderClaudeTraceGroupHtml(list, progressKey, groups) {
   if (!list.length) return "";
-  // 纯单段思考：使用极简 Claude 思考折叠行
-  if (list.length === 1 && list[0].kind === "thinking") {
-    return renderClaudeThinkingHtml(list[0].detail, {
-      isLive: false,
-      showCube: false,
-      label: "思考过程",
-      media: list[0].media || [],
-    });
-  }
-  const hasRunning = list.some((tr) => tr.status === "running");
-  const hasAnyFail = list.some((tr) => tr.isFail);
-  const summaryLabel = buildClaudeTraceSummary(list);
-  const nodesHtml = list.map((tr) => {
-    if (tr.kind === "thinking") {
-      const inlineMediaHtml = Array.isArray(tr.media) && tr.media.length
-        ? renderClaudeTraceMediaBlockHtml(tr.media, { variant: "inline" })
-        : "";
-      return `
-        <div class="cc-tl-node is-thought">
+  if (list.length === 1 && list[0].deferred) return renderDeferredCommands(list[0].deferred, list[0].turnId, false, progressKey);
+  const failed = list.some(tr => tr.isFail);
+  const notes = list.some(tr => tr.kind === "update");
+  const thoughtsOnly = list.every(tr => tr.kind === "thinking");
+  const label = buildClaudeTraceSummary(list);
+  groups.set(progressKey, list);
+  return `<details class="${thoughtsOnly ? "cc-thinking" : "cc-trace-group"}${notes ? " progress-log" : ""}" data-local-trace data-progress-key="${escapeHtml(progressKey)}">
+    <summary><span class="cc-trace-summary-text">${escapeHtml(label)}</span>${failed ? '<span class="cc-step-badge is-fail">有失败</span>' : ""}${renderClaudeChevronSvg()}</summary>
+    <div class="cc-timeline"></div></details>`;
+}
+
+function paintTraceGroup(group, more = false) {
+  if (!group?.open || !group.isConnected) return;
+  const list = $("chatStream")?.__traceGroups?.get(group.dataset.progressKey);
+  if (!list?.length) return;
+  const body = group.querySelector(":scope > .cc-timeline");
+  if (!body) return;
+  // Limit the first expansion even for long Antigravity turns. Never fan
+  // out dozens of requests for command pages behind a single disclosure.
+  const limit = (group.__traceLimit || 32) + (more ? 32 : 0);
+  const visible = list.slice(0, limit);
+  const nodesHtml = visible.map((tr, index) => {
+    if (tr.deferred) return renderDeferredCommands(tr.deferred, tr.turnId, true);
+    if (tr.kind === "thinking" || tr.kind === "update") {
+      const text = tr.kind === "update" ? tr.html : `<div class="cc-tl-thought-body">${escapeHtml(tr.detail)}</div>`;
+      if (tr.kind === "thinking" && list.length > 1 && tr.detail && (tr.detail.length > 96 || tr.detail.includes("\n"))) {
+        return `<div class="cc-tl-node is-step">
           <div class="cc-tl-rail" aria-hidden="true"><span class="cc-tl-dot"></span></div>
-          <div class="cc-tl-content">${tr.detail ? `<div class="cc-tl-thought-body">${escapeHtml(tr.detail)}</div>` : ""}${inlineMediaHtml}</div>
-        </div>
-      `;
+          <div class="cc-tl-content"><details class="cc-step-item" data-progress-key="thought-${index}">
+            <summary><span class="cc-step-verb">思考摘要</span>${renderClaudeChevronSvg()}</summary>
+            ${text}</details></div></div>`;
+      }
+      if (!tr.detail && !tr.html) return "";
+      return `<div class="cc-tl-node is-thought">
+        <div class="cc-tl-rail" aria-hidden="true"><span class="cc-tl-dot"></span></div>
+        <div class="cc-tl-content">${text}</div></div>`;
     }
-    return renderClaudeStepRowHtml(tr, { inTimeline: true });
+    return renderClaudeStepRowHtml(tr, { inTimeline: true, rowKey: "local-" + index });
   }).join("");
-  const doneCapHtml = !hasRunning
-    ? `
-      <div class="cc-tl-node is-done-cap ${hasAnyFail ? "is-fail" : ""}">
-        <div class="cc-tl-rail" aria-hidden="true">
-          ${hasAnyFail
-            ? `<svg class="cc-tl-icon is-fail" viewBox="0 0 16 16" width="14" height="14" fill="none"><circle cx="8" cy="8" r="5.8" stroke="currentColor" stroke-width="1.4"/><path d="M5.9 5.9l4.2 4.2M10.1 5.9l-4.2 4.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`
-            : `<svg class="cc-tl-icon is-done" viewBox="0 0 16 16" width="14" height="14" fill="none"><circle cx="8" cy="8" r="5.8" stroke="currentColor" stroke-width="1.35"/><path d="M5.4 8.2l1.8 1.8 3.5-3.7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`}
-        </div>
-        <div class="cc-tl-content"><span class="cc-tl-done-text">${hasAnyFail ? "执行存在异常" : "完成"}</span></div>
-      </div>
-    `
-    : "";
-  return `
-    <details class="cc-trace-group">
-      <summary>
-        <span class="cc-trace-summary-text">${escapeHtml(summaryLabel)}</span>
-        ${renderClaudeChevronSvg()}
-      </summary>
-      <div class="cc-timeline">${nodesHtml}${doneCapHtml}</div>
-    </details>
-  `;
+  const left = list.length - visible.length;
+  const end = left > 0 ? `<button type="button" class="inline-retry-btn" data-more-activity>继续查看（剩余 ${left} 项）</button>` : "";
+  const html = nodesHtml + end;
+  if (body.__traceHtml === html) return;
+  const open = collectOpenDetailKeys(body);
+  // Reuse fetched rows, expanded steps and pending requests when more
+  // activity arrives at the bottom of the same timeline.
+  const pages = new Map(Array.from(body.querySelectorAll(".cc-command-page"), el => [el.dataset.traceKey, el]));
+  body.innerHTML = html;
+  body.__traceHtml = html;
+  group.__traceLimit = limit;
+  let requested = false;
+  for (const slot of body.querySelectorAll(".cc-command-page")) {
+    const retained = pages.get(slot.dataset.traceKey);
+    if (retained) {
+      slot.replaceWith(retained);
+    } else if (!requested) {
+      void loadTracePage(slot);
+      requested = true;
+    } else {
+      slot.querySelector(".cc-timeline").innerHTML = `<button type="button" class="inline-retry-btn" data-load-steps>查看 ${Number(slot.dataset.count)} 条命令</button>`;
+    }
+  }
+  restoreOpenDetailKeys(body, open);
+  hydrateAttachmentCards(body);
 }
 
 function renderClaudeThinkingHtml(text, { isLive = false, showCube = false, label = "思考过程", media = [] } = {}) {
@@ -4663,6 +4713,8 @@ function renderChatStream({ forceDom = false } = {}) {
   const turns = prefix.length ? [...prefix, ...recent] : recent;
 
   if (!turns.length && !pendingList.length) {
+    stream.__traceGroups = null;
+    stream.__openTraces?.clear();
     const runningNow = isThreadRunning(t);
     const hasStreamNow = Boolean(state.streamingText.trim() || state.streamingThought.trim());
     const emptyHtml = (runningNow || hasStreamNow) ? "" : `<div class="empty-state">暂无对话内容</div>`;
@@ -4702,6 +4754,7 @@ function renderChatStream({ forceDom = false } = {}) {
   }
 
   const parts = [];
+  const groups = new Map();
   for (let turnIdx = 0; turnIdx < turns.length; turnIdx += 1) {
     const preEntries = beforeTurnPending.get(turnIdx);
     if (preEntries) {
@@ -4711,66 +4764,61 @@ function renderChatStream({ forceDom = false } = {}) {
     }
     const turn = turns[turnIdx];
     const items = Array.isArray(turn.items) ? turn.items : [];
-    const turnAgentVisualKeys = collectTurnAgentVisualKeys(items, t.id);
-    const surfacedTraceVisualKeys = new Set();
+    const prepared = new Map();
+    const surfacedTraceVisualKeys = collectTurnAgentVisualKeys(items, t.id, prepared);
     let pendingTraces = [];
     let lastAgentNorm = "";
+    let lastNote = -1;
+    let hasVisual = false;
+    let traceKey = "";
+    const pushTrace = (trace, index) => {
+      if (!pendingTraces.length) traceKey = JSON.stringify([turn.id || turnIdx, index]);
+      if (trace.kind === "update") lastNote = pendingTraces.length;
+      if (trace.media?.length) hasVisual = true;
+      pendingTraces.push(trace);
+    };
 
-    const flushTraces = () => {
+    // Group by visible results, not by provider events. A single operation
+    // may arrive as several reasoning, command and media records.
+    const flushTraces = (beforeAnswer = false) => {
       if (!pendingTraces.length) return;
-      const activeSteps = pendingTraces.filter((tr) => tr.status === "running");
-      const settledTraces = pendingTraces.filter((tr) => tr.status !== "running");
-      if (settledTraces.length) {
-        parts.push(renderClaudeTraceGroupHtml(settledTraces));
+      const keepNote = lastNote >= 0 && (!beforeAnswer || hasVisual || pendingTraces.length === 1);
+      const latest = keepNote ? pendingTraces[lastNote] : null;
+      const trailing = keepNote && lastNote === pendingTraces.length - 1;
+      const activeSteps = [];
+      const settled = [];
+      for (const row of pendingTraces) {
+        if (row === latest) continue;
+        if (row.status === "running") activeSteps.push(row);
+        else settled.push(row);
+      }
+      if (latest && !trailing) parts.push(latest.html);
+      if (settled.length) {
+        parts.push(renderClaudeTraceGroupHtml(settled, traceKey, groups));
       }
       if (activeSteps.length) {
         parts.push(`<div class="cc-step-list is-flat">${activeSteps.map((tr) => renderClaudeStepRowHtml(tr, { inTimeline: false })).join("")}</div>`);
       }
-      const excludeKeys = new Set([...turnAgentVisualKeys, ...surfacedTraceVisualKeys]);
-      const surfacedMedia = collectUniqueTraceVisualMedia(pendingTraces, excludeKeys);
-      if (surfacedMedia.length) {
-        for (const m of surfacedMedia) {
-          if (m.key) surfacedTraceVisualKeys.add(m.key);
+      if (hasVisual) {
+        const media = collectUniqueTraceVisualMedia(pendingTraces, surfacedTraceVisualKeys);
+        for (const m of media) {
+          if (m.key || m.previewUrl) surfacedTraceVisualKeys.add(m.key || m.previewUrl);
           if (m.filePath) surfacedTraceVisualKeys.add(m.filePath.replace(/\\/g, "/").toLowerCase());
         }
-        parts.push(renderClaudeTraceMediaBlockHtml(surfacedMedia, { variant: "surface" }));
+        if (media.length) parts.push(renderClaudeTraceMediaBlockHtml(media, { variant: "surface" }));
       }
+      if (latest && trailing) parts.push(latest.html);
       pendingTraces = [];
+      lastNote = -1;
+      hasVisual = false;
       lastAgentNorm = "";
     };
 
-    let blockStart = parts.length;
-    let updates = 0;
-    let latest = -1;
-    let segment = 0;
-    const closeProgress = (atEnd = false) => {
-      flushTraces();
-      if (updates) {
-        const group = parts.splice(blockStart);
-        // A progress-only turn keeps its most recent update readable. Never
-        // put a final answer, question, user input or attachment in a summary.
-        const keepLatest = atEnd && latest >= blockStart;
-        const newest = keepLatest ? group.splice(latest - blockStart, 1)[0] : "";
-        const count = updates - (keepLatest ? 1 : 0);
-        if (group.length && (count || updates > 1)) {
-          const key = escapeHtml([t.id, turn.id || turnIdx, segment].join("/"));
-          const label = keepLatest ? "此前进度" : "执行过程";
-          parts.push(`<details class="progress-log" data-progress-key="${key}"><summary><span>${label}</span><span class="progress-count">${count} 条更新</span></summary><div class="progress-timeline">${group.join("")}</div></details>`);
-        } else {
-          parts.push(...group);
-        }
-        if (newest) parts.push(`<section class="progress-latest"><span class="progress-label">最新进度</span>${newest}</section>`);
-      }
-      blockStart = parts.length;
-      updates = 0;
-      latest = -1;
-      segment++;
-      lastAgentNorm = "";
-    };
-
-    for (const item of items) {
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
       if (item.type === "userMessage") {
-        closeProgress();
+        flushTraces();
+        lastAgentNorm = "";
         const { text: uText, media: uMedia } = extractUserMessageParts(item, t.id);
         if (uText || uMedia.length) {
           const isPlaceholderOnly = uMedia.length > 0 && /^(?:请查看我上传的图片。|请查看我上传的附件。)$/.test(uText.trim());
@@ -4779,50 +4827,43 @@ function renderChatStream({ forceDom = false } = {}) {
             ? `<div class="msg-user"><div class="msg-user-text">${escapeHtml(uText)}</div></div>`
             : "";
           parts.push(`<div class="msg-user-wrap">${mediaHtml}${bubbleHtml}</div>`);
-          blockStart = parts.length;
         }
         continue;
       }
       if (item.type === "agentMessage") {
-        const aText = stripAgentInternalMarkup(item.text || "", { allowIncomplete: false }).trim();
-        if (aText) {
-          const aNorm = normalizeMsgText(aText);
-          if (!pendingTraces.length && aNorm && aNorm === lastAgentNorm && item.phase !== "final_answer") {
-            continue;
-          }
-          const mediaItems = extractMediaFromText(aText, t.id);
-          const promotedPaths = buildPromotedMediaPathSet(mediaItems);
-          const renderedMd = renderMarkdown(aText, { isStreaming: false, promotedPaths });
-          if (renderedMd || mediaItems.length) {
-            const progress = item.phase === "commentary" && !item.questions?.length && !item.delivery && !mediaItems.length;
-            if (progress) {
-              flushTraces();
-              latest = parts.length;
-              updates++;
-            } else {
-              closeProgress();
-            }
-            lastAgentNorm = aNorm;
-            const cls = progress ? "msg-agent progress-update" : "msg-agent";
-            parts.push(`<div class="${cls}">${renderedMd ? `<div class="msg-agent-body">${renderedMd}</div>` : ""}${renderMediaCardsHtml(mediaItems)}</div>`);
-            if (!progress) blockStart = parts.length;
-          }
+        const cached = prepared.get(item);
+        const aText = cached?.text ?? stripAgentInternalMarkup(item.text || "", { allowIncomplete: false }).trim();
+        if (!aText) continue;
+        const aNorm = normalizeMsgText(aText);
+        if (aNorm && aNorm === lastAgentNorm && item.phase !== "final_answer") continue;
+        const mediaItems = cached?.media || extractMediaFromText(aText, t.id);
+        const promotedPaths = buildPromotedMediaPathSet(mediaItems);
+        const renderedMd = renderMarkdown(aText, { isStreaming: false, promotedPaths });
+        if (!renderedMd && !mediaItems.length) continue;
+        const progress = item.phase === "commentary" && !item.questions?.length && !item.delivery && !mediaItems.length;
+        const html = `<div class="msg-agent${progress ? " progress-update" : ""}">${renderedMd ? `<div class="msg-agent-body">${renderedMd}</div>` : ""}${renderMediaCardsHtml(mediaItems)}</div>`;
+        if (progress) {
+          if (hasVisual) flushTraces();
+          pushTrace({ kind: "update", status: "done", html }, i);
+        } else {
+          flushTraces(item.phase === "final_answer");
+          parts.push(html);
         }
+        lastAgentNorm = aNorm;
         continue;
       }
-      if (item.type === "mobileTrace") {
-        flushTraces();
-        parts.push(renderDeferredCommands(item, turn.id));
-        lastAgentNorm = "";
-        continue;
-      }
-      const trace = buildTraceItem(item, t.id);
+      const trace = item.type === "mobileTrace"
+        ? { kind: "bash", status: "done", deferred: item, turnId: turn.id }
+        : buildTraceItem(item, t.id);
       if (trace) {
-        pendingTraces.push(trace);
+        // Antigravity frequently starts the next operation with a reasoning
+        // item instead of a progress message. Keep the previous pictures here.
+        if (hasVisual && trace.kind === "thinking" && !trace.media?.length) flushTraces();
+        pushTrace(trace, i);
         lastAgentNorm = "";
       }
     }
-    closeProgress(true);
+    flushTraces();
 
     if (turn.status === "failed" && turn.error) {
       const errMsg = typeof turn.error === "string" ? turn.error : (turn.error.shortError || turn.error.message || "执行失败");
@@ -4840,11 +4881,20 @@ function renderChatStream({ forceDom = false } = {}) {
     parts.push(renderOptimisticBubbleHtml(entry));
   }
 
+  stream.__traceGroups = groups;
   const nextHtml = parts.join("");
   const nextKey = `${t.id}::${nextHtml}`;
   if (forceDom || state.lastRenderedStreamKey !== nextKey) {
     reconcileStreamBlocks(stream, t.id, parts, { forceDom });
     state.lastRenderedStreamKey = nextKey;
+  }
+  // Hidden timelines cost no DOM work. A live update can change tool output
+  // without changing the summary, so refresh already expanded groups too.
+  if (stream.__openTraces?.size) {
+    for (const group of stream.__openTraces) {
+      if (!group.isConnected || !group.open) stream.__openTraces.delete(group);
+      else paintTraceGroup(group);
+    }
   }
   stopMobiusLoaderLoop();
   renderLiveTurn();
@@ -4992,8 +5042,7 @@ function renderLiveTurn() {
       state.lastLiveMdHtml = "";
       state.lastLiveMediaHtml = "";
     }
-    const progress = state.streamingItemPhase === "commentary" ? '<span class="progress-label">进度更新</span>' : "";
-    const wrappedMd = liveRenderedMd ? `${progress}<div class="msg-agent-body">${liveRenderedMd}</div>` : "";
+    const wrappedMd = liveRenderedMd ? `<div class="msg-agent-body">${liveRenderedMd}</div>` : "";
     if (wrappedMd !== state.lastLiveMdHtml) {
       mdSlot.innerHTML = wrappedMd;
       state.lastLiveMdHtml = wrappedMd;
@@ -5745,6 +5794,11 @@ function releaseDraft(draft) {
 
 function selectView(threadId) {
   tracePages.clear();
+  const traceStream = $("chatStream");
+  if (traceStream) {
+    traceStream.__traceGroups = null;
+    traceStream.__openTraces?.clear();
+  }
   chatHistory = createHistory();
   updateHistoryControl();
   viewVersion++;
@@ -8444,7 +8498,7 @@ function bindSseEvents(listen) {
           }
         }
         const desc = it.type === "commandExecution"
-          ? `执行命令 · ${summarizeCommand(it.command)}`
+          ? `运行命令 · ${summarizeCommand(it.command)}`
           : it.type === "agentMessage" ? "Codex 回复中…"
           : (it.type === "reasoning" ? "Codex 思考中…" : "Codex 执行工具…");
         state.livePhaseByThread.set(tid, desc);
@@ -8505,7 +8559,11 @@ function bindSseEvents(listen) {
             state.retiringLiveText = true;
           }
         }
-        if (isActive) scheduleActiveThreadReload(420, { force: false });
+        if (isActive) {
+          const done = params?.item;
+          const preview = done?.media?.length || /^(?:imageGeneration|imageView)$/i.test(done?.type || "");
+          scheduleActiveThreadReload(preview ? 0 : 420, { force: false });
+        }
       } else if (method === "turn/completed") {
         untrackRunningThread(tid);
         clearLiveTrackingForThread(tid);
@@ -8588,7 +8646,9 @@ function bindSseEvents(listen) {
           state.retiringLiveThought = true;
         }
         renderLiveTurn();
-        scheduleActiveThreadReload(260, { force: false });
+        const visual = /(?:image|screenshot|预览|截图|图片|图像)/i.test(evt.update?.kind || "") ||
+          /(?:image|screenshot|预览|截图|图片|图像)/i.test(rawLabel);
+        scheduleActiveThreadReload(visual && /^(?:completed|done|success)$/i.test(evt.update?.status || "") ? 0 : 260, { force: false });
       }
       renderThreadList();
     } else if (evt.type === "tool_result") {
@@ -8623,7 +8683,17 @@ function bindSseEvents(listen) {
 /* 事件绑定 */
 function bindEvents() {
   $("chatStream")?.addEventListener("toggle", (e) => {
-    if (e.target.open && e.target.dataset.traceKey) void loadTracePage(e.target);
+    const group = e.target;
+    if (group.hasAttribute("data-local-trace")) {
+      const stream = e.currentTarget;
+      if (!stream.__openTraces) stream.__openTraces = new Set();
+      if (!group.open) return void stream.__openTraces.delete(group);
+      if (!group.isConnected) return;
+      stream.__openTraces.add(group);
+      paintTraceGroup(group);
+    } else if (group.open && group.dataset.traceKey) {
+      void loadTracePage(group);
+    }
   }, true);
   document.querySelector(".filter-bar")?.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-filter]");
@@ -8724,6 +8794,11 @@ function bindEvents() {
           showToast("代码已复制");
         })
         .catch(() => showToast("复制失败"));
+      return;
+    }
+    const moreActivity = e.target.closest("[data-more-activity]");
+    if (moreActivity) {
+      paintTraceGroup(moreActivity.closest("[data-local-trace]"), true);
       return;
     }
     const stepBtn = e.target.closest("[data-load-steps]");
@@ -8864,6 +8939,20 @@ function bindEvents() {
       }
     }
   };
+  // A single portrait can grow as it decodes. Follow only at the live
+  // edge, never while reading history or after switching conversations.
+  let pendingMediaFrame = 0;
+  $("chatScroll")?.addEventListener("load", (e) => {
+    if (!state.autoScroll || e.target.tagName !== "IMG" || !e.target.closest(".is-trace-surface:not(.is-grid)")) return;
+    if (pendingMediaFrame) return;
+    const view = viewVersion;
+    pendingMediaFrame = requestAnimationFrame(() => {
+      pendingMediaFrame = 0;
+      if (view !== viewVersion || !state.autoScroll) return;
+      const el = $("chatScroll");
+      if (el) el.scrollTop = el.scrollHeight;
+    });
+  }, true);
   $("chatStream")?.addEventListener("error", handleMediaLoadError, true);
   $("liveTurnBox")?.addEventListener("error", handleMediaLoadError, true);
 

@@ -12,7 +12,7 @@
 
 ### Improved
 
-- See the latest progress at a glance and expand earlier updates when needed. Final answers, questions and attachments stay separate.
+- Codex and Antigravity share the same expandable activity summaries. The latest message appears without a progress label or update count. Intermediate images appear below the summary as results arrive. Paired views use thumbnails, open larger previews on tap and preserve the originals for download. Long timelines load on demand. Final answers, questions and attachments stay separate.
 - Open the thread list faster and upload large files in chunks. HarmonyOS stays responsive while saving downloads and receiving shared files.
 
 ### Fixed
