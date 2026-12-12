@@ -46,6 +46,7 @@ sessions.set("agy-seed-session-1", {
 
 const pendingPerm = new Map();
 const activeCancelHandlers = new Map();
+const activeSteerablePrompts = new Map();
 let permCounter = 1;
 
 function send(obj) {
@@ -174,6 +175,9 @@ rl.on("line", async (line) => {
   }
 
   if (method === "session/cancel") {
+    if (process.env.MOCK_AGY_CANCEL_LOG) {
+      appendFileSync(process.env.MOCK_AGY_CANCEL_LOG, `${JSON.stringify({ sessionId: params.sessionId })}\n`);
+    }
     const handler = activeCancelHandlers.get(params.sessionId);
     if (handler) handler();
     return;
@@ -440,6 +444,87 @@ rl.on("line", async (line) => {
           // Intentionally hang on session/cancel to test force-release interrupt handling.
         });
       });
+      return;
+    }
+
+    if (text.includes("[STEERABLE_SLOW]")) {
+      send({
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-steer-1",
+            title: "执行耗时命令",
+            kind: "execute",
+            status: "in_progress",
+          },
+        },
+      });
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          activeCancelHandlers.delete(sessionId);
+          activeSteerablePrompts.delete(sessionId);
+          send({ id, result: { stopReason: "end_turn" } });
+          resolve();
+        }, 15_000);
+        timer.unref?.();
+        activeSteerablePrompts.set(sessionId, {
+          handoff(steeredId, steeredText) {
+            clearTimeout(timer);
+            activeSteerablePrompts.delete(sessionId);
+            // Match real agy acp v1.5.30: earlier prompt resolves quickly with end_turn while tool finishes.
+            setTimeout(() => {
+              send({ id, result: { stopReason: "end_turn" } });
+              resolve();
+            }, 15);
+            const finishTimer = setTimeout(() => {
+              activeCancelHandlers.delete(sessionId);
+              send({
+                method: "session/update",
+                params: {
+                  sessionId,
+                  update: {
+                    sessionUpdate: "tool_call_update",
+                    toolCallId: "tc-steer-1",
+                    status: "completed",
+                  },
+                },
+              });
+              send({
+                method: "session/update",
+                params: {
+                  sessionId,
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: `实时引导已完成: ${steeredText}` },
+                  },
+                },
+              });
+              send({ id: steeredId, result: { stopReason: "end_turn" } });
+            }, 65);
+            finishTimer.unref?.();
+            activeCancelHandlers.set(sessionId, () => {
+              clearTimeout(finishTimer);
+              activeCancelHandlers.delete(sessionId);
+              send({ id: steeredId, result: { stopReason: "cancelled" } });
+            });
+          },
+        });
+        activeCancelHandlers.set(sessionId, () => {
+          clearTimeout(timer);
+          activeCancelHandlers.delete(sessionId);
+          activeSteerablePrompts.delete(sessionId);
+          send({ id, result: { stopReason: "cancelled" } });
+          resolve();
+        });
+      });
+      return;
+    }
+
+    const activeSteerable = activeSteerablePrompts.get(sessionId);
+    if (activeSteerable) {
+      activeSteerable.handoff(id, text);
       return;
     }
 

@@ -1103,6 +1103,159 @@ export class AntigravityProvider {
     }
   }
 
+  #attachPromptLifecycle({
+    profile,
+    sessionKey,
+    rawId,
+    compositeId,
+    client,
+    activeEntry,
+    promptBlocks,
+    compactPlan = null,
+    autoRetryAuth401 = false,
+  }) {
+    const resolvedProfileId = profile.id;
+    const prepKey = `${resolvedProfileId}:${rawId}`;
+    const { turnId, startedAt } = activeEntry;
+    const isSuperseded = () => Boolean(activeEntry.handedOff || this.#activePrompts.get(sessionKey) !== activeEntry);
+
+    const finalizePrompt = ({ status, stopReason = "", error = null }) => {
+      if (activeEntry.settled) return;
+      activeEntry.settled = true;
+      if (isSuperseded()) return;
+      this.#activePrompts.delete(sessionKey);
+      if (activeEntry?.clientKey && this.#clientLastUsedAt.has(activeEntry.clientKey)) {
+        this.#clientLastUsedAt.set(activeEntry.clientKey, Date.now());
+      }
+      if (this.#pendingAuthRecycleKeys.size > 0 && this.#activePrompts.size === 0 && this.#preparingSessions.size === 0) {
+        void this.#checkAndRecycleStaleClients();
+      }
+      if (this.#activePrompts.has(sessionKey)) return;
+      this.#recordEndedPrompt(profile, rawId, { interrupted: status === "interrupted" });
+      this.#onEvent({
+        type: "turn_completed",
+        provider: "antigravity",
+        profileId: resolvedProfileId,
+        rawId,
+        threadId: compositeId,
+        turnId,
+        status,
+        ...(stopReason ? { stopReason } : {}),
+        lastAgentMessage: activeEntry.lastText,
+        error,
+      });
+      if (status === "completed") {
+        const hasReplyText = Boolean(String(activeEntry.lastText || "").trim());
+        if (!hasReplyText && activeEntry.pendingAskQuestions?.questions?.length) {
+          this.#emitAskQuestionRequest(resolvedProfileId, rawId, {
+            turnId,
+            itemId: activeEntry.pendingAskQuestions.itemId,
+            questions: activeEntry.pendingAskQuestions.questions,
+          });
+        } else if (!hasReplyText || activeEntry.sawAskQuestion || activeEntry.pendingAskQuestions?.questions?.length) {
+          void readAntigravityThreadHistory(profile.home, rawId, {
+            detail: "full",
+            limit: 4,
+            isThreadLive: false,
+          }).then((hist) => {
+            const pendingAsk = extractPendingAskQuestionFromTurns(hist?.thread?.turns);
+            if (pendingAsk) this.#emitAskQuestionRequest(resolvedProfileId, rawId, pendingAsk);
+          }).catch(() => {});
+        }
+      }
+    };
+
+    const retryAuth401Cfg = normalizeAutoRetryAuth401Config(autoRetryAuth401);
+    const runPrompt = async () => {
+      if (compactPlan) {
+        try {
+          await client.sendPrompt(rawId, [{ type: "text", text: "/compact" }]);
+        } catch (error) {
+          if (activeEntry.interrupted || error?.aborted) throw error;
+          // A failed compaction must not swallow the user's message; send it anyway.
+        } finally {
+          if (!activeEntry.interrupted) {
+            this.#autoCompactedAt.set(prepKey, Date.now());
+          }
+          activeEntry.compacting = false;
+          activeEntry.lastText = "";
+          activeEntry.lastThought = "";
+          activeEntry.phase = "Antigravity 执行中";
+          activeEntry.updatedAt = Math.floor(Date.now() / 1000);
+        }
+        if (activeEntry.interrupted) return { stopReason: "cancelled" };
+      }
+      const primaryRes = await client.sendPrompt(rawId, promptBlocks);
+      if (isSuperseded()) return primaryRes;
+      const primaryStopReason = String(primaryRes?.stopReason || "end_turn");
+      if (!activeEntry.interrupted && primaryStopReason !== "cancelled" && retryAuth401Cfg.enabled) {
+        const tailErr = await readAntigravityTailError(profile.home, rawId);
+        if (isSuperseded()) return primaryRes;
+        if (
+          tailErr?.message
+          && (!tailErr.createdAtSec || tailErr.createdAtSec >= startedAt - 2)
+          && isTransientAntigravityAuth401Error(tailErr)
+          && this.#canAutoRetryAuth401(prepKey)
+        ) {
+          this.#autoRetriedAuth401At.set(prepKey, Date.now());
+          activeEntry.phase = "检测到瞬时 401 鉴权失效，正在自动续发继续…";
+          activeEntry.detail = "";
+          activeEntry.lastText = "";
+          activeEntry.lastThought = "";
+          activeEntry.updatedAt = Math.floor(Date.now() / 1000);
+          activeEntry.seq = (activeEntry.seq || 0) + 1;
+
+          const waitDeadline = Date.now() + retryAuth401Cfg.delayMs;
+          while (Date.now() < waitDeadline) {
+            if (isSuperseded()) return primaryRes;
+            if (activeEntry.interrupted) return { stopReason: "cancelled" };
+            const remaining = waitDeadline - Date.now();
+            await new Promise((r) => setTimeout(r, Math.min(100, Math.max(1, remaining))));
+          }
+          if (isSuperseded()) return primaryRes;
+          if (activeEntry.interrupted) return { stopReason: "cancelled" };
+
+          return client.sendPrompt(rawId, [{ type: "text", text: "继续" }]);
+        }
+      }
+      return primaryRes;
+    };
+
+    const promptPromise = runPrompt().then(async (res) => {
+      if (isSuperseded()) return res;
+      const stopReason = String(res?.stopReason || "end_turn");
+      if (activeEntry.interrupted || stopReason === "cancelled") {
+        finalizePrompt({ status: "interrupted", stopReason, error: null });
+        return res;
+      }
+      const tailErr = await readAntigravityTailError(profile.home, rawId);
+      if (isSuperseded()) return res;
+      if (tailErr?.message && (!tailErr.createdAtSec || tailErr.createdAtSec >= startedAt - 2)) {
+        finalizePrompt({
+          status: "failed",
+          stopReason: "error",
+          error: {
+            message: tailErr.message,
+            ...(tailErr.shortError ? { shortError: tailErr.shortError } : {}),
+            ...(tailErr.detail ? { detail: tailErr.detail } : {}),
+          },
+        });
+        return res;
+      }
+      finalizePrompt({ status: "completed", stopReason, error: null });
+      return res;
+    }).catch((error) => {
+      if (isSuperseded()) return;
+      const status = activeEntry.interrupted || error?.aborted ? "interrupted" : "failed";
+      finalizePrompt({
+        status,
+        error: status === "interrupted" ? null : { message: error?.message || "Antigravity 执行失败" },
+      });
+    });
+    // Prevent unhandled rejection; completion events notify subscribers.
+    promptPromise.catch(() => {});
+  }
+
   async #sendPrompt(profile, sessionKey, {
     rawId,
     cwd = "",
@@ -1112,6 +1265,7 @@ export class AntigravityProvider {
     effort = "",
     permissionMode = "workspace",
     steer = false,
+    expectedTurnId = "",
     allowInterruptOnSteerFallback = true,
     autoCompact = null,
     autoRetryAuth401 = false,
@@ -1120,6 +1274,72 @@ export class AntigravityProvider {
       throw Object.assign(new Error("Antigravity 提供方已关闭"), { status: 409 });
     }
     const resolvedProfileId = profile.id;
+    const existingActive = this.#activePrompts.get(sessionKey);
+    if (steer && expectedTurnId && existingActive?.turnId && existingActive.turnId !== expectedTurnId) {
+      throw Object.assign(new Error("任务已切换，请核对后再追加"), {
+        status: 409,
+        code: "turn_changed",
+      });
+    }
+    if (steer && existingActive && !existingActive.compacting) {
+      const activeClient = existingActive.clientKey ? this.#clients.get(existingActive.clientKey) : null;
+      if (activeClient?.isConnected) {
+        this.#recentlyEndedPrompts.delete(`${resolvedProfileId}:${rawId}`);
+        const sigPrefix = `${resolvedProfileId}:${rawId}:`;
+        for (const [sigKey, entry] of this.#resolvedAskSignatures.entries()) {
+          if (sigKey.startsWith(sigPrefix) && entry?.skipped === true) {
+            this.#resolvedAskSignatures.delete(sigKey);
+          }
+        }
+        const indexed = readAntigravityIndexedThreadById(profile.home, rawId, {
+          profileType: profile.profileType || profile.id,
+        }) || this.#knownSessions.get(`${resolvedProfileId}:${rawId}`);
+        const candidateCwd = cwd || indexed?.cwd || os.homedir();
+        const resolvedCwd = candidateCwd && existsSync(candidateCwd) ? candidateCwd : os.homedir();
+        const steeredAt = Math.floor(Date.now() / 1000);
+        const turnId = existingActive.turnId;
+        const compositeId = formatCompositeThreadId("antigravity", resolvedProfileId, rawId);
+        const promptBlocks = buildAcpPromptBlocks(text, images);
+        const nextEntry = {
+          rawId,
+          profileId: resolvedProfileId,
+          clientKey: existingActive.clientKey,
+          turnId,
+          startedAt: steeredAt,
+          updatedAt: steeredAt,
+          userText: String(text || ""),
+          lastText: "",
+          lastThought: "",
+          phase: existingActive.phase || "Antigravity 执行中",
+          detail: existingActive.detail || "",
+          compacting: false,
+          toolTitles: existingActive.toolTitles instanceof Map ? existingActive.toolTitles : new Map(),
+          ...(Array.isArray(existingActive.planEntries) ? { planEntries: existingActive.planEntries } : {}),
+          seq: (existingActive.seq || 0) + 1,
+          interrupted: false,
+          settled: false,
+          handedOff: false,
+        };
+        existingActive.handedOff = true;
+        this.#activePrompts.set(sessionKey, nextEntry);
+        this.#attachPromptLifecycle({
+          profile,
+          sessionKey,
+          rawId,
+          compositeId,
+          client: activeClient,
+          activeEntry: nextEntry,
+          promptBlocks,
+          compactPlan: null,
+          autoRetryAuth401,
+        });
+        return {
+          turn: { id: turnId, status: "inProgress", startedAt: existingActive.startedAt },
+          thread: this.#normalizeThread(profile, indexed || { id: rawId, cwd: resolvedCwd }),
+          steered: true,
+        };
+      }
+    }
     if (steer && allowInterruptOnSteerFallback && this.#activePrompts.has(sessionKey)) {
       await this.interrupt({
         profileId: resolvedProfileId,
@@ -1201,6 +1421,7 @@ export class AntigravityProvider {
       seq: 0,
       interrupted: false,
       settled: false,
+      handedOff: false,
     };
     this.#activePrompts.set(sessionKey, activeEntry);
     const compositeId = formatCompositeThreadId("antigravity", resolvedProfileId, rawId);
@@ -1225,135 +1446,18 @@ export class AntigravityProvider {
       },
     });
 
-    const finalizePrompt = ({ status, stopReason = "", error = null }) => {
-      if (activeEntry.settled) return;
-      activeEntry.settled = true;
-      if (this.#activePrompts.get(sessionKey) === activeEntry) {
-        this.#activePrompts.delete(sessionKey);
-      }
-      if (activeEntry?.clientKey && this.#clientLastUsedAt.has(activeEntry.clientKey)) {
-        this.#clientLastUsedAt.set(activeEntry.clientKey, Date.now());
-      }
-      if (this.#pendingAuthRecycleKeys.size > 0 && this.#activePrompts.size === 0 && this.#preparingSessions.size === 0) {
-        void this.#checkAndRecycleStaleClients();
-      }
-      if (this.#activePrompts.has(sessionKey)) return;
-      this.#recordEndedPrompt(profile, rawId, { interrupted: status === "interrupted" });
-      this.#onEvent({
-        type: "turn_completed",
-        provider: "antigravity",
-        profileId: resolvedProfileId,
-        rawId,
-        threadId: compositeId,
-        turnId,
-        status,
-        ...(stopReason ? { stopReason } : {}),
-        lastAgentMessage: activeEntry.lastText,
-        error,
-      });
-      if (status === "completed") {
-        const hasReplyText = Boolean(String(activeEntry.lastText || "").trim());
-        if (!hasReplyText && activeEntry.pendingAskQuestions?.questions?.length) {
-          this.#emitAskQuestionRequest(resolvedProfileId, rawId, {
-            turnId,
-            itemId: activeEntry.pendingAskQuestions.itemId,
-            questions: activeEntry.pendingAskQuestions.questions,
-          });
-        } else if (!hasReplyText || activeEntry.sawAskQuestion || activeEntry.pendingAskQuestions?.questions?.length) {
-          void readAntigravityThreadHistory(profile.home, rawId, {
-            detail: "full",
-            limit: 4,
-            isThreadLive: false,
-          }).then((hist) => {
-            const pendingAsk = extractPendingAskQuestionFromTurns(hist?.thread?.turns);
-            if (pendingAsk) this.#emitAskQuestionRequest(resolvedProfileId, rawId, pendingAsk);
-          }).catch(() => {});
-        }
-      }
-    };
-
     const promptBlocks = buildAcpPromptBlocks(text, images);
-    const retryAuth401Cfg = normalizeAutoRetryAuth401Config(autoRetryAuth401);
-    const runPrompt = async () => {
-      if (compactPlan) {
-        try {
-          await client.sendPrompt(rawId, [{ type: "text", text: "/compact" }]);
-        } catch (error) {
-          if (activeEntry.interrupted || error?.aborted) throw error;
-          // A failed compaction must not swallow the user's message; send it anyway.
-        } finally {
-          if (!activeEntry.interrupted) {
-            this.#autoCompactedAt.set(prepKey, Date.now());
-          }
-          activeEntry.compacting = false;
-          activeEntry.lastText = "";
-          activeEntry.lastThought = "";
-          activeEntry.phase = "Antigravity 执行中";
-          activeEntry.updatedAt = Math.floor(Date.now() / 1000);
-        }
-        if (activeEntry.interrupted) return { stopReason: "cancelled" };
-      }
-      const primaryRes = await client.sendPrompt(rawId, promptBlocks);
-      const primaryStopReason = String(primaryRes?.stopReason || "end_turn");
-      if (!activeEntry.interrupted && primaryStopReason !== "cancelled" && retryAuth401Cfg.enabled) {
-        const tailErr = await readAntigravityTailError(profile.home, rawId);
-        if (
-          tailErr?.message
-          && (!tailErr.createdAtSec || tailErr.createdAtSec >= startedAt - 2)
-          && isTransientAntigravityAuth401Error(tailErr)
-          && this.#canAutoRetryAuth401(prepKey)
-        ) {
-          this.#autoRetriedAuth401At.set(prepKey, Date.now());
-          activeEntry.phase = "检测到瞬时 401 鉴权失效，正在自动续发继续…";
-          activeEntry.detail = "";
-          activeEntry.lastText = "";
-          activeEntry.lastThought = "";
-          activeEntry.updatedAt = Math.floor(Date.now() / 1000);
-          activeEntry.seq = (activeEntry.seq || 0) + 1;
-
-          const waitDeadline = Date.now() + retryAuth401Cfg.delayMs;
-          while (Date.now() < waitDeadline) {
-            if (activeEntry.interrupted) return { stopReason: "cancelled" };
-            const remaining = waitDeadline - Date.now();
-            await new Promise((r) => setTimeout(r, Math.min(100, Math.max(1, remaining))));
-          }
-          if (activeEntry.interrupted) return { stopReason: "cancelled" };
-
-          return client.sendPrompt(rawId, [{ type: "text", text: "继续" }]);
-        }
-      }
-      return primaryRes;
-    };
-    const promptPromise = runPrompt().then(async (res) => {
-      const stopReason = String(res?.stopReason || "end_turn");
-      if (activeEntry.interrupted || stopReason === "cancelled") {
-        finalizePrompt({ status: "interrupted", stopReason, error: null });
-        return res;
-      }
-      const tailErr = await readAntigravityTailError(profile.home, rawId);
-      if (tailErr?.message && (!tailErr.createdAtSec || tailErr.createdAtSec >= startedAt - 2)) {
-        finalizePrompt({
-          status: "failed",
-          stopReason: "error",
-          error: {
-            message: tailErr.message,
-            ...(tailErr.shortError ? { shortError: tailErr.shortError } : {}),
-            ...(tailErr.detail ? { detail: tailErr.detail } : {}),
-          },
-        });
-        return res;
-      }
-      finalizePrompt({ status: "completed", stopReason, error: null });
-      return res;
-    }).catch((error) => {
-      const status = activeEntry.interrupted || error?.aborted ? "interrupted" : "failed";
-      finalizePrompt({
-        status,
-        error: status === "interrupted" ? null : { message: error?.message || "Antigravity 执行失败" },
-      });
+    this.#attachPromptLifecycle({
+      profile,
+      sessionKey,
+      rawId,
+      compositeId,
+      client,
+      activeEntry,
+      promptBlocks,
+      compactPlan,
+      autoRetryAuth401,
     });
-    // Prevent unhandled rejection; completion events notify subscribers.
-    promptPromise.catch(() => {});
 
     return {
       turn: { id: turnId, status: "inProgress", startedAt },

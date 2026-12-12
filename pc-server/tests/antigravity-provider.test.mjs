@@ -3882,3 +3882,168 @@ test("AntigravityAcpClient refreshes idle prompt timeout on session/update and e
     (err) => err?.code === "turn_timeout" && err?.timeoutKind === "max" && /超过上限/.test(err.message),
   );
 });
+
+test("AntigravityProvider supports non-interrupting concurrent session/prompt steer handoff", async (t) => {
+  const root = await mkdtemp(resolve(os.tmpdir(), "ac-agy-native-steer-"));
+  const desktopDir = resolve(root, "agy-desktop");
+  const cancelLog = resolve(root, "cancels.jsonl");
+  await mkdir(desktopDir, { recursive: true });
+  const events = [];
+  const provider = new AntigravityProvider({
+    env: {
+      ...process.env,
+      HOME: root,
+      USERPROFILE: root,
+      AGY_BIN: MOCK_AGY_BIN,
+      MOCK_AGY_CANCEL_LOG: cancelLog,
+      AGENT_CONTROL_AGY_APP_DATA_DIRS: JSON.stringify([
+        { id: "desktop", label: "Antigravity", home: desktopDir, profileType: "desktop" },
+      ]),
+    },
+    onEvent: (ev) => events.push(ev),
+  });
+  t.after(async () => {
+    await provider.close().catch(() => {});
+    await rm(root, { recursive: true, force: true, maxRetries: 6 });
+  });
+
+  const { thread } = await provider.startThread({ profileId: "desktop", cwd: root });
+  const rawId = thread.rawId;
+
+  const first = await provider.sendTurn({
+    profileId: "desktop",
+    rawId,
+    cwd: root,
+    text: "[STEERABLE_SLOW]",
+  });
+  await waitFor(() => events.some((ev) => ev.type === "acp_tool_update" && ev.update?.toolCallId === "tc-steer-1"));
+
+  // Non-steer concurrent prompt must still reject with thread_busy.
+  await assert.rejects(
+    provider.sendTurn({ profileId: "desktop", rawId, cwd: root, text: "普通并发请求", steer: false }),
+    { code: "thread_busy", status: 409 },
+  );
+
+  // Mismatched expectedTurnId must reject with turn_changed.
+  await assert.rejects(
+    provider.sendTurn({
+      profileId: "desktop",
+      rawId,
+      cwd: root,
+      text: "错误回合号引导",
+      steer: true,
+      expectedTurnId: "wrong-turn-id",
+      allowInterruptOnSteerFallback: false,
+    }),
+    { code: "turn_changed", status: 409 },
+  );
+
+  const steered = await provider.sendTurn({
+    profileId: "desktop",
+    rawId,
+    cwd: root,
+    text: "实时引导改为直接验收",
+    steer: true,
+    expectedTurnId: first.turn.id,
+    allowInterruptOnSteerFallback: false,
+  });
+  assert.equal(steered.steered, true);
+  assert.equal(steered.turn.id, first.turn.id);
+
+  // Wait ~35ms (after prompt #1 resolves early at 15ms, before steered prompt finishes at 65ms)
+  // and verify the turn stays live without premature turn_completed.
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal((await provider.getActivity("desktop", rawId)).live, true);
+  assert.equal(events.filter((ev) => ev.type === "turn_completed").length, 0);
+
+  await waitFor(() => events.some((ev) => ev.type === "turn_completed"), 5_000);
+  const completedEvents = events.filter((ev) => ev.type === "turn_completed");
+  assert.equal(completedEvents.length, 1);
+  assert.equal(completedEvents[0].status, "completed");
+  assert.equal(completedEvents[0].turnId, first.turn.id);
+  assert.match(completedEvents[0].lastAgentMessage || "", /实时引导已完成: 实时引导改为直接验收/);
+
+  // Inherited toolTitles must still resolve the title on tool_call_update after handoff.
+  const toolDone = events.find((ev) => ev.type === "acp_tool_update" && ev.update?.toolCallId === "tc-steer-1" && ev.update?.status === "completed");
+  assert.equal(toolDone?.update?.title, "执行耗时命令");
+
+  // Native steer must NEVER call session/cancel.
+  const cancels = await readFile(cancelLog, "utf8").catch(() => "");
+  assert.equal(cancels.trim(), "");
+  assert.equal((await provider.getActivity("desktop", rawId)).live, false);
+});
+
+test("ProviderHub routes mobile steer and queued steer for Antigravity natively without thread_busy", async (t) => {
+  const root = await mkdtemp(resolve(os.tmpdir(), "ac-agy-hub-steer-"));
+  const desktopDir = resolve(root, "agy-desktop");
+  const dataDir = resolve(root, "control-data");
+  await mkdir(desktopDir, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+
+  const hubEvents = [];
+  const agy = new AntigravityProvider({
+    env: {
+      ...process.env,
+      HOME: root,
+      USERPROFILE: root,
+      AGY_BIN: MOCK_AGY_BIN,
+      AGENT_CONTROL_AGY_APP_DATA_DIRS: JSON.stringify([
+        { id: "desktop", label: "Antigravity", home: desktopDir, profileType: "desktop" },
+      ]),
+    },
+  });
+  const hub = new ProviderHub({
+    dataDir,
+    providers: [agy],
+  });
+  await hub.init();
+  hub.subscribe((type, data) => hubEvents.push({ type, data }));
+  t.after(async () => {
+    await hub.close().catch(() => {});
+    await rm(root, { recursive: true, force: true, maxRetries: 6 });
+  });
+
+  const started = await hub.startThread({
+    provider: "antigravity",
+    profileId: "desktop",
+    cwd: root,
+    text: "[STEERABLE_SLOW]",
+  });
+  const tid = started.thread.id;
+  const firstTurnId = started.turn.id;
+
+  // 1) Direct mobile steer (allowInterruptOnSteerFallback: false) must succeed natively.
+  const steered = await hub.sendTurn({
+    threadId: tid,
+    cwd: root,
+    text: "手机端直接引导",
+    steer: true,
+    expectedTurnId: firstTurnId,
+    allowInterruptOnSteerFallback: false,
+  });
+  assert.equal(steered.steered, true);
+  assert.equal(steered.turn.id, firstTurnId);
+
+  await waitFor(() => hubEvents.some((e) => e.type === "provider_event" && e.data?.type === "turn_completed" && e.data?.threadId === tid && e.data?.turnId === firstTurnId), 5_000);
+  const done1 = hubEvents.filter((e) => e.type === "provider_event" && e.data?.type === "turn_completed" && e.data?.threadId === tid && e.data?.turnId === firstTurnId);
+  assert.equal(done1.length, 1);
+  assert.match(done1[0].data?.lastAgentMessage || "", /手机端直接引导/);
+
+  // 2) Queued turn steer via hub.steerQueuedTurn must also succeed natively on Antigravity.
+  const second = await hub.sendTurn({
+    threadId: tid,
+    cwd: root,
+    text: "[STEERABLE_SLOW]",
+  });
+  const secondTurnId = second.turn.id;
+  const queued = await hub.queueTurn({ threadId: tid, text: "队列插队实时引导" });
+  const steerQueued = await hub.steerQueuedTurn(tid, queued.entry.id, { expectedTurnId: secondTurnId });
+  assert.equal(steerQueued.steered, true);
+  assert.equal(steerQueued.result?.steered, true);
+  assert.equal(steerQueued.items.length, 0);
+
+  await waitFor(() => hubEvents.some((e) => e.type === "provider_event" && e.data?.type === "turn_completed" && e.data?.threadId === tid && e.data?.turnId === secondTurnId), 5_000);
+  const done2 = hubEvents.filter((e) => e.type === "provider_event" && e.data?.type === "turn_completed" && e.data?.threadId === tid && e.data?.turnId === secondTurnId);
+  assert.equal(done2.length, 1);
+  assert.match(done2[0].data?.lastAgentMessage || "", /队列插队实时引导/);
+});

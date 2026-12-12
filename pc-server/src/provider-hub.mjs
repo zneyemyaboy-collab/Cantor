@@ -4689,7 +4689,7 @@ export class ProviderHub {
         || this.#isCompleted(threadId, expectedTurnId))) {
       throw Object.assign(new Error("任务已切换，请核对后再追加"), { status: 409, code: "turn_changed" });
     }
-    if (steer && !allowInterruptOnSteerFallback && target && parsed.provider !== "codex") {
+    if (steer && !allowInterruptOnSteerFallback && target && parsed.provider !== "codex" && parsed.provider !== "antigravity") {
       throw Object.assign(new Error("任务正在运行，请排队等待"), { status: 409, code: "thread_busy" });
     }
     const savedPrefs = this.#metaStore.get(threadId);

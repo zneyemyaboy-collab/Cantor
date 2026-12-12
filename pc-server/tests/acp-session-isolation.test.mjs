@@ -33,7 +33,7 @@ test("Antigravity activity, input and cancellation are scoped to the selected pr
   const pending = await provider.sendTurn(args);
   assert.equal((await provider.getActivity("desktop", rawId)).live, true);
   assert.equal((await provider.getActivity("work", rawId)).live, false);
-  await assert.rejects(provider.sendTurn({ ...args, steer: true, allowInterruptOnSteerFallback: false }), { code: "thread_busy" });
+  await assert.rejects(provider.sendTurn({ ...args, steer: false }), { code: "thread_busy" });
   await provider.sendTurn({ ...args, profileId: "work" });
   await provider.interrupt({ rawId, profileId: "work" });
   assert.equal((await provider.getActivity("work", rawId)).live, false);
