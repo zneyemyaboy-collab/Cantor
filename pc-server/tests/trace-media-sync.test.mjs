@@ -313,4 +313,7 @@ test("mobile.js Claude trace media rendering surfaces unique thinking images/vid
   assert.match(css, /\.cc-thought-media\s*\{/);
   assert.match(css, /\.media-stack\.is-trace-surface/);
   assert.match(css, /\.media-stack\.is-trace-inline/);
+  assert.doesNotMatch(css, /\.media-stack\.is-trace-surface:not\(\.is-grid\)[\s\S]*?aspect-ratio:\s*auto\s+3\s*\/\s*2/);
+  assert.match(css, /\.media-card\.is-trace-card\.is-image:not\(\.is-compact\)\s*\{[^}]*border:\s*none;/);
+  assert.match(css, /\.media-card\.is-trace-card\.is-image:not\(\.is-compact\)\s+\.media-img\s*\{[^}]*border-radius:\s*12px;/);
 });

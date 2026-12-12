@@ -3897,9 +3897,17 @@ function renderClaudeStepRowHtml(tr, { inTimeline = false, rowKey = "" } = {}) {
   `;
 }
 
+function isDeferredThoughtsOnly(deferred) {
+  const dc = deferred?.counts && typeof deferred.counts === "object" ? deferred.counts : null;
+  if (!dc) return false;
+  const actionTotal = (Number(dc.read) || 0) + (Number(dc.search) || 0) + (Number(dc.edit) || 0)
+    + (Number(dc.bash) || 0) + (Number(dc.plan) || 0) + (Number(dc.image) || 0) + (Number(dc.tool) || 0);
+  return actionTotal === 0 && (Number(dc.thinking) || 0) > 0;
+}
+
 function buildClaudeTraceSummary(traces) {
   const list = Array.isArray(traces) ? traces : [];
-  const stepItems = list.filter((x) => x.kind !== "thinking" && x.kind !== "update");
+  const stepItems = list.filter((x) => x.kind !== "thinking" && x.kind !== "update" && !(x.deferred && isDeferredThoughtsOnly(x.deferred)));
   const uniqueMedia = collectUniqueTraceVisualMedia(list);
   let mediaImgCount = 0;
   let mediaVidCount = 0;
@@ -3915,9 +3923,18 @@ function buildClaudeTraceSummary(traces) {
   }
   const counts = { read: 0, search: 0, edit: 0, bash: 0, plan: 0, image: 0, tool: 0 };
   for (const s of stepItems) {
-    if (s.deferred) counts.bash += Number(s.deferred.count) || 0;
-    else if (s.kind in counts) counts[s.kind] += 1;
-    else counts.tool += 1;
+    if (s.deferred) {
+      const dc = s.deferred.counts && typeof s.deferred.counts === "object" ? s.deferred.counts : null;
+      if (dc) {
+        for (const k of Object.keys(counts)) counts[k] += Number(dc[k]) || 0;
+      } else {
+        counts.bash += Number(s.deferred.count) || 0;
+      }
+    } else if (s.kind in counts) {
+      counts[s.kind] += 1;
+    } else {
+      counts.tool += 1;
+    }
   }
   const actionCount = Object.values(counts).reduce((sum, n) => sum + n, 0);
   const clauses = [];
@@ -3938,6 +3955,24 @@ function buildClaudeTraceSummary(traces) {
   return [...clauses, ...results].join("，");
 }
 
+function renderClaudeTimelineEntryHtml(tr, { index, rowKey, groupLength = 2 }) {
+  if (tr.kind === "thinking" || tr.kind === "update") {
+    const text = tr.kind === "update" ? tr.html : `<div class="cc-tl-thought-body">${escapeHtml(tr.detail)}</div>`;
+    if (tr.kind === "thinking" && groupLength > 1 && tr.detail && (tr.detail.length > 96 || tr.detail.includes("\n"))) {
+      return `<div class="cc-tl-node is-step">
+        <div class="cc-tl-rail" aria-hidden="true"><span class="cc-tl-dot"></span></div>
+        <div class="cc-tl-content"><details class="cc-step-item" data-progress-key="thought-${escapeHtml(String(rowKey || index))}">
+          <summary><span class="cc-step-verb">思考摘要</span>${renderClaudeChevronSvg()}</summary>
+          ${text}</details></div></div>`;
+    }
+    if (!tr.detail && !tr.html) return "";
+    return `<div class="cc-tl-node is-thought">
+      <div class="cc-tl-rail" aria-hidden="true"><span class="cc-tl-dot"></span></div>
+      <div class="cc-tl-content">${text}</div></div>`;
+  }
+  return renderClaudeStepRowHtml(tr, { inTimeline: true, rowKey });
+}
+
 // Lazy trace pages are scoped to a single visit. Changing A → B → A must
 // invalidate old promises even when both views have identical turn ids.
 const tracePages = new Map();
@@ -3948,13 +3983,15 @@ function renderDeferredCommands(item, turnId, embedded = false, progressKey = ""
   const data = `data-trace-key="${key}" data-turn-id="${escapeHtml(turnId)}" data-start="${Number(item.start)}" data-count="${count}"`;
   const slot = '<div class="cc-timeline" aria-live="polite"></div>';
   if (embedded) return `<div class="cc-command-page" ${data}>${slot}</div>`;
-  return `<details class="cc-trace-group" data-progress-key="${escapeHtml(progressKey)}" ${data}>
-    <summary><span class="cc-trace-summary-text">运行了 ${count} 条命令</span>${renderClaudeChevronSvg()}</summary>
+  const thoughtsOnly = isDeferredThoughtsOnly(item);
+  const label = buildClaudeTraceSummary([{ kind: thoughtsOnly ? "thinking" : "deferred", deferred: item }]);
+  return `<details class="${thoughtsOnly ? "cc-thinking" : "cc-trace-group"}" data-progress-key="${escapeHtml(progressKey)}" ${data}>
+    <summary><span class="cc-trace-summary-text">${escapeHtml(label)}</span>${renderClaudeChevronSvg()}</summary>
     ${slot}</details>`;
 }
 
 async function loadTracePage(group, more = false) {
-  const owner = group?.closest("details.cc-trace-group");
+  const owner = group?.closest("details.cc-trace-group, details.cc-thinking");
   if (!owner?.open) return;
   const view = viewVersion;
   const id = state.activeThreadId;
@@ -3971,7 +4008,11 @@ async function loadTracePage(group, more = false) {
   const paint = (message = "") => {
     if (!current()) return;
     const left = Number(count) - entry.rows.length;
-    const rows = entry.rows.map((row, index) => renderClaudeStepRowHtml(row, { inTimeline: true, rowKey: key + ":" + index })).join("");
+    const rows = entry.rows.map((row, index) => renderClaudeTimelineEntryHtml(row, {
+      index,
+      rowKey: key + ":" + index,
+      groupLength: Number(count) || entry.rows.length,
+    })).join("");
     const next = message || (left > 0 ? `继续查看（剩余 ${left} 步）` : "");
     const openRows = collectOpenDetailKeys(body);
     body.innerHTML = rows + (next ? `<button type="button" class="inline-retry-btn" data-load-steps
@@ -3990,7 +4031,7 @@ async function loadTracePage(group, more = false) {
       if (page.threadId !== id || page.turnId !== turnId || page.key !== key || page.offset !== offset ||
           page.count !== Number(count) || !Array.isArray(page.items) || !page.items.length ||
           page.items.length > 32 || offset + page.items.length > Number(count)) throw Error("执行记录已变化");
-      const rows = page.items.map(item => item?.type === "commandExecution" && buildTraceItem(item, id));
+      const rows = page.items.map(item => buildTraceItem(item, id));
       if (rows.some(row => !row)) throw Error("读取执行记录失败");
       entry.rows.push(...rows);
     }).finally(() => { entry.pending = null; });
@@ -4010,7 +4051,7 @@ function renderClaudeTraceGroupHtml(list, progressKey, groups) {
   if (list.length === 1 && list[0].deferred) return renderDeferredCommands(list[0].deferred, list[0].turnId, false, progressKey);
   const failed = list.some(tr => tr.isFail);
   const notes = list.some(tr => tr.kind === "update");
-  const thoughtsOnly = list.every(tr => tr.kind === "thinking");
+  const thoughtsOnly = list.every(tr => tr.kind === "thinking" || (tr.deferred && isDeferredThoughtsOnly(tr.deferred)));
   const label = buildClaudeTraceSummary(list);
   groups.set(progressKey, list);
   return `<details class="${thoughtsOnly ? "cc-thinking" : "cc-trace-group"}${notes ? " progress-log" : ""}" data-local-trace data-progress-key="${escapeHtml(progressKey)}">
@@ -4030,21 +4071,11 @@ function paintTraceGroup(group, more = false) {
   const visible = list.slice(0, limit);
   const nodesHtml = visible.map((tr, index) => {
     if (tr.deferred) return renderDeferredCommands(tr.deferred, tr.turnId, true);
-    if (tr.kind === "thinking" || tr.kind === "update") {
-      const text = tr.kind === "update" ? tr.html : `<div class="cc-tl-thought-body">${escapeHtml(tr.detail)}</div>`;
-      if (tr.kind === "thinking" && list.length > 1 && tr.detail && (tr.detail.length > 96 || tr.detail.includes("\n"))) {
-        return `<div class="cc-tl-node is-step">
-          <div class="cc-tl-rail" aria-hidden="true"><span class="cc-tl-dot"></span></div>
-          <div class="cc-tl-content"><details class="cc-step-item" data-progress-key="thought-${index}">
-            <summary><span class="cc-step-verb">思考摘要</span>${renderClaudeChevronSvg()}</summary>
-            ${text}</details></div></div>`;
-      }
-      if (!tr.detail && !tr.html) return "";
-      return `<div class="cc-tl-node is-thought">
-        <div class="cc-tl-rail" aria-hidden="true"><span class="cc-tl-dot"></span></div>
-        <div class="cc-tl-content">${text}</div></div>`;
-    }
-    return renderClaudeStepRowHtml(tr, { inTimeline: true, rowKey: "local-" + index });
+    return renderClaudeTimelineEntryHtml(tr, {
+      index,
+      rowKey: "local-" + index,
+      groupLength: list.length,
+    });
   }).join("");
   const left = list.length - visible.length;
   const end = left > 0 ? `<button type="button" class="inline-retry-btn" data-more-activity>继续查看（剩余 ${left} 项）</button>` : "";
@@ -4853,7 +4884,7 @@ function renderChatStream({ forceDom = false } = {}) {
         continue;
       }
       const trace = item.type === "mobileTrace"
-        ? { kind: "bash", status: "done", deferred: item, turnId: turn.id }
+        ? { kind: isDeferredThoughtsOnly(item) ? "thinking" : "deferred", status: "done", deferred: item, turnId: turn.id }
         : buildTraceItem(item, t.id);
       if (trace) {
         // Antigravity frequently starts the next operation with a reasoning
@@ -8646,9 +8677,10 @@ function bindSseEvents(listen) {
           state.retiringLiveThought = true;
         }
         renderLiveTurn();
-        const visual = /(?:image|screenshot|预览|截图|图片|图像)/i.test(evt.update?.kind || "") ||
-          /(?:image|screenshot|预览|截图|图片|图像)/i.test(rawLabel);
-        scheduleActiveThreadReload(visual && /^(?:completed|done|success)$/i.test(evt.update?.status || "") ? 0 : 260, { force: false });
+        const visual = /(?:image|video|screenshot|render|artifact|browser|预览|截图|图片|图像|视频|画面)/i.test(evt.update?.kind || "") ||
+          /(?:image|video|screenshot|render|artifact|browser|预览|截图|图片|图像|视频|画面)/i.test(rawLabel);
+        const visualDone = visual && /^(?:completed|done|success)$/i.test(evt.update?.status || "");
+        scheduleActiveThreadReload(visualDone ? 0 : 260, { force: visualDone });
       }
       renderThreadList();
     } else if (evt.type === "tool_result") {

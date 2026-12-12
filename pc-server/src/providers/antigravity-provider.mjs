@@ -997,6 +997,9 @@ export class AntigravityProvider {
         }
       }
     }
+    if (!cursor && !passive && !active && !preparing && !payload.live) {
+      this.#warmSessionIfClientReady(profile.id, rawId, normalized.cwd);
+    }
     return {
       thread: normalized,
       nextCursor,
@@ -1154,6 +1157,7 @@ export class AntigravityProvider {
 
     const prepKey = `${resolvedProfileId}:${rawId}`;
     this.#preparingSessions.add(prepKey);
+    const compactPlanPromise = this.#planAutoCompact(profile, rawId, text, autoCompact, { steer }).catch(() => null);
     try {
       await client.ensureSessionLoaded(rawId, { cwd: resolvedCwd });
       this.#sessionPermissionModes.set(`${resolvedProfileId}:${rawId}`, cleanPerm);
@@ -1176,7 +1180,7 @@ export class AntigravityProvider {
       this.#preparingSessions.delete(prepKey);
     }
 
-    const compactPlan = await this.#planAutoCompact(profile, rawId, text, autoCompact, { steer });
+    const compactPlan = await compactPlanPromise;
 
     const turnId = `agy-turn-${Date.now()}-${randomUUID().slice(0, 8)}`;
     const startedAt = Math.floor(Date.now() / 1000);
@@ -1361,6 +1365,20 @@ export class AntigravityProvider {
   #canAutoRetryAuth401(key) {
     const lastAt = this.#autoRetriedAuth401At.get(key) || 0;
     return (Date.now() - lastAt) >= AGY_AUTH_401_RETRY_COOLDOWN_MS;
+  }
+
+  #warmSessionIfClientReady(profileId, rawId, cwd = "") {
+    const cleanRawId = String(rawId || "").trim();
+    if (!cleanRawId || this.#closed) return;
+    const sessionKey = `${profileId}:${cleanRawId}`;
+    if (this.#activePrompts.has(sessionKey) || this.#preparingSessions.has(sessionKey)) return;
+    const trackedKey = this.#sessionClients.get(sessionKey) || "";
+    const tracked = trackedKey ? this.#clients.get(trackedKey) : null;
+    const client = (tracked?.isConnected ? tracked : null)
+      || this.#findProfileClient(profileId, { requireConnected: true });
+    if (!client || !client.isConnected || client.isSessionLoaded?.(cleanRawId)) return;
+    const resolvedCwd = cwd && existsSync(cwd) ? cwd : os.homedir();
+    void client.ensureSessionLoaded(cleanRawId, { cwd: resolvedCwd }).catch(() => {});
   }
 
   async #planAutoCompact(profile, rawId, text, autoCompact, { steer = false } = {}) {

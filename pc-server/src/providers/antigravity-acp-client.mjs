@@ -356,6 +356,8 @@ export class AntigravityAcpClient extends EventEmitter {
   #stderrTail = [];
   #replayingSessions = new Set();
   #loadedSessions = new Set();
+  #loadingSessions = new Map();
+  #sessionConfigCache = new Map();
   #initResult = null;
   #skipPermissions = false;
   #closed = false;
@@ -458,6 +460,8 @@ export class AntigravityAcpClient extends EventEmitter {
         this.#initResult = null;
       }
       this.#loadedSessions.clear();
+      this.#loadingSessions.clear();
+      this.#sessionConfigCache.clear();
       this.#replayingSessions.clear();
       this.#failAll(new Error(message));
       this.emit("exit", { code, signal, message });
@@ -683,16 +687,29 @@ export class AntigravityAcpClient extends EventEmitter {
     return result;
   }
 
+  isSessionLoaded(sessionId) {
+    return this.#loadedSessions.has(sessionId);
+  }
+
   async ensureSessionLoaded(sessionId, { cwd = os.homedir(), mcpServers = [] } = {}) {
     if (this.#loadedSessions.has(sessionId)) return null;
-    this.#replayingSessions.add(sessionId);
-    try {
-      const result = await this.request("session/load", { sessionId, cwd, mcpServers }, 60_000);
-      this.#loadedSessions.add(sessionId);
-      return result;
-    } finally {
-      this.#replayingSessions.delete(sessionId);
-    }
+    const inflight = this.#loadingSessions.get(sessionId);
+    if (inflight) return inflight;
+    const promise = (async () => {
+      this.#replayingSessions.add(sessionId);
+      try {
+        const result = await this.request("session/load", { sessionId, cwd, mcpServers }, 60_000);
+        this.#loadedSessions.add(sessionId);
+        return result;
+      } finally {
+        this.#replayingSessions.delete(sessionId);
+        if (this.#loadingSessions.get(sessionId) === promise) {
+          this.#loadingSessions.delete(sessionId);
+        }
+      }
+    })();
+    this.#loadingSessions.set(sessionId, promise);
+    return promise;
   }
 
   async configureSession(sessionId, {
@@ -700,43 +717,71 @@ export class AntigravityAcpClient extends EventEmitter {
     effort = "",
     permissionMode = "full",
   } = {}) {
+    const cached = this.#sessionConfigCache.get(sessionId) || { modeId: "", model: "", effort: "" };
     const modeId = antigravityModeId(permissionMode);
-    await this.request("session/set_mode", { sessionId, modeId }).catch(() => null);
+    if (modeId && cached.modeId !== modeId) {
+      let ok = true;
+      await this.request("session/set_mode", { sessionId, modeId }).catch(() => {
+        ok = false;
+        return null;
+      });
+      if (ok) cached.modeId = modeId;
+    }
     if (model) {
       const { baseModel, effort: derivedEffort } = splitAntigravityModelEffort(model, effort);
-      if (baseModel) {
+      if (baseModel && cached.model !== model) {
+        let modelOk = true;
         let modelResult = await this.request("session/set_config_option", {
           sessionId,
           configId: "model",
           value: baseModel,
           _meta: null,
-        }).catch(() => null);
-        if (!modelResult && baseModel !== model) {
+        }).catch(() => {
+          modelOk = false;
+          return null;
+        });
+        if ((!modelOk || !modelResult) && baseModel !== model) {
+          modelOk = true;
           await this.request("session/set_config_option", {
             sessionId,
             configId: "model",
             value: model,
             _meta: null,
-          }).catch(() => null);
+          }).catch(() => {
+            modelOk = false;
+            return null;
+          });
         }
+        if (modelOk) cached.model = model;
       }
       const targetEffort = effort || derivedEffort;
-      if (targetEffort) {
+      if (targetEffort && cached.effort !== targetEffort) {
+        let effortOk = true;
         await this.request("session/set_config_option", {
           sessionId,
           configId: "thought_level",
           value: targetEffort,
           _meta: null,
-        }).catch(() => null);
+        }).catch(() => {
+          effortOk = false;
+          return null;
+        });
+        if (effortOk) cached.effort = targetEffort;
       }
-    } else if (effort) {
+    } else if (effort && cached.effort !== effort) {
+      let effortOk = true;
       await this.request("session/set_config_option", {
         sessionId,
         configId: "thought_level",
         value: effort,
         _meta: null,
-      }).catch(() => null);
+      }).catch(() => {
+        effortOk = false;
+        return null;
+      });
+      if (effortOk) cached.effort = effort;
     }
+    this.#sessionConfigCache.set(sessionId, cached);
   }
 
   async sendPrompt(sessionId, promptBlocks, options = {}) {
@@ -762,6 +807,8 @@ export class AntigravityAcpClient extends EventEmitter {
     const cleanId = String(sessionId || "").trim();
     if (!cleanId) return 0;
     this.#loadedSessions.delete(cleanId);
+    this.#loadingSessions.delete(cleanId);
+    this.#sessionConfigCache.delete(cleanId);
     let abortedCount = 0;
     for (const [key, entry] of [...this.#pending.entries()]) {
       if (entry.method === "session/prompt" && entry.sessionId === cleanId) {
@@ -803,6 +850,8 @@ export class AntigravityAcpClient extends EventEmitter {
     this.#ready = null;
     this.#initResult = null;
     this.#loadedSessions.clear();
+    this.#loadingSessions.clear();
+    this.#sessionConfigCache.clear();
     this.#replayingSessions.clear();
     this.#failAll(new Error(`${this.#agentName} ACP 客户端已关闭`));
     if (proc && proc.exitCode === null) {
