@@ -26,6 +26,28 @@ const KEY_PROFILES = 'saved_profiles_v1';
 const KEY_ACTIVE_ID = 'active_profile_id_v1';
 const MAX_PROFILES = 8;
 
+// Direct pairing has one component after /connect. Relay pairing has
+// two. Only the instance id belongs in URLs for health and mobile pages.
+export function relayPrefix(raw: string): string {
+  const path = raw.split(/[?#]/)[0].replace(/^https?:\/\/[^/]+/i, '');
+  const pair = /^\/connect\/([A-Za-z0-9_-]{1,48})\/[^/]+\/?$/.exec(path);
+  if (pair !== null) {
+    return '/i/' + pair[1];
+  }
+  const page = /^\/i\/([A-Za-z0-9_-]{1,48})(?:\/.*)?$/.exec(path);
+  return page !== null ? '/i/' + page[1] : '';
+}
+
+export function profileBase(profile: ConnectionProfile): string {
+  return profile.origin + relayPrefix(profile.pairUrl);
+}
+
+export function matchesProfile(profile: ConnectionProfile, url: string): boolean {
+  const parsed = parseEndpointUrl(url);
+  return parsed.valid && profile.origin === parsed.origin &&
+    relayPrefix(profile.pairUrl) === relayPrefix(parsed.pairUrl);
+}
+
 export function parseEndpointUrl(rawInput: string): ParsedEndpoint {
   const trimmed = rawInput.trim();
   const emptyResult: ParsedEndpoint = {
@@ -41,12 +63,12 @@ export function parseEndpointUrl(rawInput: string): ParsedEndpoint {
   }
 
   let normalized = trimmed;
-  if (!normalized.startsWith('http://') && !normalized.startsWith('https://')) {
-    if (normalized.indexOf('trycloudflare.com') >= 0) {
-      normalized = 'https://' + normalized;
-    } else {
-      normalized = 'http://' + normalized;
+  if (!/^https?:\/\//i.test(normalized)) {
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(normalized)) {
+      return emptyResult;
     }
+    const bareHost = normalized.split(/[\/:?#]/)[0].toLowerCase();
+    normalized = (isPrivateLanHost(bareHost) ? 'http://' : 'https://') + normalized;
   }
 
   const protoIdx = normalized.indexOf('://');
@@ -71,13 +93,23 @@ export function parseEndpointUrl(rawInput: string): ParsedEndpoint {
   if (queryIdx >= 0 && queryIdx < authorityEnd) {
     authorityEnd = queryIdx;
   }
-  const authority = afterProto.substring(0, authorityEnd).trim();
-  if (!authority || authority.indexOf(' ') >= 0) {
+  const fragmentIdx = afterProto.indexOf('#');
+  if (fragmentIdx >= 0 && fragmentIdx < authorityEnd) {
+    authorityEnd = fragmentIdx;
+  }
+  let authority = afterProto.substring(0, authorityEnd).trim().toLowerCase();
+  if (!authority || /[\s\\@]/.test(authority)) {
     return emptyResult;
   }
 
-  const colonIdx = authority.lastIndexOf(':');
-  const host = colonIdx > 0 ? authority.substring(0, colonIdx).toLowerCase() : authority.toLowerCase();
+  const parts = /^(\[[a-f0-9:]+\]|[^:]+)(?::([0-9]{1,5}))?$/.exec(authority);
+  if (parts === null || (parts[2] && (Number(parts[2]) > 65535 || Number(parts[2]) < 1))) {
+    return emptyResult;
+  }
+  const host = parts[1];
+  if ((scheme === 'http' && parts[2] === '80') || (scheme === 'https' && parts[2] === '443')) {
+    authority = host;
+  }
   const origin = scheme + '://' + authority;
 
   let kind: ConnectionKind = 'custom';
@@ -99,7 +131,11 @@ export function parseEndpointUrl(rawInput: string): ParsedEndpoint {
     label = '自定义 · ' + authority;
   }
 
-  const cleanPairUrl = normalized.replace(/\/+$/, '');
+  const cleanPairUrl = origin + afterProto.substring(authorityEnd).replace(/\/+$/, '');
+  const prefix = relayPrefix(cleanPairUrl);
+  if (prefix.length > 0) {
+    label = '中继 · ' + host + ' · ' + prefix.substring(3, 9);
+  }
   return {
     valid: true,
     origin: origin,
@@ -114,7 +150,18 @@ function isPrivateLanHost(host: string): boolean {
   if (host === 'localhost' || host === '127.0.0.1' || host.endsWith('.local')) {
     return true;
   }
-  if (host.startsWith('192.168.') || host.startsWith('10.') || host.startsWith('100.')) {
+  if (host === '[::1]') {
+    return true;
+  }
+  if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+    return false;
+  }
+  const octets = host.split('.');
+  if (octets.some((part: string) => Number(part) > 255)) {
+    return false;
+  }
+  if (host.startsWith('192.168.') || host.startsWith('10.') ||
+    (octets[0] === '100' && Number(octets[1]) >= 64 && Number(octets[1]) <= 127)) {
     return true;
   }
   if (host.startsWith('172.')) {
@@ -214,14 +261,18 @@ export class ConnectionStore {
     const list = this.loadProfiles();
     let existingIdx = -1;
     for (let i = 0; i < list.length; i++) {
-      if (list[i].origin === parsed.origin) {
+      if (matchesProfile(list[i], parsed.pairUrl)) {
         existingIdx = i;
         break;
       }
     }
 
+    let id = 'p_' + now.toString();
+    while (list.some((item: ConnectionProfile) => item.id === id)) {
+      id += '_';
+    }
     const profile: ConnectionProfile = {
-      id: existingIdx >= 0 ? list[existingIdx].id : ('p_' + now.toString()),
+      id: existingIdx >= 0 ? list[existingIdx].id : id,
       label: parsed.label,
       kind: parsed.kind,
       origin: parsed.origin,

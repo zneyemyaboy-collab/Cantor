@@ -4,27 +4,14 @@ import { window } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo, fileUri } from '@kit.CoreFileKit';
 import { systemShare } from '@kit.ShareKit';
+import { copySharedFile, mergeShares, MAX_SHARED_FILES, MAX_SHARED_BYTES, StagedSharePayload,
+  StagedSharedFile } from '../model/SharedFiles';
 
 const LOG_DOMAIN = 0x0000;
 const LOG_TAG = 'AgentRemoteAbility';
-const MAX_SHARED_FILES = 10;
-const MAX_SHARED_FILE_BYTES = 40 * 1024 * 1024;
-const SHARE_COPY_CHUNK = 256 * 1024;
-
-interface StagedSharedFile {
-  token: string;
-  name: string;
-  mime: string;
-  size: number;
-}
-
-interface StagedSharePayload {
-  title: string;
-  text: string;
-  files: StagedSharedFile[];
-}
-
 export default class EntryAbility extends UIAbility {
+  private shareQueue: Promise<void> = Promise.resolve();
+
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(LOG_DOMAIN, LOG_TAG, 'EntryAbility onCreate');
     this.handleIncomingWant(want);
@@ -50,7 +37,10 @@ export default class EntryAbility extends UIAbility {
         AppStorage.setOrCreate<string>('pendingThreadId', threadId);
       }
     }
-    this.handleIncomingShareWant(want);
+    if (want && (want.action === 'ohos.want.action.sendData' || want.action === 'ohos.want.action.viewData')) {
+      this.shareQueue = this.shareQueue.then(() => this.handleIncomingShareWant(want))
+        .catch(() => { this.enqueueShare({ title: '', text: '', files: [], skipped: 1 }); });
+    }
   }
 
   private ensureSharedInboxDir(): string {
@@ -69,16 +59,16 @@ export default class EntryAbility extends UIAbility {
     return dir;
   }
 
-  private cleanupExpiredSharedFiles(dir: string): void {
+  private async cleanupExpiredSharedFiles(dir: string): Promise<void> {
     try {
-      const names = fileIo.listFileSync(dir);
+      const names = await fileIo.listFile(dir);
       const cutoffSec = Math.floor(Date.now() / 1000) - 2 * 3600;
       for (let i = 0; i < names.length; i++) {
         const full = `${dir}/${names[i]}`;
         try {
-          const st = fileIo.statSync(full);
+          const st = await fileIo.stat(full);
           if (st.mtime > 0 && st.mtime < cutoffSec) {
-            fileIo.unlinkSync(full);
+            await fileIo.unlink(full);
           }
         } catch {
           // Ignore single-file stat/unlink failure.
@@ -124,9 +114,8 @@ export default class EntryAbility extends UIAbility {
     return 'application/octet-stream';
   }
 
-  private stageSharedUri(uri: string, preferredTitle: string, utd: string, index: number, inboxDir: string): StagedSharedFile | null {
-    let srcFile: fileIo.File | null = null;
-    let dstFile: fileIo.File | null = null;
+  private async stageSharedUri(uri: string, preferredTitle: string, utd: string, index: number,
+    inboxDir: string, remaining: number): Promise<StagedSharedFile | null> {
     try {
       let uriName = '';
       try {
@@ -146,116 +135,88 @@ export default class EntryAbility extends UIAbility {
       const token = `sh_${Date.now()}_${index}_${Math.floor(Math.random() * 90000 + 10000)}`;
       const dstPath = `${inboxDir}/${token}.bin`;
 
-      srcFile = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
-      const st = fileIo.statSync(srcFile.fd);
-      if (st.size <= 0 || st.size > MAX_SHARED_FILE_BYTES) {
-        hilog.warn(LOG_DOMAIN, LOG_TAG, 'Skipped shared file due to size: %{public}d', st.size);
-        return null;
-      }
-      dstFile = fileIo.openSync(dstPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
-      const buf = new ArrayBuffer(SHARE_COPY_CHUNK);
-      let total = 0;
-      while (total < MAX_SHARED_FILE_BYTES) {
-        const readLen = fileIo.readSync(srcFile.fd, buf);
-        if (readLen <= 0) {
-          break;
-        }
-        fileIo.writeSync(dstFile.fd, buf, { length: readLen });
-        total += readLen;
-      }
+      const total = await copySharedFile(uri, dstPath, remaining);
       if (total <= 0) {
-        try { fileIo.unlinkSync(dstPath); } catch {}
         return null;
       }
-      return {
-        token: token,
-        name: safeName,
-        mime: this.guessMimeFromName(safeName, utd),
-        size: total
-      };
-    } catch (error) {
-      const err = error as BusinessError;
-      hilog.warn(LOG_DOMAIN, LOG_TAG, 'Failed to stage shared URI: %{public}s', err.message);
+      return { token: token, name: safeName, mime: this.guessMimeFromName(safeName, utd), size: total };
+    } catch {
       return null;
-    } finally {
-      if (srcFile !== null) {
-        try { fileIo.closeSync(srcFile); } catch {}
+    }
+  }
+
+  private enqueueShare(payload: StagedSharePayload): void {
+    const previous = AppStorage.get<string>('pendingSharePayload') || '';
+    let combined: StagedSharePayload = payload;
+    if (previous) {
+      try {
+        combined = mergeShares(JSON.parse(previous) as StagedSharePayload, payload);
+      } catch {
+        combined = payload;
       }
-      if (dstFile !== null) {
-        try { fileIo.closeSync(dstFile); } catch {}
+    }
+    AppStorage.setOrCreate<string>('pendingSharePayload', JSON.stringify(combined));
+    for (let i = 0; i < payload.files.length; i++) {
+      const token = payload.files[i].token;
+      if (!combined.files.some((f: StagedSharedFile) => f.token === token)) {
+        fileIo.unlink(`${this.context.filesDir}/shared_inbox/${token}.bin`).catch(() => {});
       }
     }
   }
 
-  private handleIncomingShareWant(want: Want): void {
-    if (!want) {
-      return;
-    }
-    const action = want.action || '';
-    const isSend = action === 'ohos.want.action.sendData';
-    const isView = action === 'ohos.want.action.viewData';
-    if (!isSend && !isView) {
-      return;
-    }
+  private async handleIncomingShareWant(want: Want): Promise<void> {
     const inboxDir = this.ensureSharedInboxDir();
-    this.cleanupExpiredSharedFiles(inboxDir);
-
-    if (isSend) {
-      systemShare.getSharedData(want).then((sharedData: systemShare.SharedData) => {
-        const records = sharedData.getRecords();
-        const textParts: string[] = [];
-        const files: StagedSharedFile[] = [];
-        let firstTitle = '';
-        for (let i = 0; i < records.length; i++) {
-          const rec = records[i];
-          const recTitle = rec.title ? rec.title.trim() : '';
-          const recContent = rec.content ? rec.content.trim() : '';
-          const recDesc = rec.description ? rec.description.trim() : '';
-          const recUri = rec.uri ? rec.uri.trim() : '';
-          const recUtd = rec.utd ? rec.utd.trim() : '';
-          if (recUri.length > 0 && files.length < MAX_SHARED_FILES) {
-            const staged = this.stageSharedUri(recUri, recTitle, recUtd, files.length, inboxDir);
-            if (staged !== null) {
-              files.push(staged);
-            }
-          }
-          if (recContent.length > 0) {
-            textParts.push(recContent);
-            if (firstTitle.length === 0 && recTitle.length > 0 && recTitle !== recContent) {
-              firstTitle = recTitle;
-            }
-          } else if (recDesc.length > 0 && recUri.length === 0) {
-            textParts.push(recDesc);
-          }
-        }
-        if (textParts.length > 0 || files.length > 0) {
-          const payload: StagedSharePayload = {
-            title: firstTitle,
-            text: textParts.join('\n\n'),
-            files: files
-          };
-          AppStorage.setOrCreate<string>('pendingSharePayload', JSON.stringify(payload));
-        }
-      }).catch((err: BusinessError) => {
-        hilog.warn(LOG_DOMAIN, LOG_TAG, 'getSharedData failed, trying direct URI: %{public}s', err.message);
-        if (want.uri && want.uri.trim().length > 0) {
-          const staged = this.stageSharedUri(want.uri.trim(), '', want.type || '', 0, inboxDir);
-          if (staged !== null) {
-            const payload: StagedSharePayload = { title: '', text: '', files: [staged] };
-            AppStorage.setOrCreate<string>('pendingSharePayload', JSON.stringify(payload));
-          }
-        }
-      });
-      return;
-    }
-
-    if (isView && want.uri && want.uri.trim().length > 0) {
-      const staged = this.stageSharedUri(want.uri.trim(), '', want.type || '', 0, inboxDir);
-      if (staged !== null) {
-        const payload: StagedSharePayload = { title: '', text: '', files: [staged] };
-        AppStorage.setOrCreate<string>('pendingSharePayload', JSON.stringify(payload));
+    await this.cleanupExpiredSharedFiles(inboxDir);
+    const payload: StagedSharePayload = { title: '', text: '', files: [], skipped: 0 };
+    let data: systemShare.SharedData | null = null;
+    if (want.action === 'ohos.want.action.sendData') {
+      try {
+        data = await systemShare.getSharedData(want);
+      } catch {
+        hilog.warn(LOG_DOMAIN, LOG_TAG, 'No shared data, checking direct URI');
       }
     }
+    if (data) {
+      const records = data.getRecords();
+      const textParts: string[] = [];
+      let remaining = MAX_SHARED_BYTES;
+      for (let i = 0; i < records.length; i++) {
+        const rec = records[i];
+        const title = (rec.title || '').trim();
+        const content = (rec.content || '').trim();
+        const description = (rec.description || '').trim();
+        const uri = (rec.uri || '').trim();
+        if (uri) {
+          const staged = payload.files.length < MAX_SHARED_FILES && remaining > 0
+            ? await this.stageSharedUri(uri, title, rec.utd || '', i, inboxDir, remaining) : null;
+          if (staged) {
+            payload.files.push(staged);
+            remaining -= staged.size;
+          } else {
+            payload.skipped++;
+          }
+        }
+        if (content) {
+          textParts.push(content);
+          if (!payload.title && title && title !== content) {
+            payload.title = title;
+          }
+        } else if (description && !uri) {
+          textParts.push(description);
+        }
+      }
+      payload.text = textParts.join('\n\n');
+    }
+    if (!payload.text && !payload.files.length && !payload.skipped && want.uri && want.uri.trim()) {
+      const item = await this.stageSharedUri(want.uri.trim(), '', want.type || '', 0, inboxDir, MAX_SHARED_BYTES);
+      if (item) {
+        payload.files.push(item);
+      }
+    }
+    if (!payload.files.length && !payload.text && !payload.skipped) {
+      payload.skipped = 1;
+    }
+    this.enqueueShare(payload);
   }
 
   onDestroy(): void {

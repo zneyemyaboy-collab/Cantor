@@ -1,9 +1,11 @@
 ﻿param(
   [switch]$InstallOnly,
-  [switch]$BuildOnly
+  [switch]$BuildOnly,
+  [string]$DeviceId
 )
 
 $ErrorActionPreference = 'Stop'
+if ($BuildOnly -and $InstallOnly) { throw '编译和安装模式不能同时指定。' }
 $AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RootDir = Split-Path -Parent $AppDir
 $DistDir = Join-Path $RootDir 'dist'
@@ -44,7 +46,16 @@ if (-not $InstallOnly) {
   Push-Location $AppDir
   try {
     Write-Host '正在编译并打包鸿蒙 .hap 安装包...' -ForegroundColor Green
-    & $Hvigorw assembleHap --mode module -p product=default --no-daemon --no-parallel
+    # Some Windows command wrappers cannot resolve Node on a PATH with spaces.
+    # Run the same bundled Hvigor entry directly when it is available.
+    $BundledNode = Join-Path $NodeDir 'node.exe'
+    $HvigorEntry = Join-Path $DevEcoRoot 'tools\hvigor\bin\hvigorw.js'
+    $BuildArgs = @('assembleHap', '--mode', 'module', '-p', 'product=default', '--no-daemon', '--no-parallel')
+    if ((Test-Path -LiteralPath $BundledNode) -and (Test-Path -LiteralPath $HvigorEntry)) {
+      & $BundledNode $HvigorEntry @BuildArgs
+    } else {
+      & $Hvigorw @BuildArgs
+    }
     if ($LASTEXITCODE -ne 0) { throw "hvigorw 编译失败 (ExitCode=$LASTEXITCODE)" }
   } finally {
     Pop-Location
@@ -54,11 +65,20 @@ if (-not $InstallOnly) {
 $SignedHap = Join-Path $AppDir 'entry\build\default\outputs\default\entry-default-signed.hap'
 $UnsignedHap = Join-Path $AppDir 'entry\build\default\outputs\default\entry-default-unsigned.hap'
 
-if (Test-Path $SignedHap) {
+$Signed = Get-Item -LiteralPath $SignedHap -ErrorAction SilentlyContinue
+$Unsigned = Get-Item -LiteralPath $UnsignedHap -ErrorAction SilentlyContinue
+# A previous signed output can coexist with a newer unsigned build.
+if ($Signed -and $Signed.Length -gt 0 -and (!$Unsigned -or $Signed.LastWriteTimeUtc -ge $Unsigned.LastWriteTimeUtc)) {
   $OutHap = Join-Path $DistDir 'Cantor-harmony7-signed.hap'
   Copy-Item -Force $SignedHap $OutHap
   Write-Host "[成功] 已签名安装包已导出到: $OutHap" -ForegroundColor Green
-} elseif (Test-Path $UnsignedHap) {
+} elseif ($Unsigned -and $Unsigned.Length -gt 0) {
+  if ($BuildOnly) {
+    $OutHap = Join-Path $DistDir ('Cantor-harmony7-unsigned-' + $Unsigned.LastWriteTimeUtc.ToString('yyyyMMdd-HHmmssfff') + '.hap')
+    Copy-Item -LiteralPath $UnsignedHap -Destination $OutHap -Force
+    Write-Host "[编译完成] 未签名，仅供检查，无法直接安装。$OutHap" -ForegroundColor Yellow
+    exit 0
+  }
   Write-Host "[提示] 仅生成了未签名包 ($UnsignedHap)。请先在 DevEco Studio -> File -> Project Structure -> Signing Configs 勾选「Automatically generate signature」登录华为开发者账号完成自动签名，再重新运行。" -ForegroundColor Yellow
   exit 2
 } else {
@@ -69,16 +89,23 @@ if (Test-Path $SignedHap) {
 if (-not $BuildOnly) {
   if (-not $Hdc) {
     Write-Host '[提示] 未找到 hdc.exe，请直接在 DevEco Studio 点击右上角绿色 ▶ Run 按钮安装到手机。' -ForegroundColor Yellow
-    exit 0
+    exit 3
   }
   Write-Host '检查已连接的华为鸿蒙手机...' -ForegroundColor Cyan
   $targets = @(& $Hdc list targets | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch 'Empty' })
-  Write-Host ($targets -join ', ')
+  if ($LASTEXITCODE -ne 0) { throw '无法获取鸿蒙设备列表。' }
   if (-not $targets.Count) {
     Write-Host '[提示] 未检测到 USB 连接的手机。请在手机开启「开发者选项 -> USB 调试」并连接数据线后，重新运行：.\harmony-app\build-and-install.ps1 -InstallOnly' -ForegroundColor Yellow
-    exit 0
+    exit 3
   }
-  $targetId = $targets[0]
+  if ($DeviceId) {
+    if ($DeviceId -notin $targets) { throw '指定的设备没有连接。' }
+    $targetId = $DeviceId
+  } elseif ($targets.Count -eq 1) {
+    $targetId = $targets[0]
+  } else {
+    throw '检测到多台设备，请用 -DeviceId 指定要安装的设备。'
+  }
   Write-Host "正在通过 hdc 安装到你的鸿蒙 7.0 手机 ($targetId)..." -ForegroundColor Green
   & $Hdc -t $targetId install -r $OutHap
   if ($LASTEXITCODE -ne 0) { throw "hdc 安装失败 (ExitCode=$LASTEXITCODE)" }

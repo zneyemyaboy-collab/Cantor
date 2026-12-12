@@ -7,7 +7,8 @@ import { fileIo, picker } from '@kit.CoreFileKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
-import { ConnectionProfile, ConnectionStore } from '../model/ConnectionStore';
+import { ConnectionProfile, ConnectionStore, matchesProfile, profileBase } from '../model/ConnectionStore';
+import { Downloads } from '../model/Downloads';
 import { findHealthyAlternate, lineKind, probeLine } from '../model/LineHealth';
 
 const WEB_LOG_DOMAIN = 0x0000;
@@ -128,8 +129,9 @@ struct Index {
   private store: ConnectionStore = new ConnectionStore();
   private webController: webview.WebviewController = new webview.WebviewController();
   private downloadDelegate: webview.WebDownloadDelegate = new webview.WebDownloadDelegate();
-  private downloadSaveTargets: Map<string, string> = new Map<string, string>();
-  private pendingDownloadName: string = '';
+  private downloads: Downloads = new Downloads();
+  private downloadPickerQueue: Promise<void> = Promise.resolve();
+  private pageGeneration: number = 0;
   private nextNotificationId: number = 1000;
   private webAttached: boolean = false;
   private linePageVisible: boolean = false;
@@ -137,7 +139,7 @@ struct Index {
   private lineCheckEpoch: number = 0;
   private lineFailures: number = 0;
   private lineNavigationFailed: boolean = false;
-  private lineRecoveryAttempted: boolean = false;
+  private lineRecoveryDelayMs: number = 1000;
   private pendingLoadUrl: string = '';
   private triedAutoReauthProfileId: string = '';
   private lastBackPressAt: number = 0;
@@ -261,6 +263,9 @@ struct Index {
   }
 
   private consumePendingSharePayload(): string {
+    if (this.isLoading || this.activeProfile === null || !matchesProfile(this.activeProfile, this.currentPageUrl)) {
+      return '';
+    }
     const raw = this.pendingSharePayload.trim();
     if (raw.length === 0) {
       return '';
@@ -274,7 +279,10 @@ struct Index {
     if (!this.isValidShareToken(cleanToken)) {
       return '';
     }
-    const safeOffset = Math.max(0, Math.floor(offset));
+    if (!Number.isFinite(offset) || offset < 0 || !Number.isFinite(length)) {
+      return '';
+    }
+    const safeOffset = Math.floor(offset);
     const safeLen = Math.max(0, Math.min(1024 * 1024, Math.floor(length)));
     if (safeLen <= 0) {
       return '';
@@ -648,6 +656,13 @@ struct Index {
     }
   }
 
+  private noteNavigationFailure(): void {
+    if (!this.lineNavigationFailed) {
+      this.lineNavigationFailed = true;
+      this.scheduleLineCheck(this.lineRecoveryDelayMs);
+    }
+  }
+
   private async checkActiveLine(epoch: number): Promise<void> {
     const profile = this.activeProfile;
     if (profile === null || epoch !== this.lineCheckEpoch) {
@@ -658,21 +673,28 @@ struct Index {
     if (epoch !== this.lineCheckEpoch) {
       return;
     }
-    if (current !== null && (!knownLineId || current.lineId === knownLineId || !current.lineId)) {
+    if (current !== null && (!knownLineId || current.lineId === knownLineId)) {
       this.lineLatencyMs = current.latencyMs;
       this.lineFailures = 0;
       if (current.lineId) {
         this.store.rememberLineId(profile.id, current.lineId);
       }
-      if (this.lineNavigationFailed && !this.lineRecoveryAttempted && !this.isLoading) {
+      if (this.lineNavigationFailed && !this.isLoading) {
+        this.lineNavigationFailed = false;
+        this.lineRecoveryDelayMs = Math.min(this.lineRecoveryDelayMs * 2, 15000);
         this.reloadCurrent();
-        this.lineRecoveryAttempted = true;
+        // A refresh does not run connectToProfile. Keep monitoring even if
+        // the next navigation callback never arrives.
+        this.scheduleLineCheck(this.lineRecoveryDelayMs);
         return;
+      }
+      if (!this.isLoading && !this.lineNavigationFailed) {
+        this.lineRecoveryDelayMs = 1000;
       }
     } else {
       this.lineLatencyMs = -1;
       this.lineFailures++;
-      this.lineRecoveryAttempted = false;
+      this.lineRecoveryDelayMs = 1000;
       if (this.lineFailures >= 2 && knownLineId) {
         const alternate = await findHealthyAlternate(this.profiles, profile, knownLineId);
         if (epoch !== this.lineCheckEpoch) {
@@ -714,7 +736,7 @@ struct Index {
       this.triedAutoReauthProfileId = '';
       this.pendingLoadUrl = chosen.pairUrl.indexOf('/connect/') >= 0
         ? chosen.pairUrl
-        : (chosen.origin + '/m');
+        : (profileBase(chosen) + '/m');
       this.initialWebUrl = 'about:blank';
       this.currentPageUrl = this.pendingLoadUrl;
     }
@@ -764,18 +786,20 @@ struct Index {
     } catch (error) {
       const err = error as BusinessError;
       hilog.error(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'loadUrl failed: %{public}d', err.code);
+      this.noteNavigationFailure();
       this.loadErrorMessage = '页面跳转失败 (' + err.code.toString() + ')';
     }
   }
 
   private connectToProfile(profile: ConnectionProfile, usePairUrl: boolean): void {
     const hasConnectToken = profile.pairUrl.indexOf('/connect/') >= 0;
-    const targetUrl = (usePairUrl || hasConnectToken) ? profile.pairUrl : (profile.origin + '/m');
+    const targetUrl = (usePairUrl || hasConnectToken) ? profile.pairUrl : (profileBase(profile) + '/m');
+    this.pageGeneration += 1;
     this.activeProfile = profile;
     this.lineFailures = 0;
     this.lineLatencyMs = -1;
     this.lineNavigationFailed = false;
-    this.lineRecoveryAttempted = false;
+    this.lineRecoveryDelayMs = 1000;
     this.scheduleLineCheck(0);
     this.triedAutoReauthProfileId = '';
     this.loadErrorMessage = '';
@@ -832,8 +856,14 @@ struct Index {
     if (this.activeProfile === null) {
       return;
     }
+    const recover = this.loadErrorMessage.length > 0;
     this.loadErrorMessage = '';
     if (this.webAttached) {
+      if (recover) {
+        // Reloading an internal WebView error URL can leave a blank page.
+        this.loadIntoWeb(profileBase(this.activeProfile) + '/m');
+        return;
+      }
       try {
         this.webController.refresh();
       } catch {
@@ -855,43 +885,67 @@ struct Index {
     if (cleanUrl.length === 0 || !this.webAttached) {
       return;
     }
-    this.pendingDownloadName = this.sanitizeFileName(fileName);
+    if (!this.downloads.reserve(cleanUrl, this.sanitizeFileName(fileName))) {
+      this.showTip('下载正在准备中，请稍候');
+      return;
+    }
     try {
       this.webController.startDownload(cleanUrl);
     } catch (error) {
       const err = error as BusinessError;
-      hilog.error(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'startDownload failed: %{public}s', err.message);
-      this.showTip('启动下载失败：' + err.message);
+      this.downloads.takeName(cleanUrl);
+      hilog.error(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'startDownload failed: %{public}d', err.code);
+      this.showTip('启动下载失败');
     }
   }
 
-  private copySandboxFileToUri(srcPath: string, dstUri: string): boolean {
-    let srcFile: fileIo.File | null = null;
-    let dstFile: fileIo.File | null = null;
+  private async chooseDownloadTarget(item: webview.WebDownloadItem, id: string, name: string,
+    generation: number): Promise<void> {
+    if (generation !== this.pageGeneration) {
+      item.cancel();
+      return;
+    }
     try {
-      srcFile = fileIo.openSync(srcPath, fileIo.OpenMode.READ_ONLY);
-      dstFile = fileIo.openSync(dstUri, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
-      fileIo.copyFileSync(srcFile.fd, dstFile.fd);
-      return true;
+      const context = this.getAbilityContext();
+      const savePicker = new picker.DocumentViewPicker(context);
+      const saveOpts = new picker.DocumentSaveOptions();
+      saveOpts.newFileNames = [name];
+      const uris: Array<string> = await savePicker.save(saveOpts);
+      if (generation !== this.pageGeneration || !uris || uris.length === 0) {
+        item.cancel();
+        return;
+      }
+      const path = this.downloads.stage(id, context.cacheDir, name, uris[0]);
+      if (!path) {
+        item.cancel();
+        return;
+      }
+      item.start(path);
+      this.showTip('正在下载：' + name);
     } catch (error) {
       const err = error as BusinessError;
-      hilog.error(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'copySandboxFileToUri failed: %{public}s', err.message);
-      return false;
-    } finally {
-      if (srcFile !== null) {
-        try { fileIo.closeSync(srcFile); } catch {}
-      }
-      if (dstFile !== null) {
-        try { fileIo.closeSync(dstFile); } catch {}
-      }
-      try { fileIo.unlinkSync(srcPath); } catch {}
+      hilog.error(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'chooseDownloadTarget failed: %{public}d', err.code);
+      await this.downloads.finish(id, false);
+      item.cancel();
     }
   }
 
   private setupDownloadDelegate(): void {
     this.downloadDelegate.onBeforeDownload((item: webview.WebDownloadItem) => {
       const rawSuggested = (item.getSuggestedFileName() || '').trim();
-      const pending = this.pendingDownloadName.trim();
+      const id = item.getGuid();
+      let url = '';
+      try {
+        url = item.getOriginalUrl() || item.getUrl();
+      } catch {
+        url = item.getUrl();
+      }
+      const pending = this.downloads.takeName(url);
+      if (!id) {
+        item.cancel();
+        this.showTip('下载标识缺失，请重试');
+        return;
+      }
       const suggestedLooksGeneric = rawSuggested.length === 0
         || rawSuggested.toLowerCase() === 'file'
         || rawSuggested.toLowerCase() === 'download'
@@ -901,52 +955,22 @@ struct Index {
           ? pending
           : (rawSuggested.length > 0 ? rawSuggested : pending)
       );
-      this.pendingDownloadName = '';
-      const context = this.getAbilityContext();
-      const savePicker = new picker.DocumentViewPicker(context);
-      const saveOpts = new picker.DocumentSaveOptions();
-      saveOpts.newFileNames = [chosenName];
-      savePicker.save(saveOpts)
-        .then((uris: Array<string>) => {
-          if (!uris || uris.length === 0) {
-            item.cancel();
-            return;
-          }
-          const targetUri = uris[0];
-          const dotIdx = chosenName.lastIndexOf('.');
-          const ext = dotIdx >= 0 && chosenName.length - dotIdx <= 10 ? chosenName.slice(dotIdx) : '';
-          const cachePath = context.cacheDir + '/ar_dl_' + Date.now().toString() + ext;
-          this.downloadSaveTargets.set(cachePath, targetUri);
-          item.start(cachePath);
-          this.showTip('正在下载：' + chosenName);
-        })
-        .catch((error: BusinessError) => {
-          hilog.error(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'DocumentViewPicker save failed: %{public}s', error.message);
-          item.cancel();
-        });
+      const generation = this.pageGeneration;
+      this.downloadPickerQueue = this.downloadPickerQueue
+        .then(() => this.chooseDownloadTarget(item, id, chosenName, generation))
+        .catch(() => { this.showTip('无法选择保存位置'); });
     });
 
-    this.downloadDelegate.onDownloadUpdated((_item: webview.WebDownloadItem) => {
-      // Progress updates silently while saving to sandbox cache.
-    });
+    this.downloadDelegate.onDownloadUpdated((_item: webview.WebDownloadItem) => {});
 
     this.downloadDelegate.onDownloadFinish((item: webview.WebDownloadItem) => {
-      const fullPath = item.getFullPath();
-      const targetUri = this.downloadSaveTargets.get(fullPath);
-      this.downloadSaveTargets.delete(fullPath);
-      if (targetUri && targetUri.length > 0) {
-        const ok = this.copySandboxFileToUri(fullPath, targetUri);
+      this.downloads.finish(item.getGuid(), true).then((ok: boolean) => {
         this.showTip(ok ? '已保存到手机文件' : '保存文件失败');
-      } else {
-        this.showTip('下载完成');
-      }
+      });
     });
 
     this.downloadDelegate.onDownloadFailed((item: webview.WebDownloadItem) => {
-      const fullPath = item.getFullPath();
-      if (fullPath) {
-        this.downloadSaveTargets.delete(fullPath);
-      }
+      this.downloads.finish(item.getGuid(), false);
       this.showTip('下载失败，请检查网络连接');
     });
 
@@ -1027,10 +1051,10 @@ struct Index {
               .javaScriptAccess(true)
               .domStorageAccess(true)
               .databaseAccess(true)
-              .fileAccess(true)
+              .fileAccess(false)
               .imageAccess(true)
               .onlineImageAccess(true)
-              .mixedMode(MixedMode.All)
+              .mixedMode(MixedMode.None)
               .zoomAccess(false)
               .javaScriptProxy({
                 object: this.nativeBridge,
@@ -1066,7 +1090,31 @@ struct Index {
                   this.isLoading = event.newProgress < 100;
                 }
               })
+              .onOverrideUrlLoading((request) => {
+                if (!request.isMainFrame()) {
+                  return false;
+                }
+                const url = request.getRequestUrl();
+                if (url === 'about:blank' || (this.activeProfile !== null && matchesProfile(this.activeProfile, url))) {
+                  return false;
+                }
+                // Do not replace the paired app with another site or a late
+                // redirect from a previously selected computer.
+                if (request.isRequestGesture() && !request.isRedirect() && /^https?:\/\//i.test(url)) {
+                  try {
+                    this.getAbilityContext().openLink(url).catch(() => { this.showTip('链接打开失败'); });
+                  } catch {
+                    this.showTip('链接打开失败');
+                  }
+                }
+                return true;
+              })
               .onPageBegin((event) => {
+                if (event && event.url && event.url !== 'about:blank' && this.activeProfile !== null &&
+                  !matchesProfile(this.activeProfile, event.url)) {
+                  return;
+                }
+                this.pageGeneration += 1;
                 this.isLoading = true;
                 this.loadErrorMessage = '';
                 if (event && event.url) {
@@ -1074,6 +1122,10 @@ struct Index {
                 }
               })
               .onPageEnd((event) => {
+                if (event && event.url && event.url !== 'about:blank' && this.activeProfile !== null &&
+                  !matchesProfile(this.activeProfile, event.url)) {
+                  return;
+                }
                 this.isLoading = false;
                 if (event && event.url) {
                   this.currentPageUrl = event.url;
@@ -1099,7 +1151,7 @@ struct Index {
               .onTitleReceive((event) => {
                 if (event && event.title && this.isDeadTunnelTitle(event.title)) {
                   this.isLoading = false;
-                  this.lineNavigationFailed = true;
+                  this.noteNavigationFailure();
                   this.loadErrorMessage = '公网隧道或服务端已断开，请稍后重试或切换线路';
                   this.splashPageReady = true;
                   this.tryDismissSplash();
@@ -1107,12 +1159,16 @@ struct Index {
               })
               .onErrorReceive((event) => {
                 if (event && event.request.isMainFrame()) {
+                  const failedUrl = event.request.getRequestUrl();
+                  if (this.activeProfile !== null && !matchesProfile(this.activeProfile, failedUrl)) {
+                    return;
+                  }
                   const errCode = event.error.getErrorCode();
                   if (errCode === -3) {
                     return;
                   }
                   this.isLoading = false;
-                  this.lineNavigationFailed = true;
+                  this.noteNavigationFailure();
                   hilog.error(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'onErrorReceive code=%{public}d', errCode);
                   this.loadErrorMessage = '暂时无法连接电脑 (' + errCode.toString() + ')';
                   this.splashPageReady = true;
@@ -1123,6 +1179,9 @@ struct Index {
                 if (event && event.request.isMainFrame()) {
                   const statusCode = event.response.getResponseCode();
                   const reqUrl = event.request.getRequestUrl();
+                  if (this.activeProfile !== null && !matchesProfile(this.activeProfile, reqUrl)) {
+                    return;
+                  }
                   hilog.warn(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'onHttpErrorReceive status=%{public}d', statusCode);
                   if (statusCode === 401 || statusCode === 403) {
                     if (
@@ -1142,7 +1201,7 @@ struct Index {
                     return;
                   }
                   if (statusCode >= 500) {
-                    this.lineNavigationFailed = true;
+                    this.noteNavigationFailure();
                     this.isLoading = false;
                     this.loadErrorMessage = this.formatHttpErrorMessage(statusCode);
                     this.splashPageReady = true;
@@ -1155,12 +1214,13 @@ struct Index {
                   return false;
                 }
                 const context = this.getAbilityContext();
+                const generation = this.pageGeneration;
                 const docPicker = new picker.DocumentViewPicker(context);
                 const opts = new picker.DocumentSelectOptions();
                 opts.maxSelectNumber = 10;
                 docPicker.select(opts)
                   .then((uris: Array<string>) => {
-                    event.result.handleFileList(uris);
+                    event.result.handleFileList(generation === this.pageGeneration ? uris : []);
                   })
                   .catch(() => {
                     event.result.handleFileList([]);
