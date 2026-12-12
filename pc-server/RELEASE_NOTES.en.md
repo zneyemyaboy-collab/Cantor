@@ -2,7 +2,26 @@
 
 > Plain-language English release notes for end users covering key additions, improvements, and fixes in each version. Keep this file in sync with `RELEASE_NOTES.md` whenever user-visible changes ship; the in-app "Version & Updates" modal loads it automatically for non-Chinese UI locales.
 
-## v0.2.10 (2026-12-07) — 10s Manual LAN Direct Switch Timeout
+## v0.2.10 (2026-12-12) — HarmonyOS connections, progress and delivery receipts
+
+### Added
+
+- HarmonyOS keeps separate connections for computers sharing a relay. Automatic failover checks the computer identity.
+- Check whether a request arrived after losing a response. Uncertain queued requests wait for your review before retrying.
+- Load earlier messages from the top of a chat and expand steps on demand without losing your reading position.
+
+### Improved
+
+- See the latest progress at a glance and expand earlier updates when needed. Final answers, questions and attachments stay separate.
+- Open the thread list faster and upload large files in chunks. HarmonyOS stays responsive while saving downloads and receiving shared files.
+
+### Fixed
+
+- A Team workspace with quota remaining could show an old exhausted state or another account’s usage. Real limits and spending restrictions still appear.
+- Repeated messages could merge, late replies could replace newer data, and follow-ups could interrupt a running task. Duplicate approvals are now rejected.
+- Restored updates after disconnects and fixed attachment mix-ups when switching computers, overlapping downloads and incomplete system shares.
+
+### Previous update · 2026-12-07
 
 Summary: Extended the manual Direct Switch watchdog timeout from 4.5s to 10s to better tolerate slow cross-node wireless Mesh connections.
 
