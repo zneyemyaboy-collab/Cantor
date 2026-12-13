@@ -3428,8 +3428,8 @@ function cleanToolDisplayName(rawName) {
   if (!s) return "Tool";
   if (/^(?:update_steps|todowrite|todo_write|update_plan|task_plan)$/i.test(s)) return "Plan";
   if (/^(?:read|read_file|view_file|view_file_outline|view_code_item|open_file)$/i.test(s)) return "Read";
-  if (/^(?:edit|edit_file|write_to_file|write_file|replace_file_content|multi_replace_file_content|apply_patch|apply_edits)$/i.test(s)) return "Edit";
-  if (/batch_search$|^(?:grep_search|find_by_name|search_web|search|web_search|search_files|list_dir)$|quick_outline$|read_slices$/i.test(s)) return "Search";
+  if (/^(?:edit|write|edit_file|write_to_file|write_file|replace_file_content|multi_replace_file_content|apply_patch|apply_edits)$/i.test(s)) return "Edit";
+  if (/batch_search$|^(?:glob|grep|grep_search|find_by_name|search_web|search|web_search|search_files|list_dir)$|quick_outline$|read_slices$/i.test(s)) return "Search";
   if (/^(?:web_fetch|webfetch|fetch_url|fetch_web|read_url_content)$/i.test(s)) return "Fetch";
   if (/^(?:bash|shell|pwsh|powershell|exec_command|run_command|execute_command|shell_command|run_terminal_command)$|run_checks$/i.test(s)) return "Bash";
   if (/^(?:view_image|image_view|generate_image|image_generation|imagegen)$/i.test(s)) return "Image";
@@ -3737,18 +3737,20 @@ function formatLivePhaseLabel(rawPhase, provider = "") {
   const phaseVerbs = {
     bash: "运行命令", read: "查看文件", edit: "修改文件", search: "搜索", fetch: "读取网页", image: "图片", plan: "更新计划",
   };
-  const called = stripped.match(/^(?:正在调用\s*)?(read_file|view_file|view_code_item|view_file_outline|write_file|edit_file|write_to_file|replace_file_content|run_command|exec_command|shell_command|pwsh|powershell|generate_image|view_image|grep_search|find_by_name|search_web|web_search|web_fetch|webfetch|fetch_url|fetch_web|read_url_content)(?:\s*[·:\-]\s*|\s+)?(.*)$/i);
+  const called = stripped.match(/^(?:正在调用\s*)?(read|read_file|view_file|view_code_item|view_file_outline|edit|write|write_file|edit_file|write_to_file|replace_file_content|bash|shell|run_command|exec_command|shell_command|pwsh|powershell|generate_image|view_image|glob|grep|grep_search|find_by_name|search_web|web_search|web_fetch|webfetch|fetch_url|fetch_web|read_url_content)(?:(?:\s*[·:\-]\s*|\s+)(.*)|[….\s]*)$/i);
   if (called) {
     const rawTool = called[1].toLowerCase();
     const mapped = cleanToolDisplayName(rawTool).toLowerCase();
     const verb = phaseVerbs[mapped] ? mapped : (
       /^(?:web_fetch|webfetch|fetch_url|fetch_web|read_url_content)$/.test(rawTool) ? "fetch"
-        : (/^(?:search_web|web_search|grep_search|find_by_name)$/.test(rawTool) ? "search"
-          : (/^(?:pwsh|powershell|run_command|exec_command|shell_command)$/.test(rawTool) ? "bash" : mapped))
+        : (/^(?:glob|grep|search_web|web_search|grep_search|find_by_name)$/.test(rawTool) ? "search"
+          : (/^(?:bash|shell|pwsh|powershell|run_command|exec_command|shell_command)$/.test(rawTool) ? "bash"
+            : (/^(?:edit|write|write_file|edit_file|write_to_file|replace_file_content)$/.test(rawTool) ? "edit"
+              : (/^(?:read|read_file|view_file|view_code_item|view_file_outline)$/.test(rawTool) ? "read" : mapped))))
     );
     const label = phaseVerbs[verb];
-    const value = called[2].replace(/[…]+$/, "").trim();
-    if (label) return value ? `${label} · ${verb === "bash" ? summarizeCommand(value) : shortFileTarget(value)}` : label + "…";
+    const value = String(called[2] || "").replace(/[…]+$/, "").trim();
+    if (label) return value ? `${label} · ${verb === "bash" ? summarizeCommand(value) : (verb === "search" ? (value.length > 34 ? `${value.slice(0, 34)}…` : value) : shortFileTarget(value))}` : label + "…";
   }
 
   // 1. 识别 "File /C:/..." 或 "Read /C:/..." 等 ACP 文件事件
@@ -5214,19 +5216,19 @@ function renderChatStream({ forceDom = false } = {}) {
       const keepNote = lastNote >= 0 && (!beforeAnswer || hasVisual || pendingTraces.length === 1);
       const latest = keepNote ? pendingTraces[lastNote] : null;
       const trailing = keepNote && lastNote === pendingTraces.length - 1;
-      const activeSteps = [];
+      // Running steps of the active live turn are surfaced exclusively in the
+      // single bottom-left live status indicator (.live-working-slot) so the
+      // user never sees stacked duplicate spinning rows.
+      const isTrailingLiveTurn = isThreadRunning(t) && turnIdx === turns.length - 1;
       const settled = [];
       for (const row of pendingTraces) {
         if (row === latest) continue;
-        if (row.status === "running") activeSteps.push(row);
-        else settled.push(row);
+        if (row.status === "running" && isTrailingLiveTurn) continue;
+        settled.push(row);
       }
       if (latest && !trailing) parts.push(latest.html);
       if (settled.length) {
         parts.push(renderClaudeTraceGroupHtml(settled, traceKey, groups, surfacedTraceVisualKeys));
-      }
-      if (activeSteps.length) {
-        parts.push(`<div class="cc-step-list is-flat">${activeSteps.map((tr) => renderClaudeStepRowHtml(tr, { inTimeline: false })).join("")}</div>`);
       }
       if (hasVisual) {
         const media = collectUniqueTraceVisualMedia(pendingTraces, surfacedTraceVisualKeys);
@@ -5494,23 +5496,23 @@ function renderLiveTurn() {
         displayPhase = `${providerName(t.provider)} 思考中…`;
       } else {
         const tailItems = Array.isArray(turns[turns.length - 1]?.items) ? turns[turns.length - 1].items : [];
-        const activeToolVerbs = new Set();
+        const runningTraces = [];
         for (const it of tailItems) {
-          if (it?.type !== "mcpToolCall" && it?.type !== "toolCall" && it?.type !== "toolUse") continue;
-          if (!/^(?:in_?progress|running)$/i.test(String(it.status || ""))) continue;
-          const rawName = String(it.tool || it.name || it.toolName || "").trim();
-          const cleaned = cleanToolDisplayName(rawName);
-          if (rawName) activeToolVerbs.add(rawName.toLowerCase());
-          if (cleaned) {
-            activeToolVerbs.add(cleaned.toLowerCase());
-            const zh = stepVerbs[cleaned.toLowerCase()];
-            if (zh) activeToolVerbs.add(zh);
-          }
+          if (it?.type !== "mcpToolCall" && it?.type !== "toolCall" && it?.type !== "toolUse" && it?.type !== "commandExecution") continue;
+          if (!/^(?:in_?progress|running|pending)$/i.test(String(it.status || ""))) continue;
+          const tr = buildTraceItem(it, t.id);
+          if (tr) runningTraces.push(tr);
         }
-        if (activeToolVerbs.size) {
-          const phaseHead = displayPhase.split("·")[0].replace(/[….\s]+$/, "").trim().toLowerCase();
-          if (activeToolVerbs.has(phaseHead) || activeToolVerbs.has(displayPhase.replace(/[….\s]+$/, "").trim().toLowerCase())) {
-            displayPhase = `${providerName(t.provider)} 执行中…`;
+        if (runningTraces.length) {
+          const lastActive = runningTraces[runningTraces.length - 1];
+          const verbLabel = stepVerbs[lastActive.kind] || lastActive.verb || "执行工具";
+          const activeLabel = lastActive.target
+            ? `${verbLabel} · ${lastActive.target}`
+            : (runningTraces.length > 1 ? `${verbLabel} (${runningTraces.length})…` : `${verbLabel}…`);
+          const isGenericPhase = /(?:正在处理|正在执行|执行中|执行工具中)/.test(displayPhase);
+          const lacksTarget = !displayPhase.includes("·") && (Boolean(lastActive.target) || runningTraces.length > 1);
+          if (isGenericPhase || lacksTarget) {
+            displayPhase = formatLivePhaseLabel(activeLabel, t.provider);
           }
         }
       }
@@ -9344,7 +9346,11 @@ function bindSseEvents(listen) {
           if (isActive) renderTaskPlanDock();
         }
       }
-      const rawLabel = evt.update?.title || evt.toolUse?.name || "执行工具中…";
+      const isTerminalToolUpdate = evt.type === "acp_tool_update"
+        && /^(?:completed|done|success|failed|error|cancelled|canceled)$/i.test(String(evt.update?.status || ""));
+      const rawLabel = isTerminalToolUpdate
+        ? `${pName} 思考中…`
+        : (evt.update?.title || evt.toolUse?.name || "执行工具中…");
       state.livePhaseByThread.set(tid, formatLivePhaseLabel(rawLabel, evt.provider));
       state.liveFalseStreakByThread.delete(tid);
       ensureLiveStartedAt(tid);

@@ -46,6 +46,14 @@ async function fixture(t, mode, options = {}) {
     'if (kind === "named") {',
     '  const hasConfig = args.includes("--config");',
     '  if (!scopedToken && !hasConfig) process.exit(3);',
+    '  if (process.env.FIXTURE_MODE === "named-retry" && count <= 2) {',
+    '    process.stderr.write("TLS handshake with edge error: EOF\\n");',
+    '    process.exit(1);',
+    '  }',
+    '  if (process.env.FIXTURE_MODE === "fixed-recover" && count <= 3) {',
+    '    process.stderr.write("fixed edge temporarily unreachable\\n");',
+    '    process.exit(1);',
+    '  }',
     '  process.stderr.write("Registered tunnel connection\\n");',
     '} else if (kind === "ssh") {',
     '  process.stderr.write("https://mock.run.pinggy-free.link\\n");',
@@ -362,4 +370,59 @@ test("a failure of the local health check neither tears down the tunnel nor leav
   assert.equal((await events()).length, 1);
   local = true;
   await waitFor(() => tunnel.statusSnapshot().healthState === "healthy");
+});
+
+test("Named Tunnel 支持跳过阻塞预检并按 IPv4/QUIC 多协议自动兜底重连", async (t) => {
+  let initialPublicProbe = true;
+  const { tunnel, events } = await fixture(t, "named-retry", {
+    authGateway: { fixedPublicUrl: FIXED },
+    tunnelToken: MOCK_TOKEN,
+    fetchImpl: async (url) => {
+      if (url.startsWith(FIXED) && initialPublicProbe) {
+        initialPublicProbe = false;
+        return new Response(null, { status: 530 });
+      }
+      return OK();
+    },
+  });
+  const result = await tunnel.start({ includeSecrets: false });
+  assert.equal(result.provider, "fixed");
+  assert.equal(result.publicUrl, FIXED);
+  assert.equal(result.healthState, "healthy");
+  const namedAttempts = (await events()).filter((e) => e.kind === "named");
+  assert.equal(namedAttempts.length, 3);
+  assert.ok(namedAttempts.every((e) => e.args.includes("--no-prechecks") && e.scopedToken));
+  assert.equal(namedAttempts[0].hasProxy, true);
+  assert.ok(namedAttempts[0].args.includes("http2"));
+  assert.equal(namedAttempts[1].hasProxy, false);
+  assert.ok(namedAttempts[1].args.includes("--edge-ip-version"));
+  assert.ok(namedAttempts[1].args.includes("http2"));
+  assert.equal(namedAttempts[2].hasProxy, false);
+  assert.ok(namedAttempts[2].args.includes("quic"));
+});
+
+test("固定线路短暂故障降级到临时 cloudflared 后，按短间隔快速回切固定域名", async (t) => {
+  let fixedReady = false;
+  const { tunnel, events, logs } = await fixture(t, "fixed-recover", {
+    authGateway: { fixedPublicUrl: FIXED },
+    tunnelToken: MOCK_TOKEN,
+    healthIntervalMs: 20,
+    preferredRetryMs: 10 * 60_000,
+    fixedRetryMs: 30,
+    fetchImpl: async (url) => {
+      if (url.startsWith(FIXED)) {
+        return fixedReady ? OK() : new Response(null, { status: 530 });
+      }
+      return OK();
+    },
+  });
+  const initial = await tunnel.start({ includeSecrets: false });
+  assert.equal(initial.provider, "cloudflared");
+  assert.equal(initial.isEphemeral, true);
+  fixedReady = true;
+  await waitFor(() => tunnel.statusSnapshot().provider === "fixed", 4_000);
+  assert.equal(tunnel.statusSnapshot().publicUrl, FIXED);
+  assert.equal(tunnel.statusSnapshot().isEphemeral, false);
+  assert.ok(logs.some((line) => line.includes("切换 cloudflared -> fixed")));
+  assert.equal((await events()).filter((e) => e.kind === "cloudflared").length, 1);
 });

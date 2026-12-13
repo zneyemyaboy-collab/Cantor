@@ -323,11 +323,19 @@ test("mobile.js running-state, elapsed timer reset, thinking label unification, 
   assert.equal(sandbox.formatLivePhaseLabel("Read · C:/repo/mobile.js", "antigravity"), "查看文件 · mobile.js");
   assert.equal(sandbox.formatLivePhaseLabel("web_fetch", "deepseek"), "读取网页…");
   assert.equal(sandbox.formatLivePhaseLabel("web_search", "deepseek"), "搜索…");
+  assert.equal(sandbox.formatLivePhaseLabel("glob", "deepseek"), "搜索…");
+  assert.equal(sandbox.formatLivePhaseLabel("grep · server.mjs", "deepseek"), "搜索 · server.mjs");
+  assert.equal(sandbox.formatLivePhaseLabel("pwsh · Get-Process node", "deepseek"), "运行命令 · Get-Process node");
 
-  // 2b. renderLiveTurn deduplicates bottom status when thought stream or running tool row already shows the same tool
+  // 2b. Single live status indicator: renderChatStream omits stacked duplicate spinning tool rows during live turn,
+  // renderLiveTurn surfaces active tool verb/target in the sole bottom indicator, and terminal acp_tool_update transitions back to thinking.
+  const renderStreamFn = extractFn("renderChatStream");
+  assert.match(renderStreamFn, /if \(row\.status === "running" && isTrailingLiveTurn\) continue;/);
+  assert.doesNotMatch(renderStreamFn, /cc-step-list is-flat/);
   const renderLiveFn = extractFn("renderLiveTurn");
   assert.match(renderLiveFn, /if \(showThought && !isThinkingPhaseText\(displayPhase\)/);
-  assert.match(renderLiveFn, /activeToolVerbs\.has\(phaseHead\)/);
+  assert.match(renderLiveFn, /const runningTraces = \[\];/);
+  assert.match(src, /const isTerminalToolUpdate = evt\.type === "acp_tool_update"/);
 
   // 3. ensureLiveStartedAt advances when a newer turn startedAt arrives instead of sticking at old 1h+ time
   const nowSec = Math.floor(Date.now() / 1000);

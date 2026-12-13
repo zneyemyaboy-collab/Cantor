@@ -67,6 +67,52 @@ function userMessage(id, text, images) {
   };
 }
 
+export function hasNonEmptyToolInput(val) {
+  if (val === null || val === undefined) return false;
+  if (typeof val === "string") return val.trim().length > 0;
+  if (Array.isArray(val)) return val.length > 0;
+  if (typeof val === "object") return Object.keys(val).length > 0;
+  return true;
+}
+
+export function extractAcpToolInput(update) {
+  if (!update || typeof update !== "object") return null;
+  for (const candidate of [update.rawInput, update.arguments, update.input]) {
+    if (hasNonEmptyToolInput(candidate)) return candidate;
+  }
+  if (Array.isArray(update.locations)) {
+    const loc = update.locations.find((entry) => entry && typeof entry.path === "string" && entry.path.trim());
+    if (loc) return { path: loc.path.trim() };
+  }
+  return null;
+}
+
+export function summarizeAcpToolPhase(toolName, args, locations = null) {
+  const cleanName = String(toolName || "").replace(/\s+/g, " ").trim();
+  if (!cleanName) return "";
+  if (/[·:]\s*\S/.test(cleanName)) return cleanName;
+  let obj = args;
+  if (typeof obj === "string" && obj.trim().startsWith("{")) {
+    try { obj = JSON.parse(obj); } catch {}
+  }
+  let target = "";
+  if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+    const raw = obj.CommandLine || obj.command || obj.cmd || obj.script
+      || obj.Path || obj.path || obj.filePath || obj.file_path || obj.TargetFile
+      || obj.url || obj.uri || obj.href
+      || obj.query || obj.Query || obj.pattern || obj.toolSummary || "";
+    if (typeof raw === "string" && raw.trim()) target = raw.trim();
+  }
+  if (!target && Array.isArray(locations)) {
+    const loc = locations.find((entry) => entry && typeof entry.path === "string" && entry.path.trim());
+    if (loc) target = loc.path.trim();
+  }
+  if (!target) return cleanName;
+  const singleLine = target.replace(/\s+/g, " ").trim();
+  const clipped = singleLine.length > 64 ? `${singleLine.slice(0, 64)}…` : singleLine;
+  return `${cleanName} · ${clipped}`;
+}
+
 function isSessionLoadUnsupportedError(error) {
   if (!error) return false;
   if (Number(error.code) === -32601) return true;
@@ -726,20 +772,40 @@ export class GenericAcpProvider {
           server: this.id,
         };
         active.turn.items.push(item);
+      } else if (update.title && (
+        !item.tool
+        || item.tool === `${this.label} 工具`
+        || (String(update.title).length > String(item.tool).length && String(update.title).toLowerCase().includes(String(item.tool).toLowerCase()))
+      )) {
+        item.tool = update.title;
       }
-      if (update.rawInput && !item.arguments) item.arguments = update.rawInput;
-      if (update.status) item.status = update.status;
+      const incomingInput = extractAcpToolInput(update);
+      if (incomingInput && !hasNonEmptyToolInput(item.arguments)) {
+        item.arguments = incomingInput;
+      }
+      if (update.status) {
+        item.status = update.status;
+      } else if (type === "tool_call" && !item.status) {
+        item.status = "in_progress";
+      }
       if (update.content) item.result = { content: update.content };
       const stLower = String(update.status || "").toLowerCase();
+      let emittedUpdate = update;
       if (/^(?:completed|done|success|failed|error|cancelled|canceled)$/.test(stLower)) {
         const stillRunning = [...active.turn.items].reverse().find((entry) =>
-          entry.type === "mcpToolCall" && /^(?:in_?progress|running)$/i.test(String(entry.status || "")),
+          entry.type === "mcpToolCall" && /^(?:in_?progress|running|pending)$/i.test(String(entry.status || "")),
         );
-        active.phase = stillRunning?.tool || `${this.label} 思考中…`;
+        active.phase = stillRunning
+          ? (summarizeAcpToolPhase(stillRunning.tool, stillRunning.arguments) || stillRunning.tool)
+          : `${this.label} 思考中…`;
       } else {
-        active.phase = update.title || active.phase;
+        const enrichedTitle = summarizeAcpToolPhase(update.title || item.tool, item.arguments, update.locations);
+        active.phase = enrichedTitle || active.phase;
+        if (enrichedTitle && enrichedTitle !== update.title) {
+          emittedUpdate = { ...update, title: enrichedTitle };
+        }
       }
-      this.#emit("acp_tool_update", thread.rawId, { turnId: active.turn.id, update });
+      this.#emit("acp_tool_update", thread.rawId, { turnId: active.turn.id, update: emittedUpdate });
     } else if (type === "plan") {
       active.planEntries = Array.isArray(update.entries) ? update.entries : [];
       active.seq += 1;

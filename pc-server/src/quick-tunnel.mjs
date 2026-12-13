@@ -667,6 +667,7 @@ export class QuickTunnelManager {
   #healthIntervalMs;
   #healthTimeoutMs;
   #preferredRetryMs;
+  #fixedRetryMs;
   #retryDelayMs;
   #state;
   #active = null;
@@ -674,6 +675,7 @@ export class QuickTunnelManager {
   #lastFailureReason = "";
   #failedProbes = 0;
   #nextPreferredProbe = 0;
+  #fixedRetryAttempts = 0;
   #reconnectCount = 0;
   #consecutiveRetries = 0;
   #controller = null;
@@ -699,6 +701,7 @@ export class QuickTunnelManager {
     healthIntervalMs = 30_000,
     healthTimeoutMs = 8_000,
     preferredRetryMs = 10 * 60_000,
+    fixedRetryMs,
     retryDelayMs = 3_000,
   } = {}) {
     this.setTargetOrigin(targetOrigin);
@@ -716,6 +719,9 @@ export class QuickTunnelManager {
     this.#healthIntervalMs = healthIntervalMs;
     this.#healthTimeoutMs = healthTimeoutMs;
     this.#preferredRetryMs = preferredRetryMs;
+    const envFixedRetryMs = Number(env?.AGENT_CONTROL_TUNNEL_FIXED_RETRY_MS);
+    const defaultFixedRetryMs = Number.isFinite(envFixedRetryMs) && envFixedRetryMs >= 1_000 ? envFixedRetryMs : 30_000;
+    this.#fixedRetryMs = fixedRetryMs !== undefined ? fixedRetryMs : Math.min(defaultFixedRetryMs, preferredRetryMs);
     this.#retryDelayMs = retryDelayMs;
     this.#state = this.#disabled ? "disabled" : "stopped";
   }
@@ -808,13 +814,31 @@ export class QuickTunnelManager {
     return remote.bootId === local.bootId ? "" : "公网返回了其他 Cantor 实例";
   }
 
+  #configuredFixedUrl() {
+    try {
+      return normalizeFixedPublicUrl(this.#env.AGENT_CONTROL_FIXED_PUBLIC_URL || this.#authGateway?.fixedPublicUrl);
+    } catch {
+      return "";
+    }
+  }
+
+  #nextPreferredDelay(active) {
+    if (active && this.#configuredFixedUrl() && active.provider !== "fixed" && active.provider !== "tailscale_funnel") {
+      const step = Math.min(2, Math.max(0, this.#fixedRetryAttempts));
+      const multiplier = step === 0 ? 1 : (step === 1 ? 1.5 : 2);
+      return Math.round(this.#fixedRetryMs * multiplier);
+    }
+    return this.#preferredRetryMs;
+  }
+
   async #activate(candidate) {
     const previous = this.#active;
     this.#active = { healthState: "checking", ...candidate, startedAt: Date.now() };
     this.#state = "running";
     this.#lastError = "";
     this.#failedProbes = 0;
-    this.#nextPreferredProbe = Date.now() + this.#preferredRetryMs;
+    this.#fixedRetryAttempts = 0;
+    this.#nextPreferredProbe = Date.now() + this.#nextPreferredDelay(this.#active);
     this.#consecutiveRetries = 0;
     this.#log(previous ? "切换 " + previous.provider + " -> " + candidate.provider : "启用 " + candidate.provider);
     this.#emitState();
@@ -880,10 +904,15 @@ export class QuickTunnelManager {
       this.#emitState();
     }
 
-    if (this.#autoReconnect && FALLBACK_PROVIDERS.has(active.provider) && Date.now() >= this.#nextPreferredProbe) {
-      this.#nextPreferredProbe = Date.now() + this.#preferredRetryMs;
-      this.#log(active.provider + " 保持在线，探测固定线路及 cloudflared");
-      const candidate = await this.#selectCandidate(15_000, signal, { preferredOnly: true, local });
+    const hasFixed = Boolean(this.#configuredFixedUrl());
+    const canUpgradeFromActive = FALLBACK_PROVIDERS.has(active.provider)
+      || (hasFixed && active.provider === "cloudflared");
+    if (this.#autoReconnect && canUpgradeFromActive && Date.now() >= this.#nextPreferredProbe) {
+      this.#fixedRetryAttempts += 1;
+      this.#nextPreferredProbe = Date.now() + this.#nextPreferredDelay(active);
+      const fixedOnly = hasFixed && active.provider === "cloudflared";
+      this.#log(active.provider + (fixedOnly ? " 保持在线，探测固定线路" : " 保持在线，探测固定线路及 cloudflared"));
+      const candidate = await this.#selectCandidate(15_000, signal, { preferredOnly: true, fixedOnly, local });
       if (!candidate) return;
       if (signal.aborted || this.#active !== active || candidate.connection?.ended) {
         if (candidate.connection) await this.#terminateChild(candidate.connection);
@@ -1051,6 +1080,31 @@ export class QuickTunnelManager {
     ];
   }
 
+  #fixedCloudflaredAttempts(bin) {
+    const rawProtocol = String(this.#env.AGENT_CONTROL_CLOUDFLARED_PROTOCOL || "").trim().toLowerCase();
+    const protocol = ["http2", "quic", "auto"].includes(rawProtocol) ? rawProtocol : "http2";
+    const baseEnv = this.#token ? { ...this.#env, TUNNEL_TOKEN: this.#token } : this.#env;
+    const directEnv = Object.fromEntries(Object.entries(baseEnv).filter(([key]) => !PROXY_ENV_KEYS.has(key.toLowerCase())));
+    const sourceLabel = this.#token ? "Cloudflare Named Tunnel" : "Cloudflare Named Tunnel (local config)";
+    const make = (detail, env, mode, ipv4 = false) => ({
+      provider: "fixed",
+      strategy: `${sourceLabel} · ${detail}`,
+      bin,
+      env,
+      args: [
+        "tunnel", "--no-autoupdate", "--no-prechecks", "--protocol", mode,
+        ...(ipv4 ? ["--edge-ip-version", "4"] : []),
+        ...(this.#token ? [] : ["--config", this.#configPath]),
+        "run",
+      ],
+    });
+    return [
+      make(`首选 ${protocol}（保留当前环境）`, baseEnv, protocol, false),
+      make("切换 IPv4，清除代理环境变量", directEnv, protocol === "auto" ? "http2" : protocol, true),
+      make("切换传输协议及 IPv4", directEnv, protocol === "quic" ? "http2" : "quic", true),
+    ];
+  }
+
   #resolveSshFallbacks() {
     if (/^(0|false|off)$/i.test(String(this.#env.AGENT_CONTROL_TUNNEL_SSH_FALLBACK || "").trim())) return [];
     const bin = resolveExecutableCrossPlatform({
@@ -1113,33 +1167,29 @@ export class QuickTunnelManager {
       if (existing) return existing;
       const hasLocalConfig = Boolean(this.#configPath && existsSync(this.#configPath));
       if (provider === "fixed" && (this.#token || hasLocalConfig) && bin && !local.reason) {
-        const end = Date.now() + waitReadyMs;
-        let candidate;
-        try {
-          const runArgs = this.#token
-            ? ["tunnel", "--no-autoupdate", "--protocol", "http2", "run"]
-            : ["tunnel", "--no-autoupdate", "--protocol", "http2", "--config", this.#configPath, "run"];
-          const runEnv = this.#token ? { ...this.#env, TUNNEL_TOKEN: this.#token } : this.#env;
-          candidate = await this.#runAttempt({
-            bin,
-            provider: "fixed",
-            strategy: this.#token ? "Cloudflare Named Tunnel" : "Cloudflare Named Tunnel (local config)",
-            args: runArgs,
-            env: runEnv,
-            publicUrl: fixedUrl,
-          }, waitReadyMs, signal);
-          do {
+        const attempts = this.#fixedCloudflaredAttempts(bin);
+        for (const [index, attempt] of attempts.entries()) {
+          const budget = Math.min(waitReadyMs, index === 0 ? 12_000 : 10_000);
+          let candidate;
+          try {
+            candidate = await this.#runAttempt({
+              ...attempt,
+              publicUrl: fixedUrl,
+            }, budget, signal);
+            const healthEnd = Date.now() + Math.min(waitReadyMs, 8_000);
+            do {
+              signal.throwIfAborted();
+              if (candidate.connection.ended) throw tunnelError("Named Tunnel 进程在探活期间退出");
+              const reason = await this.#publicHealth(fixedUrl, local, signal);
+              if (!reason) return { ...candidate, healthState: "healthy" };
+              if (Date.now() >= healthEnd) throw tunnelError(reason);
+              await sleep(Math.min(healthEnd - Date.now(), 1_000), undefined, { signal });
+            } while (true);
+          } catch (err) {
+            if (candidate) await this.#terminateChild(candidate.connection);
             signal.throwIfAborted();
-            if (candidate.connection.ended) throw tunnelError("Named Tunnel 进程在探活期间退出");
-            const reason = await this.#publicHealth(fixedUrl, local, signal);
-            if (!reason) return { ...candidate, healthState: "healthy" };
-            if (Date.now() >= end) throw tunnelError(reason);
-            await sleep(Math.min(end - Date.now(), 1_000), undefined, { signal });
-          } while (true);
-        } catch (err) {
-          if (candidate) await this.#terminateChild(candidate.connection);
-          signal.throwIfAborted();
-          this.#failure("fixed", err?.message || err);
+            this.#failure("fixed", err?.message || err);
+          }
         }
       }
     } else if (this.#token || this.#configPath) {
@@ -1158,10 +1208,11 @@ export class QuickTunnelManager {
   }
 
 
-  async #selectCandidate(waitReadyMs, signal, { preferredOnly = false, local = null } = {}) {
+  async #selectCandidate(waitReadyMs, signal, { preferredOnly = false, fixedOnly = false, local = null } = {}) {
     const bin = resolveCloudflaredExecutable(this.#env, { platform: this.#platform });
     const fixed = await this.#selectFixed(bin, waitReadyMs, signal, local);
     if (fixed) return fixed;
+    if (fixedOnly) return null;
     this.#log("固定线路未就绪，尝试临时线路");
     const quickAttempts = bin ? this.#cloudflaredAttempts(bin) : [];
     const fallbacks = preferredOnly ? [] : this.#resolveSshFallbacks();
@@ -1246,6 +1297,7 @@ export class QuickTunnelManager {
     this.#state = this.#disabled ? "disabled" : "stopped";
     this.#lastError = "";
     this.#consecutiveRetries = 0;
+    this.#fixedRetryAttempts = 0;
   }
 
   async stop({ revokeSessions = true } = {}) {

@@ -9,7 +9,12 @@ import { fileURLToPath } from "node:url";
 import { formatCompositeThreadId, isValidProvider } from "../src/composite-id.mjs";
 import { ProviderHub } from "../src/provider-hub.mjs";
 import { discoverAutoAcpSpecs, loadCustomCliSpecs } from "../src/providers/generic-acp-catalog.mjs";
-import { GenericAcpProvider } from "../src/providers/generic-acp-provider.mjs";
+import {
+  GenericAcpProvider,
+  extractAcpToolInput,
+  hasNonEmptyToolInput,
+  summarizeAcpToolPhase,
+} from "../src/providers/generic-acp-provider.mjs";
 import { TerminalService } from "../src/terminal-service.mjs";
 
 const MOCK_ACP_CLI = fileURLToPath(new URL("./helpers/mock-acp-cli.mjs", import.meta.url));
@@ -360,4 +365,31 @@ test("cancelling while a session is still loading cannot start a prompt later", 
   await assert.rejects(sent, { code: "turn_cancelled" });
   assert.equal(events.filter(e => e.type === "turn_started").length, 0);
   assert.equal((await provider.getActivity("default", rawId)).live, false);
+});
+
+test("ACP tool input helpers ignore empty objects and build concise phase labels", () => {
+  assert.equal(hasNonEmptyToolInput({}), false);
+  assert.equal(hasNonEmptyToolInput("   "), false);
+  assert.equal(hasNonEmptyToolInput({ command: "Get-Process" }), true);
+
+  assert.deepEqual(
+    extractAcpToolInput({ rawInput: {}, arguments: { command: "Get-Process node" } }),
+    { command: "Get-Process node" },
+  );
+  assert.deepEqual(
+    extractAcpToolInput({ rawInput: {}, locations: [{ path: "C:/Cantor/pc-server/src/server.mjs" }] }),
+    { path: "C:/Cantor/pc-server/src/server.mjs" },
+  );
+  assert.equal(
+    summarizeAcpToolPhase("pwsh", { command: "Get-Process node" }),
+    "pwsh · Get-Process node",
+  );
+  assert.equal(
+    summarizeAcpToolPhase("read", null, [{ path: "C:/Cantor/pc-server/src/server.mjs" }]),
+    "read · C:/Cantor/pc-server/src/server.mjs",
+  );
+  assert.equal(
+    summarizeAcpToolPhase("pwsh · already summarized", { command: "ignored" }),
+    "pwsh · already summarized",
+  );
 });
