@@ -231,11 +231,10 @@ export class UploadStore {
     this.#pruning = this.#pruning.then(() => pruneUploadsDir(this.#root, {
       keepBatchName: batch.folder, pinned: this.#pinned,
     })).catch(() => {});
-    await this.#pruning;
     return batch.saved;
   }
 
-  async upload({ threadId = "", files, operation = "", uploadId, index, offset, dataBase64 } = {}) {
+  async upload({ threadId = "", files, operation = "", uploadId, index, offset, dataBase64, keepRefs = false } = {}) {
     if (this.#closed) throw error(409, "上传服务已关闭");
     threadId = String(threadId).trim();
     if (!operation) {
@@ -247,11 +246,18 @@ export class UploadStore {
           for (let n = 0; n < bytes.length; n += CHUNK) await this.#part(batch, i, n, bytes.subarray(n, n + CHUNK));
         }
         const result = await this.#commit(batch);
+        if (keepRefs) return result;
         return { ...result, files: result.files.map(({ uploadRef, ...file }) => file) };
       })();
       batch.tail = job.catch(() => {});
       try { return await job; }
-      finally { await this.#discard(batch); }
+      catch (err) {
+        await this.#discard(batch);
+        throw err;
+      }
+      finally {
+        if (!keepRefs) await this.#discard(batch);
+      }
     }
     if (operation === "begin") {
       const batch = await this.#begin(threadId, files);

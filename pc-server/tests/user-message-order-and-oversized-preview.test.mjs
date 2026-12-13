@@ -297,4 +297,91 @@ test("mobile.js renders non-steer pending user messages before their target turn
   assert.match(renderedParts[0], /继续/);
   assert.match(renderedParts[1], /正在执行第一步/);
   assert.match(renderedParts[2], /is-optimistic[\s\S]*先别改配色/);
+
+  // Case 4: Antigravity concurrent steer reuses synthetic agy-turn-* ID, then settles as agy-step-* turns.
+  // Must neither duplicate the steered bubble nor pin an earlier steer below newer turns.
+  const tid4 = "antigravity:desktop:steer-synthetic";
+  const initialAgyTurns = [
+    {
+      id: "agy-step-6765",
+      status: "completed",
+      startedAt: 1000,
+      items: [
+        { type: "userMessage", id: "u-init", content: [{ type: "text", text: "拉安卓进度" }] },
+        { type: "agentMessage", id: "a-init", text: "好的。" },
+      ],
+    },
+    {
+      id: "agy-turn-1797-abc",
+      status: "inProgress",
+      startedAt: 1010,
+      items: [
+        { type: "userMessage", id: "u-synth-0", content: [{ type: "text", text: "拉安卓进度" }] },
+      ],
+    },
+  ];
+  const steer1 = sandbox.addPendingUserMessage(tid4, "顺便帮我改名", initialAgyTurns, {
+    displayText: "顺便帮我改名",
+    isSteer: true,
+  });
+  steer1.turnId = "agy-turn-1797-abc";
+
+  // 4a: Server mirrors steered prompt inside the reused synthetic turn -> must reconcile away (no duplicate)
+  sandbox.state.activeThread = {
+    id: tid4,
+    live: true,
+    turns: [
+      initialAgyTurns[0],
+      {
+        id: "agy-turn-1797-abc",
+        status: "inProgress",
+        startedAt: 1015,
+        items: [{ type: "userMessage", id: "u-synth-1", content: [{ type: "text", text: "顺便帮我改名" }] }],
+      },
+    ],
+  };
+  sandbox.renderChatStream({ forceDom: true });
+  assert.equal(
+    renderedParts.filter((h) => h.includes("顺便帮我改名")).length,
+    1,
+    "steered prompt mirrored in synthetic agy-turn must not render twice",
+  );
+
+  // 4b: Multiple back-to-back steers settle as independent agy-step-* turns while agy-turn-* carries the newest steer
+  const steerA = sandbox.addPendingUserMessage(tid4, "改名为cantor", initialAgyTurns, {
+    displayText: "改名为cantor",
+    isSteer: true,
+  });
+  steerA.turnId = "agy-turn-1797-abc";
+  sandbox.state.activeThread = {
+    id: tid4,
+    live: true,
+    turns: [
+      initialAgyTurns[0],
+      {
+        id: "agy-step-6770",
+        status: "completed",
+        startedAt: 1020,
+        items: [{ type: "userMessage", id: "u-6770", content: [{ type: "text", text: "改名为cantor" }] }],
+      },
+      {
+        id: "agy-step-6798",
+        status: "completed",
+        startedAt: 1040,
+        items: [{ type: "userMessage", id: "u-6798", content: [{ type: "text", text: "修复重复气泡" }] }],
+      },
+      {
+        id: "agy-turn-1797-abc",
+        status: "inProgress",
+        startedAt: 1060,
+        items: [{ type: "userMessage", id: "u-synth-3", content: [{ type: "text", text: "检查顺序" }] }],
+      },
+    ],
+  };
+  sandbox.renderChatStream({ forceDom: true });
+  const userOrder = renderedParts.filter((h) => h.includes("msg-user-wrap"));
+  assert.equal(userOrder.length, 4, "settled steers must reconcile with zero stale trailing duplicates");
+  assert.match(userOrder[1], /改名为cantor/);
+  assert.match(userOrder[2], /修复重复气泡/);
+  assert.match(userOrder[3], /检查顺序/);
 });

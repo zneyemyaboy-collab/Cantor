@@ -7,7 +7,7 @@
 ### Added
 
 - Swipe through batches of more than four images or open the full grid. New images are flagged without moving the current page. Page numbers sit closer to wide images. Three portrait images now appear side by side without cropping. Tap an image to download the original.
-- HarmonyOS keeps separate connections for computers sharing a relay. Automatic failover checks the computer identity.
+- Both HarmonyOS and Android keep separate connections for computers sharing a relay, verify computer identity on automatic failover with exponential recovery backoff, receive system/WeChat shared files and text directly, and guard multi-file uploads and downloads per paired profile.
 - Check whether a request arrived after losing a response. Uncertain queued requests wait for your review before retrying.
 - Load earlier messages from the top of a chat and expand steps on demand without losing your reading position.
 
@@ -15,13 +15,14 @@
 
 - Landscape and portrait images placed side by side now share the same height. In a group of three, the larger image lines up with the two smaller ones. All images keep their original proportions.
 - Codex and Antigravity share the same expandable activity summaries. The latest message appears without a progress label or update count. Intermediate images appear below the summary as results arrive. Paired views use thumbnails, open larger previews on tap and preserve the originals for download. Long timelines load on demand. Final answers, questions and attachments stay separate.
-- Open the thread list faster and upload large files in chunks. HarmonyOS stays responsive while saving downloads and receiving shared files.
+- Faster thread list loading, 4-way concurrent chunked uploads, background pre-compression and pre-upload on file selection with reference-based image delivery to eliminate double uploads, plus responsive download and system-share handling on HarmonyOS and Android.
 
 ### Fixed
 
 - A Team workspace with quota remaining could show an old exhausted state or another account’s usage. Real limits and spending restrictions still appear.
 - Repeated messages could merge, late replies could replace newer data, and follow-ups could interrupt a running task. Duplicate approvals are now rejected.
 - Restored updates after disconnects and fixed attachment mix-ups when switching computers, overlapping downloads and incomplete system shares.
+- Fixed duplicate bubbles and inverted ordering when steering reused synthetic turns, deduplicated DeepSeek's bottom status bar against active tool rows, and aligned markdown blockquotes and composer attachment placement with Claude's mobile style.
 
 - A truncated file link in an older message no longer blocks conversation loading or other image previews. On older servers, the mobile page retries only the affected conversation using a compatible read. File names containing a literal percent sign work again. Error toasts no longer block the remove-attachment button.
 

@@ -684,6 +684,7 @@ export class GenericAcpProvider {
     if (type === "agent_message_chunk" || type === "agent_thought_chunk") {
       const thought = type === "agent_thought_chunk";
       const text = update.content?.text || "";
+      active.phase = thought ? `${this.label} 思考中…` : `${this.label} 回复中…`;
       const id = `${active.turn.id}:${thought ? "thought" : "agent"}:${active.segment}`;
       let item = active.turn.items.find((entry) => entry.id === id);
       if (!item) {
@@ -705,7 +706,6 @@ export class GenericAcpProvider {
         active.text = "";
         active.thought = "";
       }
-      active.phase = update.title || active.phase;
       const id = String(update.toolCallId || update.id);
       let item = active.turn.items.find((entry) => entry.id === id);
       if (!item) {
@@ -717,8 +717,18 @@ export class GenericAcpProvider {
         };
         active.turn.items.push(item);
       }
+      if (update.rawInput && !item.arguments) item.arguments = update.rawInput;
       if (update.status) item.status = update.status;
       if (update.content) item.result = { content: update.content };
+      const stLower = String(update.status || "").toLowerCase();
+      if (/^(?:completed|done|success|failed|error|cancelled|canceled)$/.test(stLower)) {
+        const stillRunning = [...active.turn.items].reverse().find((entry) =>
+          entry.type === "mcpToolCall" && /^(?:in_?progress|running)$/i.test(String(entry.status || "")),
+        );
+        active.phase = stillRunning?.tool || `${this.label} 思考中…`;
+      } else {
+        active.phase = update.title || active.phase;
+      }
       this.#emit("acp_tool_update", thread.rawId, { turnId: active.turn.id, update });
     } else if (type === "plan") {
       active.planEntries = Array.isArray(update.entries) ? update.entries : [];

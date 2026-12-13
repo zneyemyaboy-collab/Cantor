@@ -24,6 +24,19 @@ test("upload rejects malformed base64 without publishing partial content, keeps 
   assert.equal((await readFile(files[0].path)).length, 0);
 });
 
+test("single-shot upload with keepRefs returns reusable image uploadRef without double transmission", async t => {
+  const { upload, hub } = await fixture(t);
+  const pngBytes = Buffer.from("fake-png-bytes-for-ref-test");
+  const res = await upload({
+    keepRefs: true,
+    files: [{ name: "shot.png", type: "image/png", dataBase64: pngBytes.toString("base64") }],
+  });
+  assert.equal(res.files.length, 1);
+  assert.ok(res.files[0].uploadRef, "keepRefs=true should retain uploadRef on single-shot image upload");
+  const [resolved] = await hub.resolveUploadedImages("a", [{ name: "shot.png", uploadRef: res.files[0].uploadRef }]);
+  assert.equal(resolved.dataUrl, "data:image/png;base64," + pngBytes.toString("base64"));
+});
+
 test("out of order chunks are byte-exact and retries cannot change a received part or publish twice", async t => {
   const { root, upload, hub } = await fixture(t);
   const first = Buffer.alloc(2 * 1024 * 1024, 0xab);

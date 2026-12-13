@@ -3310,7 +3310,8 @@ function cleanToolDisplayName(rawName) {
   if (/^(?:read|read_file|view_file|view_file_outline|view_code_item|open_file)$/i.test(s)) return "Read";
   if (/^(?:edit|edit_file|write_to_file|write_file|replace_file_content|multi_replace_file_content|apply_patch|apply_edits)$/i.test(s)) return "Edit";
   if (/batch_search$|^(?:grep_search|find_by_name|search_web|search|web_search|search_files|list_dir)$|quick_outline$|read_slices$/i.test(s)) return "Search";
-  if (/^(?:bash|shell|exec_command|run_command|execute_command|shell_command|run_terminal_command)$|run_checks$/i.test(s)) return "Bash";
+  if (/^(?:web_fetch|webfetch|fetch_url|fetch_web|read_url_content)$/i.test(s)) return "Fetch";
+  if (/^(?:bash|shell|pwsh|powershell|exec_command|run_command|execute_command|shell_command|run_terminal_command)$|run_checks$/i.test(s)) return "Bash";
   if (/^(?:view_image|image_view|generate_image|image_generation|imagegen)$/i.test(s)) return "Image";
   const stripped = s.replace(/^mcp_[a-z0-9_-]+?_(?:fast_)?/i, "").replace(/_/g, " ").trim();
   return stripped.length > 22 ? `${stripped.slice(0, 22)}…` : (stripped || s);
@@ -3613,10 +3614,19 @@ function formatLivePhaseLabel(rawPhase, provider = "") {
   }
 
   // Label native calls and equivalent ACP events with the same verbs.
-  const called = stripped.match(/^(?:正在调用\s*)?(read_file|view_file|view_code_item|view_file_outline|write_file|edit_file|write_to_file|replace_file_content|run_command|exec_command|shell_command|generate_image|view_image|grep_search|find_by_name|search_web)(?:\s*[·:\-]\s*|\s+)?(.*)$/i);
+  const phaseVerbs = {
+    bash: "运行命令", read: "查看文件", edit: "修改文件", search: "搜索", fetch: "读取网页", image: "图片", plan: "更新计划",
+  };
+  const called = stripped.match(/^(?:正在调用\s*)?(read_file|view_file|view_code_item|view_file_outline|write_file|edit_file|write_to_file|replace_file_content|run_command|exec_command|shell_command|pwsh|powershell|generate_image|view_image|grep_search|find_by_name|search_web|web_search|web_fetch|webfetch|fetch_url|fetch_web|read_url_content)(?:\s*[·:\-]\s*|\s+)?(.*)$/i);
   if (called) {
-    const verb = cleanToolDisplayName(called[1]).toLowerCase();
-    const label = stepVerbs[verb];
+    const rawTool = called[1].toLowerCase();
+    const mapped = cleanToolDisplayName(rawTool).toLowerCase();
+    const verb = phaseVerbs[mapped] ? mapped : (
+      /^(?:web_fetch|webfetch|fetch_url|fetch_web|read_url_content)$/.test(rawTool) ? "fetch"
+        : (/^(?:search_web|web_search|grep_search|find_by_name)$/.test(rawTool) ? "search"
+          : (/^(?:pwsh|powershell|run_command|exec_command|shell_command)$/.test(rawTool) ? "bash" : mapped))
+    );
+    const label = phaseVerbs[verb];
     const value = called[2].replace(/[…]+$/, "").trim();
     if (label) return value ? `${label} · ${verb === "bash" ? summarizeCommand(value) : shortFileTarget(value)}` : label + "…";
   }
@@ -3976,6 +3986,18 @@ function buildTraceItem(item, threadId = "") {
         const q = String(argsObj?.Query || argsObj?.query || argsObj?.pattern || argsObj?.toolSummary || "").trim();
         target = q.length > 36 ? `${q.slice(0, 36)}…` : q;
       }
+    } else if (verb === "Fetch") {
+      kind = "fetch";
+      const rawUrl = String(argsObj?.url || argsObj?.uri || argsObj?.href || argsObj?.Url || "").trim();
+      if (rawUrl) {
+        try {
+          const parsed = new URL(rawUrl);
+          const shortPath = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname.slice(0, 22) : "";
+          target = `${parsed.host}${shortPath}`;
+        } catch {
+          target = rawUrl.length > 34 ? `${rawUrl.slice(0, 34)}…` : rawUrl;
+        }
+      }
     } else if (verb === "Bash") {
       kind = "bash";
       const cmd = argsObj?.CommandLine || argsObj?.command || argsObj?.cmd || (Array.isArray(argsObj?.commands) ? argsObj.commands[0]?.command : "") || "";
@@ -4025,6 +4047,7 @@ function renderClaudeStepIconSvg(tr) {
     case "edit":
       return `<svg class="cc-tl-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.2 2.8l2 2-7.2 7.2-2.6.6.6-2.6z"/><path d="M9.6 4.4l2 2"/></svg>`;
     case "search":
+    case "fetch":
       return `<svg class="cc-tl-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><circle cx="7.2" cy="7.2" r="4.2"/><path d="M10.5 10.5L13.4 13.4"/></svg>`;
     case "bash":
       return `<svg class="cc-tl-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.2 5.2L6.4 8 3.2 10.8"/><path d="M8.2 11.2h4.6"/></svg>`;
@@ -4038,7 +4061,7 @@ function renderClaudeStepIconSvg(tr) {
 }
 
 const stepVerbs = {
-  bash: "运行命令", read: "查看文件", edit: "修改文件", search: "搜索", image: "图片", plan: "更新计划",
+  bash: "运行命令", read: "查看文件", edit: "修改文件", search: "搜索", fetch: "读取网页", image: "图片", plan: "更新计划",
 };
 function renderClaudeStepRowHtml(tr, { inTimeline = false, rowKey = "" } = {}) {
   const inlineMediaHtml = Array.isArray(tr.media) && tr.media.length
@@ -4501,10 +4524,30 @@ function addPendingUserMessage(threadId, text, currentTurns = [], extra = {}) {
     if (already) return already;
   }
   const turns = Array.isArray(currentTurns) ? currentTurns : [];
+  const syntheticRe = /^(?:agy|claude|grok)-turn-/;
   const anchor = turns.at(-1);
   const anchorId = anchor?.id || "";
+  const anchorIsSynthetic = syntheticRe.test(String(anchorId));
+  let settledAnchor = null;
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    if (!syntheticRe.test(String(turns[i]?.id || ""))) {
+      settledAnchor = turns[i];
+      break;
+    }
+  }
+  const settledAnchorId = settledAnchor?.id || "";
+  const anchorStartedAt = Number(anchor?.startedAt) || 0;
+  const anchorUserSameAsEntry = Boolean(
+    anchor && norm && (anchor.items || []).some((it) => {
+      if (it?.type !== "userMessage") return false;
+      return normalizeMsgText(extractUserMessageParts(it, threadId).text) === norm;
+    }),
+  );
   const baseUsers = (anchor?.items || []).filter(item => item?.type === "userMessage").length;
-  const peers = list.filter(e => e.normText === norm && e.anchorId === anchorId && e.baseUsers === baseUsers);
+  const peers = list.filter(e => e.normText === norm && (
+    (e.anchorId === anchorId && e.baseUsers === baseUsers)
+    || (anchorIsSynthetic && e.anchorIsSynthetic && e.settledAnchorId === settledAnchorId)
+  ));
   const samePending = peers.reduce((n, e) => Math.max(n, e.skipMatches + 1), 0);
   const displayText = typeof extra?.displayText === "string" ? extra.displayText.trim() : clean;
   const entry = {
@@ -4517,6 +4560,10 @@ function addPendingUserMessage(threadId, text, currentTurns = [], extra = {}) {
     isSteer: Boolean(extra?.isSteer),
     sentAt: Date.now(),
     anchorId, baseUsers, skipMatches: samePending,
+    anchorIsSynthetic,
+    settledAnchorId,
+    anchorStartedAt,
+    anchorUserSameAsEntry,
     queueId: extra.queueId || "",
     turnId: extra.turnId || "",
     baseTurnCount: turns.length,
@@ -4562,9 +4609,18 @@ function matchesPendingUserItem(entry, item, threadId) {
 }
 
 function pendingTurnIndex(entry, turns) {
-  if (entry.turnId) {
+  const syntheticRe = /^(?:agy|claude|grok)-turn-/;
+  if (entry.turnId && !syntheticRe.test(String(entry.turnId))) {
     const located = turns.findIndex(t => t.id === entry.turnId);
     if (located >= 0) return located;
+  }
+  if (entry.anchorId && !syntheticRe.test(String(entry.anchorId))) {
+    const index = turns.findIndex(t => t.id === entry.anchorId);
+    if (index >= 0) return Math.max(0, index + 1 - (entry.isSteer ? 1 : 0));
+  }
+  if (entry.settledAnchorId) {
+    const settledIdx = turns.findIndex(t => t.id === entry.settledAnchorId);
+    if (settledIdx >= 0) return settledIdx + 1;
   }
   const index = entry.anchorId ? turns.findIndex(t => t.id === entry.anchorId) : -1;
   const next = index >= 0 ? index + 1 : entry.baseTurnCount;
@@ -4582,20 +4638,27 @@ function reconcilePendingUserMessages(thread, turns) {
   const now = Date.now();
   const running = isThreadRunning(threadRef);
   const maxAge = running ? 600_000 : 90_000;
+  const syntheticRe = /^(?:agy|claude|grok)-turn-/;
   const kept = [];
   for (const entry of list) {
     if ((now - entry.sentAt) >= maxAge) continue;
     // A compact response can contain a rolling 30-turn window. A constant
     // array length does not mean the newest message has not arrived.
+    const turnIdIsSynthetic = syntheticRe.test(String(entry.turnId || ""));
     const start = pendingTurnIndex(entry, turns);
-    const identified = entry.turnId && turns[start]?.id === entry.turnId;
-    if (!identified && !entry.anchorId && entry.normText && countMatchingUserMessages(turns, entry.normText, tid) > entry.baseMatchCount) continue;
+    const identified = Boolean(entry.turnId && !turnIdIsSynthetic && turns[start]?.id === entry.turnId);
+    if (!identified && (!entry.anchorId || turnIdIsSynthetic || entry.anchorIsSynthetic) && entry.normText &&
+      countMatchingUserMessages(turns, entry.normText, tid) > entry.baseMatchCount) continue;
     let skip = identified && !entry.isSteer ? 0 : entry.skipMatches;
     let foundInNewTurn = false;
     for (let ti = start; ti < turns.length; ti++) {
       if (identified && ti !== start) break;
       const items = Array.isArray(turns[ti]?.items) ? turns[ti].items : [];
-      let prior = entry.isSteer && turns[ti]?.id === entry.anchorId ? entry.baseUsers : 0;
+      const isSynthTurn = syntheticRe.test(String(turns[ti]?.id || ""));
+      const shouldSkipAnchorUsers = entry.isSteer && turns[ti]?.id === entry.anchorId && (
+        !isSynthTurn || (entry.anchorUserSameAsEntry && !(Number(turns[ti]?.startedAt) > (entry.anchorStartedAt || 0)))
+      );
+      let prior = shouldSkipAnchorUsers ? entry.baseUsers : 0;
       for (const item of items) {
         if (item?.type !== "userMessage" || prior-- > 0) continue;
         if (matchesPendingUserItem(entry, item, tid) && skip-- <= 0) {
@@ -4935,21 +4998,26 @@ function renderChatStream({ forceDom = false } = {}) {
   const afterTurnPending = new Map();
   const trailingPending = [];
   for (const entry of pendingList) {
-    if (entry.isSteer) {
-      const steerIdx = prefix.length + pendingTurnIndex(entry, recent);
-      if (steerIdx < turns.length) {
-        const bucket = afterTurnPending.get(steerIdx) || [];
+    const isSyntheticSteer = Boolean(entry.isSteer && (entry.anchorIsSynthetic || /^(?:agy|claude|grok)-turn-/.test(String(entry.turnId || ""))));
+    const localIdx = pendingTurnIndex(entry, recent);
+    const globalIdx = prefix.length + localIdx;
+    if (entry.isSteer && !isSyntheticSteer) {
+      if (globalIdx < turns.length) {
+        const bucket = afterTurnPending.get(globalIdx) || [];
         bucket.push(entry);
-        afterTurnPending.set(steerIdx, bucket);
+        afterTurnPending.set(globalIdx, bucket);
       } else {
         trailingPending.push(entry);
       }
+    } else if (isSyntheticSteer && globalIdx < turns.length && /^(?:agy|claude|grok)-turn-/.test(String(turns[globalIdx]?.id || ""))) {
+      const bucket = afterTurnPending.get(globalIdx) || [];
+      bucket.push(entry);
+      afterTurnPending.set(globalIdx, bucket);
     } else {
-      const targetIdx = prefix.length + pendingTurnIndex(entry, recent);
-      if (targetIdx < turns.length) {
-        const bucket = beforeTurnPending.get(targetIdx) || [];
+      if (globalIdx < turns.length) {
+        const bucket = beforeTurnPending.get(globalIdx) || [];
         bucket.push(entry);
-        beforeTurnPending.set(targetIdx, bucket);
+        beforeTurnPending.set(globalIdx, bucket);
       } else {
         trailingPending.push(entry);
       }
@@ -5262,6 +5330,33 @@ function renderLiveTurn() {
   }
 
   if (running) {
+    let displayPhase = phase;
+    if (!isSendingCurrent && displayPhase !== "正在停止…") {
+      if (showThought && !isThinkingPhaseText(displayPhase) && !/回复中/.test(displayPhase)) {
+        displayPhase = `${providerName(t.provider)} 思考中…`;
+      } else {
+        const tailItems = Array.isArray(turns[turns.length - 1]?.items) ? turns[turns.length - 1].items : [];
+        const activeToolVerbs = new Set();
+        for (const it of tailItems) {
+          if (it?.type !== "mcpToolCall" && it?.type !== "toolCall" && it?.type !== "toolUse") continue;
+          if (!/^(?:in_?progress|running)$/i.test(String(it.status || ""))) continue;
+          const rawName = String(it.tool || it.name || it.toolName || "").trim();
+          const cleaned = cleanToolDisplayName(rawName);
+          if (rawName) activeToolVerbs.add(rawName.toLowerCase());
+          if (cleaned) {
+            activeToolVerbs.add(cleaned.toLowerCase());
+            const zh = stepVerbs[cleaned.toLowerCase()];
+            if (zh) activeToolVerbs.add(zh);
+          }
+        }
+        if (activeToolVerbs.size) {
+          const phaseHead = displayPhase.split("·")[0].replace(/[….\s]+$/, "").trim().toLowerCase();
+          if (activeToolVerbs.has(phaseHead) || activeToolVerbs.has(displayPhase.replace(/[….\s]+$/, "").trim().toLowerCase())) {
+            displayPhase = `${providerName(t.provider)} 执行中…`;
+          }
+        }
+      }
+    }
     const lastTurnStarted = turns.length ? Number(turns[turns.length - 1]?.startedAt || 0) : 0;
     const startedAtMs = ensureLiveStartedAt(t.id, lastTurnStarted);
     const elapsedMs = Math.max(0, Date.now() - startedAtMs);
@@ -5270,11 +5365,11 @@ function renderLiveTurn() {
     const existingLabel = workEl.querySelector(".agent-working-text");
     const existingElapsed = workEl.querySelector(".agent-working-elapsed");
     if (existingCanvas && existingLabel && existingElapsed) {
-      if (existingLabel.textContent !== phase) existingLabel.textContent = phase;
+      if (existingLabel.textContent !== displayPhase) existingLabel.textContent = displayPhase;
       if (existingElapsed.textContent !== elapsedLabel) existingElapsed.textContent = elapsedLabel;
       existingElapsed.hidden = !elapsedLabel;
     } else {
-      workEl.innerHTML = renderAgentWorkingIndicator(phase, elapsedLabel);
+      workEl.innerHTML = renderAgentWorkingIndicator(displayPhase, elapsedLabel);
       const c = workEl.querySelector(".agent-cube-canvas");
       if (c) drawAgentCubeFrame(c, performance.now());
     }
@@ -5506,14 +5601,14 @@ function readFileAsDataUrl(file) {
 
 function compressImageIfNeeded(file, rawDataUrl) {
   return new Promise((resolve) => {
-    if (!/^image\/(jpeg|jpg|png|webp)$/i.test(file.type || "") || file.size <= 900 * 1024) {
+    if (!/^image\/(jpeg|jpg|png|webp)$/i.test(file.type || "") || file.size <= 300 * 1024) {
       resolve(rawDataUrl);
       return;
     }
     const img = new Image();
     img.onload = () => {
       try {
-        const maxSide = 2048;
+        const maxSide = 1600;
         let { width, height } = img;
         if (width > maxSide || height > maxSide) {
           const ratio = Math.min(maxSide / width, maxSide / height);
@@ -5529,8 +5624,8 @@ function compressImageIfNeeded(file, rawDataUrl) {
           return;
         }
         ctx.drawImage(img, 0, 0, width, height);
-        const compressed = canvas.toDataURL("image/jpeg", 0.88);
-        resolve(compressed.length < rawDataUrl.length ? compressed : rawDataUrl);
+        const compressed = canvas.toDataURL("image/jpeg", 0.82);
+        resolve(compressed.length < rawDataUrl.length * 0.92 ? compressed : rawDataUrl);
       } catch {
         resolve(rawDataUrl);
       }
@@ -5538,6 +5633,79 @@ function compressImageIfNeeded(file, rawDataUrl) {
     img.onerror = () => resolve(rawDataUrl);
     img.src = rawDataUrl;
   });
+}
+
+async function compressImageToBlob(file) {
+  if (!file || !/^image\/(jpeg|jpg|png|webp)$/i.test(file.type || "") || file.size <= 300 * 1024) {
+    return null;
+  }
+  let bmp = null;
+  try {
+    const maxSide = 1600;
+    let width = 0, height = 0, source = null;
+    if (typeof globalThis.createImageBitmap === "function") {
+      bmp = await globalThis.createImageBitmap(file);
+      width = bmp.width;
+      height = bmp.height;
+      source = bmp;
+    } else {
+      const objUrl = URL.createObjectURL(file);
+      try {
+        const img = await new Promise((resolve, reject) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = reject;
+          el.src = objUrl;
+        });
+        width = img.naturalWidth || img.width;
+        height = img.naturalHeight || img.height;
+        source = img;
+      } finally {
+        try { URL.revokeObjectURL(objUrl); } catch {}
+      }
+    }
+    if (!source || !width || !height) return null;
+    if (width > maxSide || height > maxSide) {
+      const ratio = Math.min(maxSide / width, maxSide / height);
+      width = Math.max(1, Math.round(width * ratio));
+      height = Math.max(1, Math.round(height * ratio));
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.drawImage(source, 0, 0, width, height);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.82));
+    if (!blob || blob.size <= 0 || blob.size >= file.size * 0.92) return null;
+    const baseName = (file.name || "image").replace(/\.(png|webp|jpeg|jpg)$/i, "") + ".jpg";
+    return { blob, type: "image/jpeg", name: baseName };
+  } catch {
+    return null;
+  } finally {
+    try { bmp?.close?.(); } catch {}
+  }
+}
+
+function prewarmChatAttachment(item, threadId) {
+  if (!item || !item.file || !threadId || item._preupload) return;
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  item._preuploadAbort = controller;
+  const promise = uploadAttachments(threadId, [item], {
+    post: apiPost,
+    read: readFileAsDataUrl,
+    compress: compressImageIfNeeded,
+    compressBlob: compressImageToBlob,
+    signal: controller?.signal,
+  }).then((res) => {
+    if (controller?.signal?.aborted) return null;
+    return {
+      threadId,
+      savedFile: res.savedFiles?.[0] || null,
+      image: res.images?.[0] || null,
+    };
+  }).catch(() => null);
+  item._preupload = { threadId, promise };
 }
 
 function getAttachList(target) {
@@ -5610,7 +5778,7 @@ async function addAttachments(target, fileList) {
     const isVideo = mime.startsWith("video/") || /\.(mp4|mov|webm|mkv|avi|m4v)$/i.test(file.name);
     const isAudio = mime.startsWith("audio/") || /\.(mp3|wav|m4a|aac|ogg|flac)$/i.test(file.name);
     const previewUrl = isImage ? URL.createObjectURL(file) : "";
-    list.push({
+    const entry = {
       id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       file,
       name: file.name || "未命名文件",
@@ -5620,7 +5788,11 @@ async function addAttachments(target, fileList) {
       isVideo,
       isAudio,
       previewUrl,
-    });
+    };
+    list.push(entry);
+    if (target === "chat" && state.activeThreadId) {
+      prewarmChatAttachment(entry, state.activeThreadId);
+    }
     totalBytes += file.size || 0;
   }
   renderAttachStrip(target);
@@ -5631,6 +5803,7 @@ function removeAttachment(target, id) {
   const idx = list.findIndex((item) => item.id === id);
   if (idx < 0) return;
   const [removed] = list.splice(idx, 1);
+  try { removed?._preuploadAbort?.abort(); } catch {}
   if (removed?.previewUrl) {
     try { URL.revokeObjectURL(removed.previewUrl); } catch {}
   }
@@ -5640,6 +5813,7 @@ function removeAttachment(target, id) {
 function clearAttachments(target) {
   const list = getAttachList(target);
   for (const item of list) {
+    try { item?._preuploadAbort?.abort(); } catch {}
     if (item?.previewUrl) {
       try { URL.revokeObjectURL(item.previewUrl); } catch {}
     }
@@ -5650,36 +5824,83 @@ function clearAttachments(target) {
 
 async function uploadAndPrepareAttachments(threadId, items) {
   if (!items.length) return { images: [], extraText: "", savedFiles: [] };
-  showToast(items.length === 1 ? `正在上传 ${items[0].name}…` : `正在上传 ${items.length} 个附件…`, 2200);
-  const totalSize = items.reduce((size, item) => size + item.file.size, 0);
-  const { images, savedFiles } = await uploadAttachments(threadId || "", items, {
-    post: apiPost, read: readFileAsDataUrl, compress: compressImageIfNeeded,
-    progress: bytes => {
-      if (threadId && state.activeThread?.id === threadId && bytes < totalSize) {
-        showToast(`正在上传附件 ${Math.floor(100 * bytes / totalSize)}%`, 1600);
+  const resolvedTid = threadId || "";
+  const preResults = new Array(items.length).fill(null);
+  const missingIndices = [];
+
+  // Reuse silent background pre-uploads started right after picking files so clicking Send feels instant.
+  const preTimer = setTimeout(() => {
+    if (resolvedTid && state.activeThread?.id === resolvedTid) {
+      showToast(items.length === 1 ? `正在上传 ${items[0].name}…` : `正在上传 ${items.length} 个附件…`, 2200);
+    }
+  }, 260);
+  try {
+    await Promise.all(items.map(async (item, idx) => {
+      if (resolvedTid && item?._preupload && item._preupload.threadId === resolvedTid) {
+        const res = await item._preupload.promise;
+        if (res && res.savedFile && (!item.isImage || res.image)) {
+          preResults[idx] = res;
+          return;
+        }
       }
-    },
-  });
-  const fileNotes = [];
-  const nonImageSaved = [];
-  savedFiles.forEach((saved, idx) => {
-    const src = items[idx];
-    if (!src?.isImage && saved?.path) {
-      const kind = src?.isVideo ? "视频" : src?.isAudio ? "音频" : "文件";
-      const sizeStr = formatAttachBytes(saved.size ?? src?.size ?? 0);
-      fileNotes.push(`[附件${kind}] ${saved.name} (${sizeStr}) -> ${saved.path}`);
-      nonImageSaved.push({
-        name: saved.name || src?.name || "附件",
-        path: saved.path,
-        sizeLabel: sizeStr,
+      missingIndices.push(idx);
+    }));
+
+    const images = [];
+    const savedFiles = new Array(items.length).fill(null);
+    if (missingIndices.length) {
+      const missingItems = missingIndices.map((idx) => items[idx]);
+      const totalSize = missingItems.reduce((size, item) => size + item.file.size, 0);
+      const uploaded = await uploadAttachments(resolvedTid, missingItems, {
+        post: apiPost,
+        read: readFileAsDataUrl,
+        compress: compressImageIfNeeded,
+        compressBlob: compressImageToBlob,
+        progress: bytes => {
+          if (resolvedTid && state.activeThread?.id === resolvedTid && bytes < totalSize) {
+            showToast(`正在上传附件 ${Math.floor(100 * bytes / totalSize)}%`, 1600);
+          }
+        },
+      });
+      let imgCursor = 0;
+      missingIndices.forEach((origIdx, localIdx) => {
+        const src = items[origIdx];
+        savedFiles[origIdx] = uploaded.savedFiles[localIdx] || null;
+        if (src?.isImage && src.file?.size) {
+          const imgObj = uploaded.images[imgCursor++];
+          if (imgObj) preResults[origIdx] = { savedFile: savedFiles[origIdx], image: imgObj };
+        }
       });
     }
-  });
-  return {
-    images,
-    extraText: fileNotes.length ? `\n\n${fileNotes.join("\n")}` : "",
-    savedFiles: nonImageSaved,
-  };
+
+    for (let i = 0; i < items.length; i += 1) {
+      if (!savedFiles[i] && preResults[i]?.savedFile) savedFiles[i] = preResults[i].savedFile;
+      if (items[i]?.isImage && preResults[i]?.image) images.push(preResults[i].image);
+    }
+
+    const fileNotes = [];
+    const nonImageSaved = [];
+    savedFiles.forEach((saved, idx) => {
+      const src = items[idx];
+      if (!src?.isImage && saved?.path) {
+        const kind = src?.isVideo ? "视频" : src?.isAudio ? "音频" : "文件";
+        const sizeStr = formatAttachBytes(saved.size ?? src?.size ?? 0);
+        fileNotes.push(`[附件${kind}] ${saved.name} (${sizeStr}) -> ${saved.path}`);
+        nonImageSaved.push({
+          name: saved.name || src?.name || "附件",
+          path: saved.path,
+          sizeLabel: sizeStr,
+        });
+      }
+    });
+    return {
+      images,
+      extraText: fileNotes.length ? `\n\n${fileNotes.join("\n")}` : "",
+      savedFiles: nonImageSaved,
+    };
+  } finally {
+    clearTimeout(preTimer);
+  }
 }
 
 function resizeTextarea(el) {

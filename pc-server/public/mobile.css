@@ -8,6 +8,7 @@
   --text-secondary: #6b6860;
   --text-muted: #938f86;
   --border: #e7e3d8;
+  --quote-border: rgba(31, 30, 28, 0.2);
   --accent: #d97757;
   --accent-soft: rgba(217, 119, 87, 0.13);
   --accent-text: #ffffff;
@@ -41,6 +42,7 @@
   --text-secondary: #a19d94;
   --text-muted: #76726a;
   --border: #2c2a27;
+  --quote-border: rgba(236, 234, 228, 0.22);
   --accent: #e08b6c;
   --accent-soft: rgba(224, 139, 108, 0.16);
   --accent-text: #141413;
@@ -953,11 +955,11 @@ button, input, textarea, select {
 }
 
 .msg-agent blockquote {
-  margin: 12px 0;
-  padding: 10px 14px;
-  border-left: 3px solid var(--accent);
-  border-radius: 0 10px 10px 0;
-  background: var(--surface-subtle);
+  margin: 10px 0;
+  padding: 2px 0 2px 14px;
+  border-left: 2px solid var(--quote-border);
+  border-radius: 0;
+  background: transparent;
   color: var(--text-secondary);
 }
 
@@ -969,19 +971,22 @@ button, input, textarea, select {
   margin-bottom: 0;
 }
 
+.msg-agent blockquote blockquote {
+  margin: 8px 0 0;
+}
+
 .msg-agent .md-alert {
-  margin: 13px 0;
-  padding: 11px 14px;
-  border-radius: 12px;
+  margin: 12px 0;
+  padding: 10px 13px;
+  border-radius: 10px;
   border: 1px solid var(--border);
-  border-left: 3px solid var(--accent);
   background: var(--surface-subtle);
 }
 
-.msg-agent .md-alert.is-tip { border-left-color: var(--status-ok); }
-.msg-agent .md-alert.is-warning { border-left-color: var(--status-run); }
-.msg-agent .md-alert.is-caution { border-left-color: var(--status-wait); }
-.msg-agent .md-alert.is-important { border-left-color: var(--accent); }
+.msg-agent .md-alert.is-tip .md-alert-title { color: var(--status-ok); }
+.msg-agent .md-alert.is-warning .md-alert-title { color: var(--status-run); }
+.msg-agent .md-alert.is-caution .md-alert-title { color: var(--status-wait); }
+.msg-agent .md-alert.is-important .md-alert-title { color: var(--accent); }
 
 .msg-agent .md-alert-title {
   font-size: 12.5px;
@@ -2531,7 +2536,7 @@ button, input, textarea, select {
   align-items: center;
   gap: 8px;
   overflow-x: auto;
-  padding: 2px 2px 8px;
+  padding: 2px 2px 2px;
   scrollbar-width: none;
 }
 

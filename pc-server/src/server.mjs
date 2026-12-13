@@ -3096,6 +3096,7 @@ export async function createAgentControlServer({
         const result = await hub.saveUploadedFiles({
           operation: body.operation, uploadId: body.uploadId, index: body.index,
           offset: body.offset, dataBase64: body.dataBase64,
+          keepRefs: Boolean(body.keepRefs),
           threadId: body.threadId || "",
           files: Array.isArray(body.files) ? body.files : [],
         });

@@ -320,7 +320,14 @@ test("mobile.js running-state, elapsed timer reset, thinking label unification, 
   assert.equal(sandbox.formatLivePhaseLabel("正在思考下一步…", "antigravity"), "Antigravity 思考中…");
   assert.equal(sandbox.formatLivePhaseLabel("思考中", "codex"), "Codex 思考中…");
   assert.equal(sandbox.formatLivePhaseLabel("思考与规划", "codex"), "Codex 思考中…");
-  assert.equal(sandbox.formatLivePhaseLabel("Read · C:/repo/mobile.js", "antigravity"), "Read · mobile.js");
+  assert.equal(sandbox.formatLivePhaseLabel("Read · C:/repo/mobile.js", "antigravity"), "查看文件 · mobile.js");
+  assert.equal(sandbox.formatLivePhaseLabel("web_fetch", "deepseek"), "读取网页…");
+  assert.equal(sandbox.formatLivePhaseLabel("web_search", "deepseek"), "搜索…");
+
+  // 2b. renderLiveTurn deduplicates bottom status when thought stream or running tool row already shows the same tool
+  const renderLiveFn = extractFn("renderLiveTurn");
+  assert.match(renderLiveFn, /if \(showThought && !isThinkingPhaseText\(displayPhase\)/);
+  assert.match(renderLiveFn, /activeToolVerbs\.has\(phaseHead\)/);
 
   // 3. ensureLiveStartedAt advances when a newer turn startedAt arrives instead of sticking at old 1h+ time
   const nowSec = Math.floor(Date.now() / 1000);

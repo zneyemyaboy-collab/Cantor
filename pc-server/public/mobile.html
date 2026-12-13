@@ -25,7 +25,7 @@
     })();
   </script>
   <link rel="stylesheet" href="./fonts/antigravity-fonts.css?v=20261212m20" />
-  <link rel="stylesheet" href="./mobile.css?v=20261213m80" />
+  <link rel="stylesheet" href="./mobile.css?v=20261213m81" />
 </head>
 <body>
   <div id="app" class="app">
@@ -115,6 +115,8 @@
       <div id="queuedStrip" class="queued-strip" hidden></div>
 
       <footer class="composer-wrap">
+        <button type="button" class="inline-retry-btn" id="recoverChatDraft" hidden>恢复待核对的草稿</button>
+        <div id="chatAttachStrip" class="attach-strip" hidden></div>
         <div class="composer-controls" id="chatControlsRow">
           <button type="button" id="chatModelChip" class="ctrl-chip" data-pick-mode="chat-model">
             <span class="brand-icon is-xs" id="chatModelBrandIcon" aria-hidden="true"></span>
@@ -133,8 +135,6 @@
             <span class="ctrl-chip-text">微信导入</span>
           </button>
         </div>
-        <button type="button" class="inline-retry-btn" id="recoverChatDraft" hidden>恢复待核对的草稿</button>
-        <div id="chatAttachStrip" class="attach-strip" hidden></div>
         <input type="file" id="chatAttachInput" multiple hidden />
         <div class="composer-box">
           <button type="button" id="chatAttachBtn" class="action-btn is-attach" aria-label="上传图片、视频或文件" title="上传图片、视频或文件">
@@ -568,6 +568,6 @@
 
     <div id="toast" class="toast" hidden></div>
   </div>
-  <script type="module" src="./mobile.js?v=20261213m80"></script>
+  <script type="module" src="./mobile.js?v=20261213m81"></script>
 </body>
 </html>
