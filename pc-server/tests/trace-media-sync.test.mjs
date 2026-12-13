@@ -250,6 +250,7 @@ test("readLargeThreadPreview preserves ImageGeneration, ImageView, and cua_repl 
 });
 
 test("parseAntigravityTranscript preserves step.media and tool output media paths beyond 500 chars", () => {
+  const extra = Array.from({length: 12}, (_, n) => ({ uri: "C:/workspace/valley-" + n + ".png", mimeType: "image/png" }));
   const longPrefix = "x".repeat(620);
   const videoPath = "C:\\Users\\demo\\project\\preview.mp4";
   const shotPath = "C:\\Users\\demo\\project\\step-shot.png";
@@ -266,7 +267,7 @@ test("parseAntigravityTranscript preserves step.media and tool output media path
       type: "PLANNER_RESPONSE",
       status: "DONE",
       thinking: "先用浏览器检查页面交互效果",
-      media: [{ uri: shotPath, mimeType: "image/png" }],
+      media: [{ uri: shotPath, mimeType: "image/png" }, ...extra, ...extra],
       tool_calls: [{ id: "tc-1", name: "invoke_subagent", args: { Role: "Browser Verifier" } }],
       created_at: "2026-12-11T18:00:02Z",
     }),
@@ -284,7 +285,7 @@ test("parseAntigravityTranscript preserves step.media and tool output media path
   const items = parsed.turns[0].items;
   const reasoning = items.find((it) => it.type === "reasoning");
   const tool = items.find((it) => it.type === "mcpToolCall");
-  assert.equal(reasoning?.media?.[0]?.path, shotPath);
+  assert.deepEqual(reasoning.media.map(m => m.path), [shotPath, ...extra.map(m => m.uri)]);
   assert.equal(reasoning?.media?.[0]?.kind, "image");
   assert.equal(tool?.media?.[0]?.path, videoPath);
   assert.equal(tool?.media?.[0]?.kind, "video");
@@ -316,4 +317,21 @@ test("mobile.js Claude trace media rendering surfaces unique thinking images/vid
   assert.doesNotMatch(css, /\.media-stack\.is-trace-surface:not\(\.is-grid\)[\s\S]*?aspect-ratio:\s*auto\s+3\s*\/\s*2/);
   assert.match(css, /\.media-card\.is-trace-card\.is-image:not\(\.is-compact\)\s*\{[^}]*border:\s*none;/);
   assert.match(css, /\.media-card\.is-trace-card\.is-image:not\(\.is-compact\)\s+\.media-img\s*\{[^}]*border-radius:\s*12px;/);
+});
+
+test("a multi-page trace keeps all verified pictures in order through compaction", async () => {
+  const dir = await mkdtemp(join(os.tmpdir(), "cantor-album-"));
+  try {
+    const paths = Array.from({ length: 17 }, (_, n) => join(dir, "study-" + n + ".png"));
+    await Promise.all(paths.map(path => writeFile(path, TINY_PNG_BUF)));
+    const media = [paths[0], join(dir, "missing.png"), ...paths].map(path => ({ kind: "image", path }));
+    const items = [{ type: "reasoning", id: "frames", media },
+      ...Array.from({ length: 16 }, (_, n) => ({ type: "commandExecution", command: "echo " + n, status: "completed" }))];
+    const annotated = await annotateThreadTraceMedia({ turns: [{ id: "gallery", status: "completed", items }] });
+    assert.deepEqual(annotated.turns[0].items[0].media.map(m => m.path), paths);
+    const compact = compactThreadProcessItems(annotated, { minItemsToCompact: 1, minBytesToCompact: 1 });
+    assert.deepEqual(compact.turns[0].items.flatMap(it => (it.media || []).map(m => m.path)), paths);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

@@ -893,6 +893,8 @@ test("GET /api/thread?detail=compact offloads inline images and lazy-loads turn 
 
   const ownerRawId = "thread-heavy-owner";
   const otherRawId = "thread-other-viewer";
+  const frames = Array.from({ length: 17 }, (_, n) => resolve(workspace, `frame-${n}.png`));
+  await Promise.all(frames.map(path => writeFile(path, basePng)));
   const baseTurns = [
     {
       id: "turn-heavy-1",
@@ -943,7 +945,11 @@ test("GET /api/thread?detail=compact offloads inline images and lazy-loads turn 
     async readThread(_profileId, rawId) {
       if (rawId === otherRawId) {
         return {
-          thread: { id: otherRawId, cwd: workspace, turns: [] },
+          thread: { id: otherRawId, cwd: workspace, turns: [{
+            id: "series", status: "completed", items: [{
+              type: "reasoning", id: "frames", media: frames.map(path => ({ kind: "image", path })),
+            }],
+          }] },
           loadedFromRollout: false,
           historyCursor: null,
           hasOlderTurns: false,
@@ -989,6 +995,9 @@ test("GET /api/thread?detail=compact offloads inline images and lazy-loads turn 
   const ownerId = `codex:default:${ownerRawId}`;
   const otherId = `codex:default:${otherRawId}`;
 
+  const album = await jsonReq(srv.url, `/api/thread?id=${encodeURIComponent(otherId)}&compact=1&trace=lazy&limit=12`);
+  assert.equal(album.status, 200);
+  assert.deepEqual(album.data.thread.turns[0].items[0].media.map(m => m.path), frames);
   const mobileRes = await jsonReq(srv.url, `/api/thread?id=${encodeURIComponent(ownerId)}&compact=1&trace=lazy&limit=12`);
   assert.equal(mobileRes.status, 200);
   const [input, summary, answer] = mobileRes.data.thread.turns[0].items;
