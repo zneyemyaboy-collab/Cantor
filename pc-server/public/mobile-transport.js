@@ -5,6 +5,16 @@ export function mobileBase(pathname = globalThis.location?.pathname || "") {
 }
 
 const deliveryRoutes = new Set(["/api/turn", "/api/thread/new", "/api/thread/queue"]);
+const etagSnapshotRoute = /^\/api\/(?:threads(?:\/search)?|thread(?:\/(?:turn|file))?|providers|quotas)(?:\?|$)/;
+const MAX_ETAG_CACHE_ENTRIES = 48;
+const MAX_ETAG_CACHE_CHARS = 1_000_000;
+
+function cloneCachedJson(value) {
+  try {
+    if (typeof structuredClone === "function") return structuredClone(value);
+  } catch {}
+  return JSON.parse(JSON.stringify(value));
+}
 
 export function createId() {
   const bytes = crypto.getRandomValues(new Uint8Array(16));
@@ -19,6 +29,7 @@ export function createMobileTransport({
   const storageKey = "cantor-pending-v1:" + base;
   const outstanding = new Map();
   const sending = new Set();
+  const etagCache = new Map();
   let checking = false;
   try {
     const saved = JSON.parse(storage()?.getItem(storageKey) || "[]");
@@ -35,14 +46,32 @@ export function createMobileTransport({
     outstanding.delete(id);
     save();
   }
+  function setEtagCache(path, etag, data) {
+    if (etagCache.has(path)) etagCache.delete(path);
+    else if (etagCache.size >= MAX_ETAG_CACHE_ENTRIES) {
+      const oldest = etagCache.keys().next().value;
+      if (oldest !== undefined) etagCache.delete(oldest);
+    }
+    etagCache.set(path, { etag, data: cloneCachedJson(data) });
+  }
   async function request(path, body, timeoutMs) {
     const controller = new AbortController();
     const deadline = setTimeout(() => controller.abort(), timeoutMs);
+    const useEtag = body === undefined && etagSnapshotRoute.test(path);
+    const cachedEtag = useEtag ? etagCache.get(path) : null;
     try {
-      const res = await fetchImpl(base + path, {
+      const fetchOpts = {
         credentials: "same-origin", signal: controller.signal, cache: "no-store",
-        ...(body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
-      });
+        ...(body === undefined
+          ? (cachedEtag?.etag ? { headers: { "If-None-Match": cachedEtag.etag } } : {})
+          : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
+      };
+      const res = await fetchImpl(base + path, fetchOpts);
+      if (res.status === 304 && cachedEtag) {
+        etagCache.delete(path);
+        etagCache.set(path, cachedEtag);
+        return cloneCachedJson(cachedEtag.data);
+      }
       const text = await res.text();
       let data;
       try { data = JSON.parse(text); } catch {}
@@ -54,6 +83,10 @@ export function createMobileTransport({
       }
       if (!data || typeof data !== "object") {
         throw Object.assign(new Error("未收到有效数据，请检查线路和配对状态"), { code: "invalid_response" });
+      }
+      if (useEtag && text.length <= MAX_ETAG_CACHE_CHARS) {
+        const respEtag = res.headers?.get?.("etag") || "";
+        if (respEtag) setEtagCache(path, respEtag, data);
       }
       return data;
     } catch (error) {

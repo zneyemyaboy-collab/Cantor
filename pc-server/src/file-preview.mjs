@@ -1,18 +1,15 @@
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
-import { mkdir, open, readdir, realpath, rename, rm, stat } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, realpath, rename, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import { basename, extname, resolve } from "node:path";
-import { promisify } from "node:util";
+import { compressImageToFile, detectImageCompressorBackend } from "./image-compressor.mjs";
 import { decodeFileUri, isSubpathOrEqual } from "./platform.mjs";
 
-const execFileAsync = promisify(execFile);
-
-const SIPS_BIN = "/usr/bin/sips";
 const IMAGE_CACHE_DIR = resolve(os.tmpdir(), "agent-control-img-cache");
-const IMAGE_CACHE_MAX_FILES = 300;
-const COMPRESS_MIN_BYTES = 160 * 1024;
+const IMAGE_CACHE_MAX_FILES = 500;
+const COMPRESS_MIN_BYTES = 48 * 1024;
+const IMAGE_MEM_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+const IMAGE_MEM_CACHE_MAX_ITEM_BYTES = 512 * 1024;
 const DEFAULT_MAX_TEXT_BYTES = 256 * 1024;
 
 export const ALLOWED_PREVIEW_IMAGE_MIMES = {
@@ -177,6 +174,48 @@ const CORE_BLOCKED_DIR_RE = /(?:^|\/)(?:\.(?:ssh|gnupg|aws|kube|git)|Library\/Ke
 const BLOCKED_FILE_NAME_RE = /^(?:\.env(?:\.[^/]*)?|auth\.json|dshgo-auth\.json|\.credentials\.yaml|.*\.pem|.*\.key|\.npmrc|\.netrc|relay-auth\.json|relay-app-shares\.json|tunnel-auth\.json|id_rsa(?:\..*)?|id_ed25519(?:\..*)?|.*(?:credential|secret).*)$/i;
 
 const inFlightCompressions = new Map();
+const imageMemCache = new Map();
+let imageMemCacheBytes = 0;
+
+function getImageMemCache(key) {
+  const entry = imageMemCache.get(key);
+  if (!entry) return null;
+  imageMemCache.delete(key);
+  imageMemCache.set(key, entry);
+  return entry.buf;
+}
+
+function setImageMemCache(key, buf) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0 || buf.length > IMAGE_MEM_CACHE_MAX_ITEM_BYTES) return;
+  const prev = imageMemCache.get(key);
+  if (prev) {
+    imageMemCacheBytes -= prev.buf.length;
+    imageMemCache.delete(key);
+  }
+  while (imageMemCacheBytes + buf.length > IMAGE_MEM_CACHE_MAX_BYTES && imageMemCache.size > 0) {
+    const oldestKey = imageMemCache.keys().next().value;
+    const oldest = imageMemCache.get(oldestKey);
+    imageMemCache.delete(oldestKey);
+    if (oldest) imageMemCacheBytes -= oldest.buf.length;
+  }
+  imageMemCache.set(key, { buf });
+  imageMemCacheBytes += buf.length;
+}
+
+/**
+ * Read a small image file through a bounded in-memory LRU cache (zero disk I/O on hot thumbnails).
+ */
+export async function readSmallImageCached(filePath, size = 0, mtimeMs = 0) {
+  if (size > IMAGE_MEM_CACHE_MAX_ITEM_BYTES) return null;
+  const key = `${filePath}|${size}|${Math.trunc(mtimeMs)}`;
+  const hit = getImageMemCache(key);
+  if (hit) return hit;
+  const buf = await readFile(filePath);
+  if (buf.length <= IMAGE_MEM_CACHE_MAX_ITEM_BYTES) {
+    setImageMemCache(key, buf);
+  }
+  return buf;
+}
 
 /**
  * Strip optional #L12 / #L12-L34 / :12 / :12:5 line anchors and decode file:// URIs.
@@ -306,31 +345,33 @@ export async function findWorkspaceFileByBasename(cwd, fileName, {
 
 async function pruneImageCacheDir(cacheDir = IMAGE_CACHE_DIR, maxFiles = IMAGE_CACHE_MAX_FILES) {
   const names = await readdir(cacheDir).catch(() => []);
-  const jpgNames = names.filter((n) => n.endsWith(".jpg") && !n.includes(".tmp-"));
-  if (jpgNames.length <= maxFiles) return;
+  const cacheNames = names.filter((n) => (n.endsWith(".jpg") || n.endsWith(".webp")) && !n.includes(".tmp-"));
+  if (cacheNames.length <= maxFiles) return;
   const stats = await Promise.all(
-    jpgNames.map(async (name) => {
+    cacheNames.map(async (name) => {
       const p = resolve(cacheDir, name);
       const st = await stat(p).catch(() => null);
       return st?.isFile() ? { path: p, mtimeMs: st.mtimeMs } : null;
     }),
   );
   const valid = stats.filter(Boolean).sort((a, b) => a.mtimeMs - b.mtimeMs);
-  const excess = valid.length - Math.max(16, maxFiles - 24);
+  const excess = valid.length - Math.max(16, maxFiles - 32);
   if (excess <= 0) return;
   await Promise.all(valid.slice(0, excess).map((item) => rm(item.path, { force: true }).catch(() => {})));
 }
 
 /**
- * Downscale and JPEG-compress large raster images via macOS `sips` with disk caching.
+ * Downscale and compress large raster images (WebP when supported, else JPEG)
+ * across Windows, macOS, and Linux with disk + in-memory caching.
  */
 export async function getCompressedImagePreview(filePath, {
   size = 0,
   mtimeMs = 0,
   mimeType = "image/png",
   maxDim = 1280,
-  quality = 74,
+  quality = 76,
   raw = false,
+  preferWebp = false,
   cacheDir = IMAGE_CACHE_DIR,
 } = {}) {
   const original = {
@@ -341,25 +382,29 @@ export async function getCompressedImagePreview(filePath, {
     compressed: false,
     originalSize: size,
   };
-  if (raw || size <= COMPRESS_MIN_BYTES || mimeType === "image/gif" || process.platform !== "darwin") {
+  if (raw || size <= COMPRESS_MIN_BYTES || mimeType === "image/gif") {
     return original;
   }
-  if (!existsSync(SIPS_BIN)) {
+  const backend = await detectImageCompressorBackend();
+  if (!backend || backend.kind === "none") {
     return original;
   }
 
   const clampedDim = Math.max(240, Math.min(2400, Math.round(Number(maxDim) || 1280)));
-  const clampedQuality = Math.max(40, Math.min(90, Math.round(Number(quality) || 74)));
+  const clampedQuality = Math.max(40, Math.min(90, Math.round(Number(quality) || 76)));
+  const targetFmt = (preferWebp && backend.supportsWebp) ? "webp" : "jpeg";
+  const targetExt = targetFmt === "webp" ? ".webp" : ".jpg";
+  const targetMime = targetFmt === "webp" ? "image/webp" : "image/jpeg";
   const key = createHash("sha1")
-    .update(`${filePath}|${size}|${Math.trunc(mtimeMs)}|${clampedDim}|${clampedQuality}`)
+    .update(`${filePath}|${size}|${Math.trunc(mtimeMs)}|${clampedDim}|${clampedQuality}|${targetFmt}`)
     .digest("hex");
-  const cacheFile = resolve(cacheDir, `${key}.jpg`);
+  const cacheFile = resolve(cacheDir, `${key}${targetExt}`);
 
   const cachedStat = await stat(cacheFile).catch(() => null);
   if (cachedStat?.isFile() && cachedStat.size > 0 && cachedStat.size < size) {
     return {
       filePath: cacheFile,
-      mimeType: "image/jpeg",
+      mimeType: targetMime,
       size: cachedStat.size,
       mtimeMs: cachedStat.mtimeMs,
       compressed: true,
@@ -371,29 +416,45 @@ export async function getCompressedImagePreview(filePath, {
   if (!pending) {
     pending = (async () => {
       await mkdir(cacheDir, { recursive: true, mode: 0o700 });
-      const tempFile = resolve(cacheDir, `${key}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 6)}.jpg`);
+      const tempFile = resolve(cacheDir, `${key}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 6)}${targetExt}`);
       try {
-        await execFileAsync(
-          SIPS_BIN,
-          [
-            "-Z", String(clampedDim),
-            "-s", "format", "jpeg",
-            "-s", "formatOptions", String(clampedQuality),
-            filePath,
-            "--out", tempFile,
-          ],
-          { timeout: 8_000, maxBuffer: 512 * 1024 },
-        );
+        const res = await compressImageToFile({
+          srcPath: filePath,
+          dstPath: tempFile,
+          maxDim: clampedDim,
+          quality: clampedQuality,
+          format: targetFmt,
+        });
+        if (!res?.ok) {
+          await rm(tempFile, { force: true }).catch(() => {});
+          return original;
+        }
         const tmpStat = await stat(tempFile).catch(() => null);
         if (!tmpStat?.isFile() || tmpStat.size <= 0 || tmpStat.size >= size) {
           await rm(tempFile, { force: true }).catch(() => {});
           return original;
         }
-        await rename(tempFile, cacheFile);
+        try {
+          await rename(tempFile, cacheFile);
+        } catch {
+          const raced = await stat(cacheFile).catch(() => null);
+          await rm(tempFile, { force: true }).catch(() => {});
+          if (raced?.isFile() && raced.size > 0 && raced.size < size) {
+            return {
+              filePath: cacheFile,
+              mimeType: res.mimeType || targetMime,
+              size: raced.size,
+              mtimeMs: raced.mtimeMs,
+              compressed: true,
+              originalSize: size,
+            };
+          }
+          return original;
+        }
         void pruneImageCacheDir(cacheDir).catch(() => {});
         return {
           filePath: cacheFile,
-          mimeType: "image/jpeg",
+          mimeType: res.mimeType || targetMime,
           size: tmpStat.size,
           mtimeMs: tmpStat.mtimeMs,
           compressed: true,

@@ -290,6 +290,8 @@ export class GenericAcpProvider {
   #closed = false;
   #operations = new Map();
   #discoveredModels = [];
+  #cachedProfile = null;
+  #cachedProfileAt = 0;
   #onEvent;
   #onServerRequest;
 
@@ -326,6 +328,8 @@ export class GenericAcpProvider {
     this.spec = { ...this.spec, ...nextSpec, id: this.id };
     this.label = this.spec.label || this.id;
     this.short = this.spec.short || this.label;
+    this.#cachedProfile = null;
+    this.#cachedProfileAt = 0;
   }
 
   #childEnv() {
@@ -333,16 +337,19 @@ export class GenericAcpProvider {
     return { ...this.#env, ...this.spec.env };
   }
 
-  #profile(profileId = "default") {
+  #profile(profileId = "default", { forceRefresh = false } = {}) {
     if (profileId !== "default") {
       throw Object.assign(new Error(`未知的 ${this.label} 实例`), { status: 404 });
+    }
+    if (!forceRefresh && this.#cachedProfile && (Date.now() - this.#cachedProfileAt) < 15_000) {
+      return { ...this.#cachedProfile };
     }
     const executable = resolveAcpCliExecutable(this.spec, {
       env: this.#env,
       resolveImpl: this.#resolveImpl,
     }) || "";
     const installed = Boolean(executable);
-    return {
+    const profile = {
       id: "default",
       provider: this.id,
       label: this.label,
@@ -355,14 +362,17 @@ export class GenericAcpProvider {
       protocol: "acp",
       account: { label: installed ? "本机 CLI 自动接入" : "未安装" },
     };
+    this.#cachedProfile = profile;
+    this.#cachedProfileAt = Date.now();
+    return { ...profile };
   }
 
   async refreshProfiles() {
-    return [this.#profile()];
+    return [this.#profile("default", { forceRefresh: true })];
   }
 
   async listProfiles() {
-    return this.refreshProfiles();
+    return [this.#profile("default")];
   }
 
   async listModels(profileId = "default") {

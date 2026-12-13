@@ -956,6 +956,67 @@ function mapIndexedRowToThread(row, appDataDir, profileType = "desktop", {
   };
 }
 
+const summaryDbRowsCache = new Map();
+const MAX_SUMMARY_DB_CACHE = 4;
+
+function readSummaryDbStatSigSync(dbPath) {
+  let dbSt;
+  try {
+    dbSt = statSync(dbPath);
+    if (!dbSt?.isFile()) return null;
+  } catch {
+    return null;
+  }
+  let walMtimeMs = 0;
+  let walSize = 0;
+  try {
+    const walSt = statSync(`${dbPath}-wal`);
+    if (walSt?.isFile()) {
+      walMtimeMs = Number(walSt.mtimeMs || 0);
+      walSize = Number(walSt.size || 0);
+    }
+  } catch {}
+  return `${dbSt.mtimeMs}|${dbSt.size}|${walMtimeMs}|${walSize}`;
+}
+
+function loadAntigravitySummaryRowsCached(dbPath) {
+  const sig = readSummaryDbStatSigSync(dbPath);
+  if (!sig) return null;
+  const cached = summaryDbRowsCache.get(dbPath);
+  if (cached && cached.sig === sig) {
+    return cached;
+  }
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const rows = db.prepare(`
+      SELECT conversation_id, title, preview, step_count, last_modified_time,
+        workspace_uris, status, source, parent_conversation_id, not_fully_idle,
+        killed, app_data_dir
+      FROM conversation_summaries
+      WHERE COALESCE(TRIM(parent_conversation_id), '') = ''
+        AND COALESCE(workspace_uris, '') NOT LIKE '%overview-worker%'
+        AND COALESCE(workspace_uris, '') NOT LIKE '%iq-bench-worker%'
+        AND COALESCE(LTRIM(title), '') NOT LIKE '[MISSION!_OVERVIEW!_WORKER]%' ESCAPE '!'
+        AND COALESCE(LTRIM(preview), '') NOT LIKE '[MISSION!_OVERVIEW!_WORKER]%' ESCAPE '!'
+      ORDER BY last_modified_time DESC
+    `).all();
+    const byId = new Map();
+    for (const row of rows) {
+      if (row?.conversation_id) byId.set(String(row.conversation_id).trim(), row);
+    }
+    const entry = { sig, rows, byId };
+    if (summaryDbRowsCache.has(dbPath)) summaryDbRowsCache.delete(dbPath);
+    else if (summaryDbRowsCache.size >= MAX_SUMMARY_DB_CACHE) {
+      const oldest = summaryDbRowsCache.keys().next().value;
+      if (oldest !== undefined) summaryDbRowsCache.delete(oldest);
+    }
+    summaryDbRowsCache.set(dbPath, entry);
+    return entry;
+  } finally {
+    db.close();
+  }
+}
+
 export function readAntigravityIndexedThreadById(appDataDir, rawId, {
   profileType = "desktop",
   nowMs = Date.now(),
@@ -965,54 +1026,61 @@ export function readAntigravityIndexedThreadById(appDataDir, rawId, {
   if (!cleanId) return null;
   const dbPath = antigravitySummaryDbPath(appDataDir);
   if (!existsSync(dbPath)) return null;
-  const db = new DatabaseSync(dbPath, { readOnly: true });
-  try {
-    const sql = `
-      SELECT
-        conversation_id,
-        title,
-        preview,
-        step_count,
-        last_modified_time,
-        workspace_uris,
-        status,
-        source,
-        parent_conversation_id,
-        not_fully_idle,
-        killed,
-        app_data_dir
-      FROM conversation_summaries
-      WHERE conversation_id = ?
-      LIMIT 1
-    `;
-    const row = db.prepare(sql).get(cleanId);
-    if (!row) return null;
-    const mapped = mapIndexedRowToThread(row, appDataDir, profileType, { nowMs, staleLiveAgeMs });
-    if (!mapped) return null;
-    if (mapped.threadSource !== "subagent" && (mapped.stepCount >= 2 || mapped.live)) {
-      const hints = readAntigravityPromptHintsSync(appDataDir, mapped.id, {
-        updatedAt: mapped.updatedAt,
-        stepCount: mapped.stepCount,
-      });
-      if (hints) {
-        if (hints.firstUserText) mapped.firstUserText = hints.firstUserText;
-        if (hints.lastUserText) mapped.lastUserText = hints.lastUserText;
-        if (hints.hasFollowUpTurns) mapped.hasFollowUpTurns = true;
-        if (hints.hasPendingAskQuestion) mapped.live = false;
-      }
-    }
-    if (mapped.threadSource !== "subagent" && !mapped.live) {
-      const tailErr = readAntigravityTailErrorSync(appDataDir, mapped.id);
-      if (tailErr?.message) {
-        mapped.lastTurnStatus = "failed";
-        mapped.lastError = tailErr.shortError || tailErr.message;
-        mapped.lastErrorAt = tailErr.createdAtSec || mapped.updatedAt;
-      }
-    }
-    return mapped;
-  } finally {
-    db.close();
+  const cachedSummary = summaryDbRowsCache.get(dbPath);
+  let row = null;
+  if (cachedSummary && cachedSummary.sig === readSummaryDbStatSigSync(dbPath)) {
+    row = cachedSummary.byId.get(cleanId) || null;
   }
+  if (!row) {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const sql = `
+        SELECT
+          conversation_id,
+          title,
+          preview,
+          step_count,
+          last_modified_time,
+          workspace_uris,
+          status,
+          source,
+          parent_conversation_id,
+          not_fully_idle,
+          killed,
+          app_data_dir
+        FROM conversation_summaries
+        WHERE conversation_id = ?
+        LIMIT 1
+      `;
+      row = db.prepare(sql).get(cleanId);
+    } finally {
+      db.close();
+    }
+  }
+  if (!row) return null;
+  const mapped = mapIndexedRowToThread(row, appDataDir, profileType, { nowMs, staleLiveAgeMs });
+  if (!mapped) return null;
+  if (mapped.threadSource !== "subagent" && (mapped.stepCount >= 2 || mapped.live)) {
+    const hints = readAntigravityPromptHintsSync(appDataDir, mapped.id, {
+      updatedAt: mapped.updatedAt,
+      stepCount: mapped.stepCount,
+    });
+    if (hints) {
+      if (hints.firstUserText) mapped.firstUserText = hints.firstUserText;
+      if (hints.lastUserText) mapped.lastUserText = hints.lastUserText;
+      if (hints.hasFollowUpTurns) mapped.hasFollowUpTurns = true;
+      if (hints.hasPendingAskQuestion) mapped.live = false;
+    }
+  }
+  if (mapped.threadSource !== "subagent" && !mapped.live) {
+    const tailErr = readAntigravityTailErrorSync(appDataDir, mapped.id);
+    if (tailErr?.message) {
+      mapped.lastTurnStatus = "failed";
+      mapped.lastError = tailErr.shortError || tailErr.message;
+      mapped.lastErrorAt = tailErr.createdAtSec || mapped.updatedAt;
+    }
+  }
+  return mapped;
 }
 
 export const readAntigravitySingleThreadSummary = readAntigravityIndexedThreadById;
@@ -1432,31 +1500,17 @@ export async function readAntigravityLiveActivity(appDataDir, rawId, {
 // Walk past rows excluded by the mapped-data checks rather than applying a
 // second arbitrary row limit before the visible page is full.
 function readVisibleIndexedThreads(appDataDir, profileType, limit, options) {
-  const db = new DatabaseSync(antigravitySummaryDbPath(appDataDir), { readOnly: true });
-  try {
-    const query = db.prepare(`
-      SELECT conversation_id, title, preview, step_count, last_modified_time,
-        workspace_uris, status, source, parent_conversation_id, not_fully_idle,
-        killed, app_data_dir
-      FROM conversation_summaries
-      WHERE COALESCE(TRIM(parent_conversation_id), '') = ''
-        AND COALESCE(workspace_uris, '') NOT LIKE '%overview-worker%'
-        AND COALESCE(workspace_uris, '') NOT LIKE '%iq-bench-worker%'
-        AND COALESCE(LTRIM(title), '') NOT LIKE '[MISSION!_OVERVIEW!_WORKER]%' ESCAPE '!'
-        AND COALESCE(LTRIM(preview), '') NOT LIKE '[MISSION!_OVERVIEW!_WORKER]%' ESCAPE '!'
-      ORDER BY last_modified_time DESC
-    `);
-    const results = [];
-    for (const row of query.iterate()) {
-      const mapped = mapIndexedRowToThread(row, appDataDir, profileType, options);
-      if (!mapped || mapped.threadSource === "subagent" || isInternalAssistantThread(mapped)) continue;
-      results.push(mapped);
-      if (results.length >= limit) break;
-    }
-    return results;
-  } finally {
-    db.close();
+  const dbPath = antigravitySummaryDbPath(appDataDir);
+  const loaded = loadAntigravitySummaryRowsCached(dbPath);
+  if (!loaded) return [];
+  const results = [];
+  for (const row of loaded.rows) {
+    const mapped = mapIndexedRowToThread(row, appDataDir, profileType, options);
+    if (!mapped || mapped.threadSource === "subagent" || isInternalAssistantThread(mapped)) continue;
+    results.push(mapped);
+    if (results.length >= limit) break;
   }
+  return results;
 }
 
 export async function readAntigravityIndexedThreadsAsync(appDataDir, {
@@ -1836,118 +1890,34 @@ function parseStepCreatedAtMs(step) {
   return Number.isFinite(ms) ? ms : 0;
 }
 
-function parseAntigravityTranscriptInternal(lines, { rawId = "", fullLinesMap = null, detail = "full", extraSteps = [] } = {}) {
-  const steps = [];
-  const seenExactKeys = new Set();
-  const seenByIndex = new Map();
-  let maxSeenIndex = -1;
-  let hasStepIndexRewind = false;
-  for (const line of lines) {
-    if (!line.trim()) continue;
-    try {
-      const parsed = JSON.parse(line);
-      steps.push(parsed);
-      const exactKey = exactTranscriptStepKey(parsed);
-      if (exactKey) seenExactKeys.add(exactKey);
-      const idxNum = Number(parsed?.step_index);
-      if (Number.isInteger(idxNum)) {
-        if (idxNum < maxSeenIndex) hasStepIndexRewind = true;
-        else maxSeenIndex = idxNum;
-        const prev = seenByIndex.get(idxNum);
-        const curTs = parseStepCreatedAtMs(parsed);
-        if (!prev || curTs >= prev.ts) {
-          seenByIndex.set(idxNum, { type: String(parsed?.type || ""), ts: curTs });
-        }
-      }
-    } catch {
-      // Ignore partial line.
-    }
-  }
-  if (Array.isArray(extraSteps) && extraSteps.length > 0) {
-    const accepted = [];
-    for (const extra of extraSteps) {
-      if (!extra || typeof extra !== "object") continue;
-      const exactKey = exactTranscriptStepKey(extra);
-      if (exactKey && seenExactKeys.has(exactKey)) continue;
-      const idxNum = Number(extra.step_index);
-      const extraTs = parseStepCreatedAtMs(extra);
-      if (Number.isInteger(idxNum) && seenByIndex.has(idxNum)) {
-        const existing = seenByIndex.get(idxNum);
-        const isNewerErrorOverwritingOldStep = extra.type === "ERROR_MESSAGE"
-          && existing.type !== "ERROR_MESSAGE"
-          && extraTs > 0
-          && (existing.ts <= 0 || extraTs > existing.ts);
-        if (!isNewerErrorOverwritingOldStep) continue;
-      }
-      accepted.push(extra);
-      if (exactKey) seenExactKeys.add(exactKey);
-      if (Number.isInteger(idxNum)) {
-        seenByIndex.set(idxNum, { type: String(extra.type || ""), ts: extraTs });
-      }
-    }
-    if (accepted.length > 0) {
-      if (!hasStepIndexRewind) {
-        for (const extra of accepted) steps.push(extra);
-        steps.sort((a, b) => {
-          const ai = Number.isFinite(Number(a?.step_index)) ? Number(a.step_index) : Number.MAX_SAFE_INTEGER;
-          const bi = Number.isFinite(Number(b?.step_index)) ? Number(b.step_index) : Number.MAX_SAFE_INTEGER;
-          return ai - bi;
-        });
-      } else {
-        // 发生 step_index 回绕时严禁按 step_index 全局重排（否则新消息会被倒插回旧回复之前“凭空消失”）；
-        // 保持 transcript.jsonl 真实追加顺序，把每条 DB 异常按前驱步骤/时间戳精准插回对应位置。
-        accepted.sort((a, b) => {
-          const at = parseStepCreatedAtMs(a);
-          const bt = parseStepCreatedAtMs(b);
-          if (at !== bt) return at - bt;
-          return (Number(a?.step_index) || 0) - (Number(b?.step_index) || 0);
-        });
-        for (const extra of accepted) {
-          const idxNum = Number(extra.step_index);
-          const extraTs = parseStepCreatedAtMs(extra);
-          let insertAt = -1;
-          if (Number.isInteger(idxNum)) {
-            for (let i = steps.length - 1; i >= 0; i -= 1) {
-              if (Number(steps[i]?.step_index) !== idxNum - 1) continue;
-              const stTs = parseStepCreatedAtMs(steps[i]);
-              if (!extraTs || !stTs || stTs <= extraTs + 5_000) {
-                insertAt = i + 1;
-                break;
-              }
-            }
-          }
-          if (insertAt < 0 && extraTs > 0) {
-            for (let i = steps.length - 1; i >= 0; i -= 1) {
-              const stTs = parseStepCreatedAtMs(steps[i]);
-              if (stTs > 0 && stTs <= extraTs) {
-                insertAt = i + 1;
-                break;
-              }
-            }
-          }
-          if (insertAt < 0) steps.push(extra);
-          else steps.splice(insertAt, 0, extra);
-        }
-      }
-    }
-  }
+function createAntigravityTranscriptState() {
+  return {
+    turns: [],
+    currentTurn: null,
+    pendingToolTargets: [],
+    lastEffectiveStep: null,
+    lastModel: "",
+    usedTurnIds: new Set(),
+    nextOrdinal: 0,
+    seenExactKeys: new Set(),
+    seenByIndex: new Map(),
+    maxSeenIndex: -1,
+    hasStepIndexRewind: false,
+    pendingMediaTools: 0,
+  };
+}
 
-  const turns = [];
-  let currentTurn = null;
-  let pendingToolTargets = [];
-  let lastEffectiveStep = null;
-  let lastModel = "";
-  const usedTurnIds = new Set();
+function applyAntigravityStepsToState(state, steps, { fullLinesMap = null, detail = "full" } = {}) {
   const allocUniqueTurnId = (baseId, lineIdx) => {
-    const cleanBase = baseId || `agy-turn-${turns.length + 1}`;
-    const uniqueId = usedTurnIds.has(cleanBase) ? `${cleanBase}-${lineIdx}` : cleanBase;
-    usedTurnIds.add(uniqueId);
+    const cleanBase = baseId || `agy-turn-${state.turns.length + 1}`;
+    const uniqueId = state.usedTurnIds.has(cleanBase) ? `${cleanBase}-${lineIdx}` : cleanBase;
+    state.usedTurnIds.add(uniqueId);
     return uniqueId;
   };
 
-  const ensureTurn = (seed, ts, lineIdx = turns.length + 1) => {
-    if (!currentTurn) {
-      currentTurn = {
+  const ensureTurn = (seed, ts, lineIdx = state.turns.length + 1) => {
+    if (!state.currentTurn) {
+      state.currentTurn = {
         id: allocUniqueTurnId(seed, lineIdx),
         items: [],
         status: "completed",
@@ -1958,14 +1928,15 @@ function parseAntigravityTranscriptInternal(lines, { rawId = "", fullLinesMap = 
         model: "",
         models: [],
       };
-      turns.push(currentTurn);
-      pendingToolTargets = [];
+      state.turns.push(state.currentTurn);
+      state.pendingToolTargets = [];
     }
-    return currentTurn;
+    return state.currentTurn;
   };
 
-  for (let idx = 0; idx < steps.length; idx += 1) {
-    let step = steps[idx];
+  for (let i = 0; i < steps.length; i += 1) {
+    const idx = state.nextOrdinal++;
+    let step = steps[i];
     const exactKey = exactTranscriptStepKey(step);
     const exactMatch = exactKey && fullLinesMap?.get(exactKey);
     const indexMatch = !exactMatch ? fullLinesMap?.get(step?.step_index) : null;
@@ -1990,7 +1961,7 @@ function parseAntigravityTranscriptInternal(lines, { rawId = "", fullLinesMap = 
             || step.type === "USER_INPUT"
             || (step.type === "GENERIC" && (
               step.status === "ERROR"
-              || (pendingToolTargets[0] && AGY_MEDIA_TOOL_NAME_RE.test(String(pendingToolTargets[0].tool || "")))
+              || (state.pendingToolTargets[0] && AGY_MEDIA_TOOL_NAME_RE.test(String(state.pendingToolTargets[0].tool || "")))
             ))
           )
         ) {
@@ -2019,7 +1990,7 @@ function parseAntigravityTranscriptInternal(lines, { rawId = "", fullLinesMap = 
       } else if (content.length === 0) {
         content.push({ type: "text", text: "" });
       }
-      currentTurn = {
+      state.currentTurn = {
         id: allocUniqueTurnId(`agy-step-${step.step_index ?? idx}`, idx),
         items: [{
           type: "userMessage",
@@ -2034,9 +2005,9 @@ function parseAntigravityTranscriptInternal(lines, { rawId = "", fullLinesMap = 
         model: "",
         models: [],
       };
-      turns.push(currentTurn);
-      pendingToolTargets = [];
-      lastEffectiveStep = step;
+      state.turns.push(state.currentTurn);
+      state.pendingToolTargets = [];
+      state.lastEffectiveStep = step;
       continue;
     }
 
@@ -2048,7 +2019,7 @@ function parseAntigravityTranscriptInternal(lines, { rawId = "", fullLinesMap = 
         if (!turn.models.includes(stepModel)) turn.models.push(stepModel);
         if (!isAntigravityInternalWorkerModel(stepModel)) {
           turn.model = stepModel;
-          lastModel = stepModel;
+          state.lastModel = stepModel;
         } else if (!turn.model) {
           turn.model = stepModel;
         }
@@ -2086,12 +2057,12 @@ function parseAntigravityTranscriptInternal(lines, { rawId = "", fullLinesMap = 
       if (Array.isArray(step.tool_calls)) {
         step.tool_calls.forEach((tc, toolIdx) => {
           if (tc?.name === "exit_plan_mode" || tc?.name === "enter_plan_mode") {
-            pendingToolTargets.push({ type: "ignored" });
+            state.pendingToolTargets.push({ type: "ignored" });
             return;
           }
           const mapped = mapToolCallToItem(tc, step.step_index ?? idx, toolIdx, stepStatus === "inProgress" ? "inProgress" : "completed");
           turn.items.push(mapped);
-          pendingToolTargets.push(mapped);
+          state.pendingToolTargets.push(mapped);
         });
       }
       if (step.content) {
@@ -2103,7 +2074,7 @@ function parseAntigravityTranscriptInternal(lines, { rawId = "", fullLinesMap = 
         });
       }
       if (ts > 0) turn.completedAt = ts;
-      lastEffectiveStep = step;
+      state.lastEffectiveStep = step;
       continue;
     }
 
@@ -2115,7 +2086,7 @@ function parseAntigravityTranscriptInternal(lines, { rawId = "", fullLinesMap = 
         if (!Array.isArray(turn.models)) turn.models = [];
         if (!turn.models.includes(stepModel)) turn.models.push(stepModel);
         if (!isAntigravityInternalWorkerModel(stepModel)) {
-          lastModel = stepModel;
+          state.lastModel = stepModel;
         }
       }
       const errText = String(step.content || "").trim();
@@ -2129,7 +2100,7 @@ function parseAntigravityTranscriptInternal(lines, { rawId = "", fullLinesMap = 
         };
       }
       if (ts > 0) turn.completedAt = ts;
-      lastEffectiveStep = step;
+      state.lastEffectiveStep = step;
       continue;
     }
 
@@ -2139,8 +2110,8 @@ function parseAntigravityTranscriptInternal(lines, { rawId = "", fullLinesMap = 
       const cleanedText = stripToolEchoHeader(rawErrorSource);
       const status = String(step.status || "");
       const genericMedia = normalizeAntigravityStepMedia(step.media);
-      if (pendingToolTargets.length > 0) {
-        const target = pendingToolTargets.shift();
+      if (state.pendingToolTargets.length > 0) {
+        const target = state.pendingToolTargets.shift();
         const filePath = extractToolTargetPath(target?.tool || target?.type, target?.arguments, target?.changes);
         if (genericMedia.length && target && target.type !== "ignored") {
           appendMediaEntries(target, genericMedia);
@@ -2228,15 +2199,112 @@ function parseAntigravityTranscriptInternal(lines, { rawId = "", fullLinesMap = 
         }
       }
       if (ts > 0) turn.completedAt = ts;
-      lastEffectiveStep = step;
+      state.lastEffectiveStep = step;
+    }
+  }
+}
+
+function parseAntigravityTranscriptInternal(lines, { rawId = "", fullLinesMap = null, detail = "full", extraSteps = [] } = {}) {
+  const state = createAntigravityTranscriptState();
+  const steps = [];
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    try {
+      const parsed = JSON.parse(line);
+      steps.push(parsed);
+      const exactKey = exactTranscriptStepKey(parsed);
+      if (exactKey) state.seenExactKeys.add(exactKey);
+      const idxNum = Number(parsed?.step_index);
+      if (Number.isInteger(idxNum)) {
+        if (idxNum < state.maxSeenIndex) state.hasStepIndexRewind = true;
+        else state.maxSeenIndex = idxNum;
+        const prev = state.seenByIndex.get(idxNum);
+        const curTs = parseStepCreatedAtMs(parsed);
+        if (!prev || curTs >= prev.ts) {
+          state.seenByIndex.set(idxNum, { type: String(parsed?.type || ""), ts: curTs });
+        }
+      }
+    } catch {
+      // Ignore partial line.
+    }
+  }
+  if (Array.isArray(extraSteps) && extraSteps.length > 0) {
+    const accepted = [];
+    for (const extra of extraSteps) {
+      if (!extra || typeof extra !== "object") continue;
+      const exactKey = exactTranscriptStepKey(extra);
+      if (exactKey && state.seenExactKeys.has(exactKey)) continue;
+      const idxNum = Number(extra.step_index);
+      const extraTs = parseStepCreatedAtMs(extra);
+      if (Number.isInteger(idxNum) && state.seenByIndex.has(idxNum)) {
+        const existing = state.seenByIndex.get(idxNum);
+        const isNewerErrorOverwritingOldStep = extra.type === "ERROR_MESSAGE"
+          && existing.type !== "ERROR_MESSAGE"
+          && extraTs > 0
+          && (existing.ts <= 0 || extraTs > existing.ts);
+        if (!isNewerErrorOverwritingOldStep) continue;
+      }
+      accepted.push(extra);
+      if (exactKey) state.seenExactKeys.add(exactKey);
+      if (Number.isInteger(idxNum)) {
+        state.seenByIndex.set(idxNum, { type: String(extra.type || ""), ts: extraTs });
+      }
+    }
+    if (accepted.length > 0) {
+      if (!state.hasStepIndexRewind) {
+        for (const extra of accepted) steps.push(extra);
+        steps.sort((a, b) => {
+          const ai = Number.isFinite(Number(a?.step_index)) ? Number(a.step_index) : Number.MAX_SAFE_INTEGER;
+          const bi = Number.isFinite(Number(b?.step_index)) ? Number(b.step_index) : Number.MAX_SAFE_INTEGER;
+          return ai - bi;
+        });
+      } else {
+        // 发生 step_index 回绕时严禁按 step_index 全局重排（否则新消息会被倒插回旧回复之前“凭空消失”）；
+        // 保持 transcript.jsonl 真实追加顺序，把每条 DB 异常按前驱步骤/时间戳精准插回对应位置。
+        accepted.sort((a, b) => {
+          const at = parseStepCreatedAtMs(a);
+          const bt = parseStepCreatedAtMs(b);
+          if (at !== bt) return at - bt;
+          return (Number(a?.step_index) || 0) - (Number(b?.step_index) || 0);
+        });
+        for (const extra of accepted) {
+          const idxNum = Number(extra.step_index);
+          const extraTs = parseStepCreatedAtMs(extra);
+          let insertAt = -1;
+          if (Number.isInteger(idxNum)) {
+            for (let i = steps.length - 1; i >= 0; i -= 1) {
+              if (Number(steps[i]?.step_index) !== idxNum - 1) continue;
+              const stTs = parseStepCreatedAtMs(steps[i]);
+              if (!extraTs || !stTs || stTs <= extraTs + 5_000) {
+                insertAt = i + 1;
+                break;
+              }
+            }
+          }
+          if (insertAt < 0 && extraTs > 0) {
+            for (let i = steps.length - 1; i >= 0; i -= 1) {
+              const stTs = parseStepCreatedAtMs(steps[i]);
+              if (stTs > 0 && stTs <= extraTs) {
+                insertAt = i + 1;
+                break;
+              }
+            }
+          }
+          if (insertAt < 0) steps.push(extra);
+          else steps.splice(insertAt, 0, extra);
+        }
+      }
     }
   }
 
+  applyAntigravityStepsToState(state, steps, { fullLinesMap, detail });
+
   return {
     id: rawId,
-    turns,
-    lastTurnOpen: isAntigravityStepTurnOpen(lastEffectiveStep),
-    model: lastModel,
+    turns: state.turns,
+    lastTurnOpen: isAntigravityStepTurnOpen(state.lastEffectiveStep),
+    model: state.lastModel,
+    state,
   };
 }
 
@@ -2260,9 +2328,9 @@ export function parseAntigravityTranscript(lines, {
 const MAX_PARSED_TRANSCRIPT_CACHE = 16;
 const parsedTranscriptCache = new Map();
 
-function extractStepIndexesNeededFromFull(compactLines) {
+function extractStepIndexesNeededFromFull(compactLines, initialPendingMediaTools = 0) {
   const needed = new Set();
-  let pendingMediaTools = 0;
+  let pendingMediaTools = initialPendingMediaTools;
   for (const line of compactLines) {
     if (!line.trim()) continue;
     const hasTruncated = line.includes("truncated_fields");
@@ -2287,7 +2355,75 @@ function extractStepIndexesNeededFromFull(compactLines) {
       // Ignore malformed line.
     }
   }
-  return needed;
+  return { needed, pendingMediaTools };
+}
+
+function parseFullLinesIntoMap(fullText, neededStepIndexes, fullMode, targetMap = new Map()) {
+  let pos = 0;
+  const len = fullText.length;
+  while (pos < len) {
+    let end = fullText.indexOf("\n", pos);
+    if (end < 0) end = len;
+    const line = fullText.slice(pos, end);
+    pos = end + 1;
+    if (!line || (line.length === 1 && line === "\r")) continue;
+    if (!fullMode && neededStepIndexes) {
+      const head = line.slice(0, 64);
+      const keyIdx = head.indexOf('"step_index"');
+      if (keyIdx >= 0) {
+        const colonIdx = head.indexOf(":", keyIdx + 12);
+        if (colonIdx >= 0) {
+          let p = colonIdx + 1;
+          while (p < head.length && (head.charCodeAt(p) === 32 || head.charCodeAt(p) === 9)) p += 1;
+          let num = 0;
+          let digits = 0;
+          while (p < head.length) {
+            const c = head.charCodeAt(p);
+            if (c >= 48 && c <= 57) {
+              num = num * 10 + (c - 48);
+              digits += 1;
+              p += 1;
+            } else {
+              break;
+            }
+          }
+          if (digits > 0 && !neededStepIndexes.has(num)) continue;
+        }
+      }
+    }
+    try {
+      const parsedLine = JSON.parse(line);
+      if (parsedLine?.step_index !== undefined) {
+        const exactKey = exactTranscriptStepKey(parsedLine);
+        if (exactKey) targetMap.set(exactKey, parsedLine);
+        if (!targetMap.has(parsedLine.step_index)) {
+          targetMap.set(parsedLine.step_index, parsedLine);
+        }
+      }
+    } catch {
+      // Ignore partial line.
+    }
+  }
+  return targetMap;
+}
+
+const HEAD_PROBE_BYTES = 256;
+
+async function readHeadAndAppendRange(filePath, offset, totalSize) {
+  const fh = await open(filePath, "r");
+  try {
+    const headLen = Math.min(HEAD_PROBE_BYTES, totalSize);
+    const headBuf = Buffer.allocUnsafe(headLen);
+    const { bytesRead: headRead } = headLen > 0 ? await fh.read(headBuf, 0, headLen, 0) : { bytesRead: 0 };
+    const head = headBuf.subarray(0, headRead);
+    const tailLen = Math.max(0, totalSize - offset);
+    if (tailLen === 0) return { head, tailBuf: Buffer.alloc(0) };
+    const tailBuf = Buffer.allocUnsafe(tailLen);
+    const { bytesRead: tailRead } = await fh.read(tailBuf, 0, tailLen, offset);
+    return { head, tailBuf: tailBuf.subarray(0, tailRead) };
+  } finally {
+    await fh.close().catch(() => {});
+  }
 }
 
 export async function readAntigravityThreadHistory(appDataDir, rawId, {
@@ -2303,7 +2439,7 @@ export async function readAntigravityThreadHistory(appDataDir, rawId, {
   const convDbPath = resolve(appDataDir, "conversations", `${rawId}.db`);
   const convDbWalPath = `${convDbPath}-wal`;
   const normalizedDetail = detail === "full" ? "full" : "auto";
-  const cacheKey = `${compactPath}|${normalizedDetail}|v6`;
+  const cacheKey = `${compactPath}|${normalizedDetail}|v7`;
 
   const [compactStat, fullStat, dbStat, walStat] = await Promise.all([
     stat(compactPath).catch(() => null),
@@ -2340,69 +2476,252 @@ export async function readAntigravityThreadHistory(appDataDir, rawId, {
       lastTurnOpen = Boolean(cached.lastTurnOpen);
       lastModel = String(cached.model || "");
     } else {
-      const compactText = await readFile(compactPath, "utf8").catch(() => "");
-      if (compactText) {
-        const compactLines = compactText.split("\n");
-        const neededStepIndexes = normalizedDetail === "full"
-          ? null
-          : extractStepIndexesNeededFromFull(compactLines);
-
-        let fullLinesMap = null;
-        if (fullStat?.isFile() && (normalizedDetail === "full" || (neededStepIndexes && neededStepIndexes.size > 0))) {
-          const fullText = await readFile(fullPath, "utf8").catch(() => "");
-          if (fullText) {
-            fullLinesMap = new Map();
-            for (const line of fullText.split("\n")) {
-              if (!line.trim()) continue;
-              if (normalizedDetail !== "full") {
-                const headIdxMatch = line.slice(0, 64).match(/^\{\s*"step_index"\s*:\s*(\d+)\b/);
-                if (headIdxMatch && !neededStepIndexes.has(Number(headIdxMatch[1]))) {
-                  continue;
-                }
-              }
-              try {
-                const parsedLine = JSON.parse(line);
-                if (parsedLine?.step_index !== undefined) {
-                  const exactKey = exactTranscriptStepKey(parsedLine);
-                  if (exactKey) fullLinesMap.set(exactKey, parsedLine);
-                  if (!fullLinesMap.has(parsedLine.step_index)) {
-                    fullLinesMap.set(parsedLine.step_index, parsedLine);
+      // Fast incremental append-only path for actively growing conversations (avoids re-reading 15-40MB on every refresh).
+      let incrementalApplied = false;
+      if (
+        cached?.state
+        && cached.canIncremental
+        && compactStat.size >= cached.compactConsumedBytes
+        && fullSize >= cached.fullConsumedBytes
+      ) {
+        try {
+          const compactAppend = await readHeadAndAppendRange(compactPath, cached.compactConsumedBytes, compactStat.size);
+          const headMatches = cached.compactHead
+            && compactAppend.head.length >= cached.compactHead.length
+            && compactAppend.head.subarray(0, cached.compactHead.length).equals(cached.compactHead);
+          const tailEndsWithNewline = compactAppend.tailBuf.length === 0
+            || compactAppend.tailBuf[compactAppend.tailBuf.length - 1] === 0x0a;
+          if (headMatches && tailEndsWithNewline) {
+            const dbChanged = cached.dbMtimeMs !== dbMtimeMs || cached.dbSize !== dbSize
+              || cached.walMtimeMs !== walMtimeMs || cached.walSize !== walSize;
+            let errorStepsNow = cached.errorSteps;
+            let newErrorSteps = [];
+            let errorsAppendable = true;
+            if (dbChanged && dbStat?.isFile()) {
+              errorStepsNow = readAntigravityErrorSteps(appDataDir, rawId);
+              const prevCount = cached.errorSteps.length;
+              if (errorStepsNow.length < prevCount) {
+                errorsAppendable = false;
+              } else {
+                for (let i = 0; i < prevCount; i += 1) {
+                  if (errorStepsNow[i]?.step_index !== cached.errorSteps[i]?.step_index
+                    || errorStepsNow[i]?.content !== cached.errorSteps[i]?.content) {
+                    errorsAppendable = false;
+                    break;
                   }
                 }
-              } catch {
-                // Ignore partial line.
+                if (errorsAppendable && errorStepsNow.length > prevCount) {
+                  if (cached.state.hasStepIndexRewind) {
+                    errorsAppendable = false;
+                  } else {
+                    newErrorSteps = errorStepsNow.slice(prevCount);
+                    for (const es of newErrorSteps) {
+                      if (Number(es.step_index) <= cached.state.maxSeenIndex) {
+                        errorsAppendable = false;
+                        break;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            if (errorsAppendable) {
+              const deltaText = compactAppend.tailBuf.length ? compactAppend.tailBuf.toString("utf8") : "";
+              const deltaLines = deltaText ? deltaText.split("\n") : [];
+              const deltaSteps = [];
+              let deltaRewind = false;
+              let nextMaxIdx = cached.state.maxSeenIndex;
+              for (const line of deltaLines) {
+                if (!line.trim()) continue;
+                try {
+                  const parsedStep = JSON.parse(line);
+                  const idxNum = Number(parsedStep?.step_index);
+                  if (Number.isInteger(idxNum)) {
+                    if (idxNum < nextMaxIdx) {
+                      if (newErrorSteps.length > 0) {
+                        deltaRewind = true;
+                        break;
+                      }
+                      cached.state.hasStepIndexRewind = true;
+                    } else {
+                      nextMaxIdx = idxNum;
+                    }
+                  }
+                  deltaSteps.push(parsedStep);
+                } catch {
+                  // Ignore partial line.
+                }
+              }
+              if (!deltaRewind) {
+                let deltaFullMap = null;
+                let nextFullConsumed = cached.fullConsumedBytes;
+                let nextFullHead = cached.fullHead;
+                let fullConsistent = true;
+                const { needed: deltaNeeded, pendingMediaTools: nextPendingMediaTools } = normalizedDetail === "full"
+                  ? { needed: null, pendingMediaTools: cached.state.pendingMediaTools }
+                  : extractStepIndexesNeededFromFull(deltaLines, cached.state.pendingMediaTools);
+                const needsFullScan = fullStat?.isFile() && (
+                  (normalizedDetail === "full" && fullSize > cached.fullConsumedBytes)
+                  || (deltaNeeded && deltaNeeded.size > 0)
+                );
+                if (needsFullScan) {
+                  const fullAppend = await readHeadAndAppendRange(fullPath, cached.fullConsumedBytes, fullSize);
+                  const fullHeadOk = !cached.fullHead
+                    || (fullAppend.head.length >= cached.fullHead.length
+                      && fullAppend.head.subarray(0, cached.fullHead.length).equals(cached.fullHead));
+                  if (!fullHeadOk) {
+                    fullConsistent = false;
+                  } else {
+                    if (!nextFullHead && fullAppend.head.length > 0) nextFullHead = Buffer.from(fullAppend.head);
+                    if (fullAppend.tailBuf.length > 0) {
+                      const lastNl = fullAppend.tailBuf.lastIndexOf(0x0a);
+                      if (lastNl >= 0) {
+                        const completeFullText = fullAppend.tailBuf.subarray(0, lastNl + 1).toString("utf8");
+                        deltaFullMap = parseFullLinesIntoMap(completeFullText, deltaNeeded, normalizedDetail === "full");
+                        nextFullConsumed = cached.fullConsumedBytes + lastNl + 1;
+                      }
+                    }
+                    if (deltaNeeded && deltaNeeded.size > 0) {
+                      for (const reqIdx of deltaNeeded) {
+                        if (!deltaFullMap?.has(reqIdx)) {
+                          fullConsistent = false;
+                          break;
+                        }
+                      }
+                    }
+                  }
+                }
+                if (fullConsistent) {
+                  for (const step of deltaSteps) {
+                    const exactKey = exactTranscriptStepKey(step);
+                    if (exactKey) cached.state.seenExactKeys.add(exactKey);
+                    const idxNum = Number(step?.step_index);
+                    if (Number.isInteger(idxNum)) {
+                      if (idxNum > cached.state.maxSeenIndex) cached.state.maxSeenIndex = idxNum;
+                      const prev = cached.state.seenByIndex.get(idxNum);
+                      const curTs = parseStepCreatedAtMs(step);
+                      if (!prev || curTs >= prev.ts) {
+                        cached.state.seenByIndex.set(idxNum, { type: String(step?.type || ""), ts: curTs });
+                      }
+                    }
+                  }
+                  const combinedDelta = [...deltaSteps];
+                  for (const es of newErrorSteps) {
+                    const exactKey = exactTranscriptStepKey(es);
+                    if (exactKey && cached.state.seenExactKeys.has(exactKey)) continue;
+                    const idxNum = Number(es.step_index);
+                    if (Number.isInteger(idxNum) && cached.state.seenByIndex.has(idxNum)) continue;
+                    if (exactKey) cached.state.seenExactKeys.add(exactKey);
+                    if (Number.isInteger(idxNum)) {
+                      cached.state.seenByIndex.set(idxNum, { type: "ERROR_MESSAGE", ts: parseStepCreatedAtMs(es) });
+                      if (idxNum > cached.state.maxSeenIndex) cached.state.maxSeenIndex = idxNum;
+                    }
+                    combinedDelta.push(es);
+                  }
+                  if (newErrorSteps.length > 0 && deltaSteps.length > 0) {
+                    combinedDelta.sort((a, b) => {
+                      const ai = Number.isFinite(Number(a?.step_index)) ? Number(a.step_index) : Number.MAX_SAFE_INTEGER;
+                      const bi = Number.isFinite(Number(b?.step_index)) ? Number(b.step_index) : Number.MAX_SAFE_INTEGER;
+                      return ai - bi;
+                    });
+                  }
+                  if (combinedDelta.length > 0) {
+                    applyAntigravityStepsToState(cached.state, combinedDelta, {
+                      fullLinesMap: deltaFullMap,
+                      detail: normalizedDetail,
+                    });
+                  }
+                  cached.state.pendingMediaTools = nextPendingMediaTools;
+                  cached.compactMtimeMs = compactStat.mtimeMs;
+                  cached.compactSize = compactStat.size;
+                  cached.compactConsumedBytes = compactStat.size;
+                  cached.fullMtimeMs = fullMtimeMs;
+                  cached.fullSize = fullSize;
+                  cached.fullConsumedBytes = nextFullConsumed;
+                  cached.fullHead = nextFullHead;
+                  cached.dbMtimeMs = dbMtimeMs;
+                  cached.dbSize = dbSize;
+                  cached.walMtimeMs = walMtimeMs;
+                  cached.walSize = walSize;
+                  cached.errorSteps = errorStepsNow;
+                  cached.turns = cached.state.turns;
+                  cached.lastTurnOpen = isAntigravityStepTurnOpen(cached.state.lastEffectiveStep);
+                  cached.model = String(cached.state.lastModel || "");
+                  parsedTranscriptCache.delete(cacheKey);
+                  parsedTranscriptCache.set(cacheKey, cached);
+                  parsedTurns = cached.turns;
+                  lastTurnOpen = cached.lastTurnOpen;
+                  lastModel = cached.model;
+                  incrementalApplied = true;
+                }
               }
             }
           }
+        } catch {
+          incrementalApplied = false;
         }
+      }
 
-        const errorSteps = dbStat?.isFile() ? readAntigravityErrorSteps(appDataDir, rawId) : [];
-        const parsed = parseAntigravityTranscriptInternal(compactLines, {
-          rawId,
-          fullLinesMap,
-          detail: normalizedDetail,
-          extraSteps: errorSteps,
-        });
-        parsedTurns = parsed.turns;
-        lastTurnOpen = parsed.lastTurnOpen;
-        lastModel = String(parsed.model || "");
-        if (parsedTranscriptCache.size >= MAX_PARSED_TRANSCRIPT_CACHE) {
-          const oldestKey = parsedTranscriptCache.keys().next().value;
-          if (oldestKey !== undefined) parsedTranscriptCache.delete(oldestKey);
+      if (!incrementalApplied) {
+        const compactBuf = await readFile(compactPath).catch(() => null);
+        if (compactBuf && compactBuf.length > 0) {
+          const compactHead = Buffer.from(compactBuf.subarray(0, Math.min(HEAD_PROBE_BYTES, compactBuf.length)));
+          const compactEndsWithNl = compactBuf[compactBuf.length - 1] === 0x0a;
+          const compactText = compactBuf.toString("utf8");
+          const compactLines = compactText.split("\n");
+          const { needed: neededStepIndexes, pendingMediaTools } = normalizedDetail === "full"
+            ? { needed: null, pendingMediaTools: 0 }
+            : extractStepIndexesNeededFromFull(compactLines);
+
+          let fullLinesMap = null;
+          let fullHead = null;
+          let fullConsumedBytes = 0;
+          if (fullStat?.isFile() && (normalizedDetail === "full" || (neededStepIndexes && neededStepIndexes.size > 0))) {
+            const fullBuf = await readFile(fullPath).catch(() => null);
+            if (fullBuf && fullBuf.length > 0) {
+              fullHead = Buffer.from(fullBuf.subarray(0, Math.min(HEAD_PROBE_BYTES, fullBuf.length)));
+              const lastNl = fullBuf.lastIndexOf(0x0a);
+              fullConsumedBytes = lastNl >= 0 ? lastNl + 1 : 0;
+              fullLinesMap = parseFullLinesIntoMap(fullBuf.toString("utf8"), neededStepIndexes, normalizedDetail === "full");
+            }
+          }
+
+          const errorSteps = dbStat?.isFile() ? readAntigravityErrorSteps(appDataDir, rawId) : [];
+          const parsed = parseAntigravityTranscriptInternal(compactLines, {
+            rawId,
+            fullLinesMap,
+            detail: normalizedDetail,
+            extraSteps: errorSteps,
+          });
+          parsed.state.pendingMediaTools = pendingMediaTools;
+          parsedTurns = parsed.turns;
+          lastTurnOpen = parsed.lastTurnOpen;
+          lastModel = String(parsed.model || "");
+          if (parsedTranscriptCache.size >= MAX_PARSED_TRANSCRIPT_CACHE) {
+            const oldestKey = parsedTranscriptCache.keys().next().value;
+            if (oldestKey !== undefined) parsedTranscriptCache.delete(oldestKey);
+          }
+          parsedTranscriptCache.set(cacheKey, {
+            compactMtimeMs: compactStat.mtimeMs,
+            compactSize: compactStat.size,
+            compactConsumedBytes: compactBuf.length,
+            compactHead,
+            canIncremental: compactEndsWithNl,
+            fullMtimeMs,
+            fullSize,
+            fullConsumedBytes,
+            fullHead,
+            dbMtimeMs,
+            dbSize,
+            walMtimeMs,
+            walSize,
+            errorSteps,
+            state: parsed.state,
+            turns: parsedTurns,
+            lastTurnOpen,
+            model: lastModel,
+          });
         }
-        parsedTranscriptCache.set(cacheKey, {
-          compactMtimeMs: compactStat.mtimeMs,
-          compactSize: compactStat.size,
-          fullMtimeMs,
-          fullSize,
-          dbMtimeMs,
-          dbSize,
-          walMtimeMs,
-          walSize,
-          turns: parsedTurns,
-          lastTurnOpen,
-          model: lastModel,
-        });
       }
     }
   }

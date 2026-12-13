@@ -228,8 +228,10 @@ const state = {
   lightboxDownloadUrl: "",
   lightboxFileName: "",
   filePreview: null,
+  fileMetaCache: new Map(),
   fileProbeCache: new Map(),
   fileProbeInFlight: new Map(),
+  batchFileProbeSupported: true,
   skin: { ...DEFAULT_SKIN },
   notifyPrefs: {
     ...DEFAULT_NOTIFY_PREFS,
@@ -1630,9 +1632,14 @@ function renderUserMediaGridHtml(mediaItems) {
       `;
     }
     if (item.kind === "image") {
+      const isLocalThumb = Boolean(item.filePath && item.previewUrl?.startsWith(connectionBase + "/api/thread/image?"));
+      const thumbUrl = isLocalThumb
+        ? item.previewUrl.replace(/&w=1280$/, isSingle ? "&w=768" : "&w=560")
+        : (item.previewUrl || "");
+      const safeThumb = escapeHtml(thumbUrl);
       return `
         <button type="button" class="user-media-thumb-btn ${isSingle ? "is-single" : ""}" data-lightbox-src="${safePrev}" data-lightbox-dl="${safeDl}" data-lightbox-name="${safeName}" title="${safeTitle}" aria-label="查看图片 ${safeTitle}">
-          <img class="user-media-thumb" loading="lazy" src="${safePrev}" alt="${safeTitle}" />
+          <img class="user-media-thumb" loading="lazy" decoding="async" src="${safeThumb}" alt="${safeTitle}" />
         </button>
       `;
     }
@@ -1679,8 +1686,9 @@ function renderVisualStacks(items, variant, batchId = "") {
         <video class="media-video" controls playsinline preload="metadata" src="${src}"></video>${footer}</div>`;
 
       // Resize local thumbnails only. Preserve signed links and raw downloads.
-      const thumb = grid && item.filePath && item.previewUrl?.startsWith(connectionBase + "/api/thread/image?")
-        ? escapeHtml(item.previewUrl.replace(/&w=1280$/, "&w=768")) : src;
+      const isLocalImg = Boolean(item.filePath && item.previewUrl?.startsWith(connectionBase + "/api/thread/image?"));
+      const thumb = isLocalImg
+        ? escapeHtml(item.previewUrl.replace(/&w=1280$/, grid ? "&w=640" : "&w=960")) : src;
       const badge = grid ? `<span class="gallery-number" aria-hidden="true">${n + 1}</span>` : "";
       return `<div class="media-card${trace ? " is-trace-card is-image" : ""}${grid ? " is-compact" : ""}">
         <button type="button" class="media-img-btn" data-lightbox-src="${src}" data-lightbox-dl="${dl}" data-lightbox-name="${name}">
@@ -1981,6 +1989,7 @@ function hydrateAttachmentCards(root) {
     }
   };
 
+  const pendingNodes = [];
   for (const el of nodes) {
     if (el.dataset.probed === "1") continue;
     const probeUrl = el.dataset.probeUrl || "";
@@ -1990,10 +1999,86 @@ function hydrateAttachmentCards(root) {
       applyProbeResult(el, cached);
       continue;
     }
-    void probeFile(probeUrl).then(result => {
-      if (result && el.isConnected) applyProbeResult(el, result);
-    });
+    pendingNodes.push({ el, probeUrl });
   }
+  if (!pendingNodes.length) return;
+
+  const fallbackSingleProbe = (items) => {
+    for (const { el, probeUrl } of items) {
+      void probeFile(probeUrl).then(result => {
+        if (result && el.isConnected) applyProbeResult(el, result);
+      });
+    }
+  };
+
+  // Batch multiple file-card probes into 1 round-trip instead of N serial HEAD requests.
+  if (state.batchFileProbeSupported && pendingNodes.length >= 2) {
+    const groups = new Map();
+    const ungrouped = [];
+    for (const item of pendingNodes) {
+      try {
+        const u = new URL(item.probeUrl, window.location.origin);
+        const tid = u.searchParams.get("threadId") || "";
+        const fp = u.searchParams.get("path") || "";
+        if (tid && fp && u.pathname.endsWith("/api/thread/file")) {
+          if (!groups.has(tid)) groups.set(tid, []);
+          groups.get(tid).push({ ...item, path: fp });
+          continue;
+        }
+      } catch {}
+      ungrouped.push(item);
+    }
+    if (ungrouped.length) fallbackSingleProbe(ungrouped);
+    for (const [tid, group] of groups.entries()) {
+      if (group.length < 2) {
+        fallbackSingleProbe(group);
+        continue;
+      }
+      const uniquePaths = [];
+      const byPath = new Map();
+      for (const entry of group) {
+        if (!byPath.has(entry.path)) {
+          byPath.set(entry.path, []);
+          uniquePaths.push(entry.path);
+        }
+        byPath.get(entry.path).push(entry);
+      }
+      void apiPost("/api/thread/files/probe", { threadId: tid, paths: uniquePaths.slice(0, 32) })
+        .then((resp) => {
+          const list = Array.isArray(resp?.results) ? resp.results : null;
+          if (!list) {
+            fallbackSingleProbe(group);
+            return;
+          }
+          const handled = new Set();
+          for (const row of list) {
+            const entries = byPath.get(row?.path);
+            if (!entries) continue;
+            handled.add(row.path);
+            const ok = Boolean(row.ok);
+            const res = {
+              ok,
+              size: Number.isFinite(Number(row.size)) ? Number(row.size) : NaN,
+              expiresAt: Date.now() + (ok ? 120000 : 15000),
+            };
+            for (const entry of entries) {
+              if (state.fileProbeCache.size >= 200) state.fileProbeCache.delete(state.fileProbeCache.keys().next().value);
+              state.fileProbeCache.set(entry.probeUrl, res);
+              if (entry.el.isConnected) applyProbeResult(entry.el, res);
+            }
+          }
+          const missed = group.filter((g) => !handled.has(g.path));
+          if (missed.length) fallbackSingleProbe(missed);
+        })
+        .catch((err) => {
+          if (err?.status === 404 || err?.status === 405) state.batchFileProbeSupported = false;
+          fallbackSingleProbe(group);
+        });
+    }
+    return;
+  }
+
+  fallbackSingleProbe(pendingNodes);
 }
 
 let viewingAlbum = null;
@@ -2023,6 +2108,20 @@ function openAlbum(gallery, index) {
   grid.scrollTop = 0;
 }
 
+const prefetchedLightboxSrcs = new Set();
+function prefetchImageUrl(url) {
+  if (!url || prefetchedLightboxSrcs.has(url) || url.startsWith("data:")) return;
+  if (prefetchedLightboxSrcs.size >= 64) {
+    prefetchedLightboxSrcs.delete(prefetchedLightboxSrcs.keys().next().value);
+  }
+  prefetchedLightboxSrcs.add(url);
+  try {
+    const img = new Image();
+    img.decoding = "async";
+    img.src = url;
+  } catch {}
+}
+
 function showAlbumImage(items, index) {
   const item = items?.[index];
   if (!item) return;
@@ -2033,6 +2132,9 @@ function showAlbumImage(items, index) {
   $("lightboxCounter").textContent = `${index + 1} / ${items.length}`;
   $("lightboxPrev").disabled = index === 0;
   $("lightboxNext").disabled = index === items.length - 1;
+  // Silently pre-warm neighbor slides so swiping left/right feels instantaneous.
+  if (items[index + 1]?.lightboxSrc) prefetchImageUrl(items[index + 1].lightboxSrc);
+  if (items[index - 1]?.lightboxSrc) prefetchImageUrl(items[index - 1].lightboxSrc);
 }
 
 function bindAlbumNavigation() {
@@ -2379,10 +2481,10 @@ async function openFilePreviewModal(rawPath, { name = "", lineAnchor = null, thr
   };
   modal.hidden = false;
 
-  try {
-    const refWithLine = finalLine ? `${localPath}#L${finalLine}` : localPath;
-    const res = await apiGet(`/api/thread/file?threadId=${qThread}&path=${encodeURIComponent(refWithLine)}`);
-    if (!state.filePreview || state.filePreview.reqToken !== reqToken) return;
+  const refWithLine = finalLine ? `${localPath}#L${finalLine}` : localPath;
+  const metaCacheKey = `${cleanThreadId}|${refWithLine}`;
+  const cachedMetaEntry = state.fileMetaCache.get(metaCacheKey);
+  const applyPreviewMeta = (res) => {
     const meta = {
       ...res,
       startLine: Number(res?.startLine) || finalLine || null,
@@ -2404,8 +2506,26 @@ async function openFilePreviewModal(rawPath, { name = "", lineAnchor = null, thr
       }
     }
     renderFilePreviewBody();
+  };
+  if (cachedMetaEntry && (Date.now() - cachedMetaEntry.at) < 30_000) {
+    applyPreviewMeta(cachedMetaEntry.res);
+  }
+
+  try {
+    const res = await apiGet(`/api/thread/file?threadId=${qThread}&path=${encodeURIComponent(refWithLine)}`);
+    if (!state.filePreview || state.filePreview.reqToken !== reqToken) return;
+    if (state.fileMetaCache.size >= 16) state.fileMetaCache.delete(state.fileMetaCache.keys().next().value);
+    state.fileMetaCache.set(metaCacheKey, { res, at: Date.now() });
+    const unchanged = cachedMetaEntry
+      && cachedMetaEntry.res?.mtimeMs === res?.mtimeMs
+      && cachedMetaEntry.res?.size === res?.size
+      && cachedMetaEntry.res?.entryCount === res?.entryCount;
+    if (!unchanged) {
+      applyPreviewMeta(res);
+    }
   } catch (err) {
     if (!state.filePreview || state.filePreview.reqToken !== reqToken) return;
+    if (cachedMetaEntry) return;
     if (dlBtn) dlBtn.hidden = true;
     bodyEl.innerHTML = `
       <div class="file-viewer-state">
@@ -4685,6 +4805,43 @@ function renderOptimisticBubbleHtml(entry) {
   return `<div class="msg-user-wrap is-optimistic" data-pending-id="${escapeHtml(entry.id)}">${mediaHtml}${bubbleHtml}</div>`;
 }
 
+const THREAD_SNAP_STORAGE_KEY = "cantor-thread-snaps-v1:" + connectionBase;
+const THREAD_SNAP_MAX_COUNT = 4;
+const THREAD_SNAP_MAX_CHARS = 180_000;
+
+function readPersistedThreadSnapMap() {
+  try {
+    const raw = sessionStorage.getItem(THREAD_SNAP_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function loadPersistedThreadSnapshot(threadId) {
+  if (!threadId) return null;
+  const map = readPersistedThreadSnapMap();
+  const entry = map[threadId];
+  if (!entry || !entry.data || (Date.now() - Number(entry.savedAt || 0)) > 1_800_000) return null;
+  return entry.data;
+}
+
+function persistThreadSnapshot(threadId, data) {
+  if (!threadId || !data?.thread) return;
+  try {
+    const json = JSON.stringify(data);
+    if (json.length > THREAD_SNAP_MAX_CHARS || json.includes("data:image/")) return;
+    const map = readPersistedThreadSnapMap();
+    map[threadId] = { savedAt: Date.now(), data };
+    const entries = Object.entries(map)
+      .sort((a, b) => Number(b[1]?.savedAt || 0) - Number(a[1]?.savedAt || 0))
+      .slice(0, THREAD_SNAP_MAX_COUNT);
+    sessionStorage.setItem(THREAD_SNAP_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {}
+}
+
 function setThreadCache(threadId, data) {
   if (!threadId || !data) return;
   if (state.threadCache.has(threadId)) state.threadCache.delete(threadId);
@@ -4693,6 +4850,7 @@ function setThreadCache(threadId, data) {
     const oldest = state.threadCache.keys().next().value;
     state.threadCache.delete(oldest);
   }
+  persistThreadSnapshot(threadId, data);
 }
 
 function updateHistoryControl() {
@@ -6297,7 +6455,10 @@ async function openThread(threadId, { pushState = true, seedThread = null } = {}
   }
   state.autoScroll = true;
 
-  const cached = state.threadCache.get(threadId)?.data || null;
+  const memCached = state.threadCache.get(threadId)?.data || null;
+  const persistedSnap = !memCached ? loadPersistedThreadSnapshot(threadId) : null;
+  if (persistedSnap) state.threadCache.set(threadId, { data: persistedSnap, cachedAt: Date.now() });
+  const cached = memCached || persistedSnap;
   const summary = state.threads.find((t) => t.id === threadId);
   const hasSeedWithPending = Boolean(seedThread && state.pendingUserMessages.get(threadId)?.length);
 
@@ -6469,6 +6630,7 @@ async function readThreadList(silent) {
     } catch {}
     stopMobiusLoaderLoop();
     renderThreadList();
+    scheduleTopThreadsPrefetch();
     if (state.activeThreadId) {
       const updatedSummary = state.threads.find((t) => t.id === state.activeThreadId);
       if (!listReadPending && updatedSummary && state.activeThread?.id === updatedSummary.id) {
@@ -6487,6 +6649,23 @@ async function readThreadList(silent) {
   } catch (err) {
     if (!silent) showToast(`刷新任务失败：${err.message}`);
   }
+}
+
+let topPrefetchTimer = null;
+function scheduleTopThreadsPrefetch() {
+  if (topPrefetchTimer) clearTimeout(topPrefetchTimer);
+  if (state.activeThreadId || navigator.connection?.saveData) return;
+  topPrefetchTimer = setTimeout(async () => {
+    topPrefetchTimer = null;
+    if (state.activeThreadId || document.hidden || navigator.connection?.saveData) return;
+    const candidates = (state.threads || [])
+      .filter((t) => t?.id && !state.threadCache.has(t.id) && !state.prefetchInFlight.has(t.id))
+      .slice(0, 2);
+    for (const item of candidates) {
+      if (state.activeThreadId || document.hidden) break;
+      await fetchThreadCompact(item.id).catch(() => {});
+    }
+  }, 650);
 }
 
 function scheduleRefreshThreads(delayMs = 450) {
@@ -8091,7 +8270,12 @@ function loadWeChatInboxEntry(itemId) {
 
 function resolveWxCapturedPreviewUrl(file, width = 720) {
   const raw = String(file?.previewUrl || "").trim();
-  return raw.startsWith("/api/") ? connectionBase + raw : raw;
+  if (!raw) return "";
+  const full = raw.startsWith("/api/") ? connectionBase + raw : raw;
+  if (width > 0 && width < 1600 && full.includes("/api/wechat/file?") && !/[?&]w=/.test(full)) {
+    return `${full}&w=${Math.round(width)}`;
+  }
+  return full;
 }
 
 function syncWxMediaFieldVisibility() {

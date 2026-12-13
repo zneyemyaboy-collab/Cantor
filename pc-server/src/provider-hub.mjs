@@ -1456,6 +1456,10 @@ export class ProviderHub {
   #lastTelemetrySentAt = 0;
   #cachedRawProfiles = null;
   #cachedRawProfilesAt = 0;
+  #profileGroupsInFlight = null;
+  #staticRealDirs = null;
+  #explicitPathsCache = new Map();
+  #explicitPathsInFlight = new Map();
   #threadTitleCache = new Map();
   #threadCwdCache = new Map();
   #lastTurnUserText = new Map();
@@ -2563,6 +2567,10 @@ export class ProviderHub {
   }
 
   async #collectProfileGroups() {
+    if (this.#profileGroupsInFlight) {
+      return this.#profileGroupsInFlight;
+    }
+    const job = (async () => {
     const profileGroups = await Promise.all(
       this.providerList().map(async (provider) => {
         const rawProfiles = await provider.listProfiles().catch(() => []);
@@ -2631,6 +2639,15 @@ export class ProviderHub {
     this.#cachedRawProfiles = profileGroups.flatMap((g) => g.profiles);
     this.#cachedRawProfilesAt = Date.now();
     return profileGroups;
+    })();
+    this.#profileGroupsInFlight = job;
+    try {
+      return await job;
+    } finally {
+      if (this.#profileGroupsInFlight === job) {
+        this.#profileGroupsInFlight = null;
+      }
+    }
   }
 
   #maybeScheduleAutoAlias(providerId, rawProfiles = [], allRawProfiles = []) {
@@ -2690,9 +2707,12 @@ export class ProviderHub {
     })();
   }
 
-  async listRoutingProfiles() {
+  async listRoutingProfiles({ forceRefresh = false } = {}) {
     // Thread and model routes only need current account/health information.
     // Quota refresh and CLI maintenance are independent, much slower operations.
+    if (!forceRefresh && Array.isArray(this.#cachedRawProfiles) && (Date.now() - this.#cachedRawProfilesAt) < 10_000) {
+      return this.#cachedRawProfiles;
+    }
     return (await this.#collectProfileGroups()).flatMap((group) => group.profiles);
   }
 
@@ -3450,18 +3470,20 @@ export class ProviderHub {
     return { ok: true, cwd, meta, projectsMeta };
   }
 
-  async #listExplicitThreadFilePaths(compositeId, threadCwd = "", readResult = null) {
-    const result = readResult || await this.readThread(compositeId, { detail: "auto", limit: 30 }).catch(() => null);
-    const turns = Array.isArray(result?.thread?.turns) ? result.thread.turns : [];
-    const cwd = threadCwd || result?.thread?.cwd || "";
+  #extractExplicitPathsFromTurns(turns = [], cwd = "") {
     const resolvedSet = new Set();
+    const normSet = new Set();
+    const normKey = (p) => (process.platform === "win32" ? String(p || "").replace(/\\/g, "/").toLowerCase() : String(p || ""));
     const addCandidateRef = (raw) => {
       const str = String(raw || "").trim();
       if (!str) return;
       const { cleanPath } = splitFilePathAndAnchor(str);
       if (!cleanPath || cleanPath.includes("\0")) return;
       const abs = isAbsolute(cleanPath) ? resolve(cleanPath) : (cwd ? resolve(cwd, cleanPath) : "");
-      if (abs) resolvedSet.add(abs);
+      if (abs) {
+        resolvedSet.add(abs);
+        normSet.add(normKey(abs));
+      }
     };
 
     for (const turn of turns) {
@@ -3523,7 +3545,104 @@ export class ProviderHub {
         }
       }
     }
-    return resolvedSet;
+    return { set: resolvedSet, normSet };
+  }
+
+  #cacheExplicitPaths(compositeId, { set, normSet }, { merge = false } = {}) {
+    if (!compositeId) return;
+    const prev = this.#explicitPathsCache.get(compositeId);
+    let finalSet = set;
+    let finalNorm = normSet;
+    if (merge && prev) {
+      finalSet = new Set(prev.set);
+      finalNorm = new Set(prev.normSet);
+      for (const p of set) finalSet.add(p);
+      for (const k of normSet) finalNorm.add(k);
+    }
+    if (this.#explicitPathsCache.has(compositeId)) {
+      this.#explicitPathsCache.delete(compositeId);
+    } else if (this.#explicitPathsCache.size >= 64) {
+      const oldest = this.#explicitPathsCache.keys().next().value;
+      if (oldest !== undefined) this.#explicitPathsCache.delete(oldest);
+    }
+    this.#explicitPathsCache.set(compositeId, {
+      set: finalSet,
+      normSet: finalNorm,
+      cachedAt: Date.now(),
+    });
+  }
+
+  async #listExplicitThreadFilePaths(compositeId, threadCwd = "", readResult = null, { forceRefresh = false } = {}) {
+    if (!forceRefresh && !readResult) {
+      const cached = this.#explicitPathsCache.get(compositeId);
+      if (cached && (Date.now() - cached.cachedAt) < 10_000) {
+        return cached;
+      }
+    }
+    if (readResult) {
+      const turns = Array.isArray(readResult?.thread?.turns) ? readResult.thread.turns : [];
+      const cwd = threadCwd || readResult?.thread?.cwd || "";
+      const extracted = this.#extractExplicitPathsFromTurns(turns, cwd);
+      this.#cacheExplicitPaths(compositeId, extracted, { merge: true });
+      return this.#explicitPathsCache.get(compositeId) || extracted;
+    }
+    const existing = this.#explicitPathsInFlight.get(compositeId);
+    if (existing) return existing;
+    const job = (async () => {
+      const result = await this.readThread(compositeId, { detail: "auto", limit: 30, passive: true }).catch(() => null);
+      const turns = Array.isArray(result?.thread?.turns) ? result.thread.turns : [];
+      const cwd = threadCwd || result?.thread?.cwd || "";
+      const extracted = this.#extractExplicitPathsFromTurns(turns, cwd);
+      this.#cacheExplicitPaths(compositeId, extracted, { merge: false });
+      return this.#explicitPathsCache.get(compositeId) || extracted;
+    })().finally(() => {
+      if (this.#explicitPathsInFlight.get(compositeId) === job) {
+        this.#explicitPathsInFlight.delete(compositeId);
+      }
+    });
+    this.#explicitPathsInFlight.set(compositeId, job);
+    return job;
+  }
+
+  async #getStaticRealDirs(homeDir) {
+    if (this.#staticRealDirs && this.#staticRealDirs.homeDir === homeDir) {
+      return this.#staticRealDirs;
+    }
+    const tmpDir = resolve(os.tmpdir());
+    const agyBrainDir = homeDir ? resolve(homeDir, ".gemini", "antigravity", "brain") : "";
+    const codexGenDir = homeDir ? resolve(homeDir, ".codex", "generated_images") : "";
+    const codexVizDir = homeDir ? resolve(homeDir, ".codex", "visualizations") : "";
+    const dshAttachmentsDir = homeDir ? resolve(homeDir, ".dsh", "attachments") : "";
+    const uploadsDir = resolve(this.#dataDir, "uploads");
+    const wechatInboxDir = resolve(this.#dataDir, "wechat-inbox");
+    const [
+      realTmpDir,
+      realAgyBrainDir,
+      realCodexGenDir,
+      realCodexVizDir,
+      realDshAttachmentsDir,
+      realUploadsDir,
+      realWechatInboxDir,
+    ] = await Promise.all([
+      realpath(tmpDir).catch(() => tmpDir),
+      agyBrainDir ? realpath(agyBrainDir).catch(() => agyBrainDir) : Promise.resolve(""),
+      codexGenDir ? realpath(codexGenDir).catch(() => codexGenDir) : Promise.resolve(""),
+      codexVizDir ? realpath(codexVizDir).catch(() => codexVizDir) : Promise.resolve(""),
+      dshAttachmentsDir ? realpath(dshAttachmentsDir).catch(() => dshAttachmentsDir) : Promise.resolve(""),
+      realpath(uploadsDir).catch(() => uploadsDir),
+      realpath(wechatInboxDir).catch(() => wechatInboxDir),
+    ]);
+    this.#staticRealDirs = {
+      homeDir,
+      tmpDir, realTmpDir,
+      agyBrainDir, realAgyBrainDir,
+      codexGenDir, realCodexGenDir,
+      codexVizDir, realCodexVizDir,
+      dshAttachmentsDir, realDshAttachmentsDir,
+      uploadsDir, realUploadsDir,
+      wechatInboxDir, realWechatInboxDir,
+    };
+    return this.#staticRealDirs;
   }
 
   async #resolveScopedThreadFile(compositeId, rawPath, {
@@ -3607,20 +3726,15 @@ export class ProviderHub {
       throw Object.assign(new Error("禁止访问该文件路径"), { status: 403 });
     }
 
-    const tmpDir = resolve(os.tmpdir());
-    const realTmpDir = await realpath(tmpDir).catch(() => tmpDir);
-    const agyBrainDir = homeDir ? resolve(homeDir, ".gemini", "antigravity", "brain") : "";
-    const realAgyBrainDir = agyBrainDir ? await realpath(agyBrainDir).catch(() => agyBrainDir) : "";
-    const codexGenDir = homeDir ? resolve(homeDir, ".codex", "generated_images") : "";
-    const realCodexGenDir = codexGenDir ? await realpath(codexGenDir).catch(() => codexGenDir) : "";
-    const codexVizDir = homeDir ? resolve(homeDir, ".codex", "visualizations") : "";
-    const realCodexVizDir = codexVizDir ? await realpath(codexVizDir).catch(() => codexVizDir) : "";
-    const dshAttachmentsDir = homeDir ? resolve(homeDir, ".dsh", "attachments") : "";
-    const realDshAttachmentsDir = dshAttachmentsDir ? await realpath(dshAttachmentsDir).catch(() => dshAttachmentsDir) : "";
-    const uploadsDir = resolve(this.#dataDir, "uploads");
-    const realUploadsDir = await realpath(uploadsDir).catch(() => uploadsDir);
-    const wechatInboxDir = resolve(this.#dataDir, "wechat-inbox");
-    const realWechatInboxDir = await realpath(wechatInboxDir).catch(() => wechatInboxDir);
+    const {
+      tmpDir, realTmpDir,
+      agyBrainDir, realAgyBrainDir,
+      codexGenDir, realCodexGenDir,
+      codexVizDir, realCodexVizDir,
+      dshAttachmentsDir, realDshAttachmentsDir,
+      uploadsDir, realUploadsDir,
+      wechatInboxDir, realWechatInboxDir,
+    } = await this.#getStaticRealDirs(homeDir);
     const inlineScopeHash = createHash("sha256").update(cleanId).digest("hex").slice(0, 16);
     const inlinePreviewDir = resolve(this.#dataDir, "image-previews", "inline", inlineScopeHash);
     const realInlinePreviewDir = await realpath(inlinePreviewDir).catch(() => inlinePreviewDir);
@@ -3663,23 +3777,33 @@ export class ProviderHub {
       throw Object.assign(new Error(imagesOnly ? "禁止通过相对路径越界访问工作区外图片" : "禁止通过相对路径越界访问工作区外文件"), { status: 403 });
     }
     const normExplicitKey = (p) => (process.platform === "win32" ? String(p || "").replace(/\\/g, "/").toLowerCase() : String(p || ""));
-    if (!inWorkspaceLogical && !inTempLogical && !inAgyBrainLogical && !inCodexGeneratedLogical && !inDshAttachmentsLogical && !inUploadsLogical && !inInlinePreviewLogical) {
-      const explicitSet = await this.#listExplicitThreadFilePaths(cleanId, threadCwd, readResult);
-      const targetKey = normExplicitKey(targetPath);
-      explicitlyAttached = explicitSet.has(targetPath)
-        || Array.from(explicitSet).some((cand) => normExplicitKey(cand) === targetKey);
-      if (!explicitlyAttached) {
-        for (const cand of explicitSet) {
-          if (!cand || cand === "/" || isUserHomePath(cand, homeDir) || isBlockedPreviewFile(cand)) continue;
-          if (!isSubpathOrEqual(cand, targetPath)) continue;
-          const candStat = await stat(cand).catch(() => null);
-          if (candStat?.isDirectory()) {
-            explicitlyAttached = true;
-            explicitBaseDir = cand;
-            break;
-          }
+    const matchExplicitEntry = async (entry, targetKey) => {
+      if (!entry?.set?.size) return { matched: false, baseDir: "" };
+      if (entry.set.has(targetPath) || entry.normSet.has(targetKey)) {
+        return { matched: true, baseDir: "" };
+      }
+      for (const cand of entry.set) {
+        if (!cand || cand === "/" || isUserHomePath(cand, homeDir) || isBlockedPreviewFile(cand)) continue;
+        if (!isSubpathOrEqual(cand, targetPath)) continue;
+        const candStat = await stat(cand).catch(() => null);
+        if (candStat?.isDirectory()) {
+          return { matched: true, baseDir: cand };
         }
       }
+      return { matched: false, baseDir: "" };
+    };
+    if (!inWorkspaceLogical && !inTempLogical && !inAgyBrainLogical && !inCodexGeneratedLogical && !inDshAttachmentsLogical && !inUploadsLogical && !inInlinePreviewLogical) {
+      const targetKey = normExplicitKey(targetPath);
+      const cachedExplicit = !readResult ? this.#explicitPathsCache.get(cleanId) : null;
+      let explicitEntry = await this.#listExplicitThreadFilePaths(cleanId, threadCwd, readResult);
+      let hit = await matchExplicitEntry(explicitEntry, targetKey);
+      if (!hit.matched && cachedExplicit && explicitEntry === cachedExplicit) {
+        // Cache missed a newly-referenced file: refresh once to ensure zero false 403s.
+        explicitEntry = await this.#listExplicitThreadFilePaths(cleanId, threadCwd, null, { forceRefresh: true });
+        hit = await matchExplicitEntry(explicitEntry, targetKey);
+      }
+      explicitlyAttached = hit.matched;
+      explicitBaseDir = hit.baseDir;
       if (!explicitlyAttached) {
         throw Object.assign(new Error(imagesOnly ? "仅允许预览当前工作区或会话附件中的图片" : "仅允许预览当前工作区或本会话产出的文件"), { status: 403 });
       }
@@ -3726,8 +3850,14 @@ export class ProviderHub {
     } else if (inWorkspaceLogical && !inTempLogical && !inAgyBrainLogical && !inCodexGeneratedLogical && !explicitlyAttached) {
       const realCwd = await realpath(threadCwd).catch(() => threadCwd);
       if (!isSubpathOrEqual(realCwd, realTarget)) {
-        const explicitSet = await this.#listExplicitThreadFilePaths(cleanId, threadCwd, readResult);
-        if (!explicitSet.has(targetPath) && !explicitSet.has(realTarget)) {
+        const explicitEntry = await this.#listExplicitThreadFilePaths(cleanId, threadCwd, readResult);
+        const targetKey = normExplicitKey(targetPath);
+        const realKey = normExplicitKey(realTarget);
+        const allowed = explicitEntry?.set?.has(targetPath)
+          || explicitEntry?.set?.has(realTarget)
+          || explicitEntry?.normSet?.has(targetKey)
+          || explicitEntry?.normSet?.has(realKey);
+        if (!allowed) {
           throw Object.assign(new Error("禁止通过越界符号链接访问工作区外文件"), { status: 403 });
         }
       }
@@ -3890,6 +4020,10 @@ export class ProviderHub {
       nativeQueuedCount: nativeQueuedTurns.length,
     }, { fromReadThread: true });
     const thread = await this.#prepareThreadForRead(compositeId, enriched, { detail });
+    if (!cursor && Array.isArray(thread?.turns) && thread.turns.length) {
+      const extracted = this.#extractExplicitPathsFromTurns(thread.turns, thread.cwd || "");
+      this.#cacheExplicitPaths(compositeId, extracted, { merge: thread.turns.length < 30 && Boolean(result.nextCursor) });
+    }
     const controlQueued = this.#queue.list(compositeId);
     const queuedTurns = mergeQueuedTurnLists(nativeQueuedTurns, controlQueued);
     const cqSig = controlQueued.map((item) => item.id).join(",");

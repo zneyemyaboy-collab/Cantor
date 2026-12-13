@@ -275,36 +275,47 @@ const INDEXED_THREAD_COLUMNS = `
   thread_source, preview, name, git_sha, git_branch, git_origin_url
 `;
 
-export function readIndexedThreadById(codexHome, rawId) {
-  const id = String(rawId || "").trim();
-  if (!id) return null;
-  const dbFile = indexDbPath(codexHome);
-  if (!existsSync(dbFile)) return null;
-  const db = new DatabaseSync(dbFile, { readOnly: true });
+const codexIndexDbCache = new Map();
+const MAX_CODEX_INDEX_DB_CACHE = 4;
+
+function readCodexDbStatSigSync(dbFile) {
+  let st;
   try {
-    const row = db.prepare(`
-      SELECT ${INDEXED_THREAD_COLUMNS}
-      FROM threads
-      WHERE id = ?
-      LIMIT 1
-    `).get(id);
-    if (!row) return null;
-    const item = normalizeCodexIndexedRow(row);
-    enrichIndexedCodexRowHints(item);
-    return item;
-  } finally {
-    db.close();
+    st = statSync(dbFile);
+    if (!st?.isFile()) return null;
+  } catch {
+    return null;
   }
+  let walMtimeMs = 0;
+  let walSize = 0;
+  try {
+    const walSt = statSync(`${dbFile}-wal`);
+    if (walSt?.isFile()) {
+      walMtimeMs = Number(walSt.mtimeMs || 0);
+      walSize = Number(walSt.size || 0);
+    }
+  } catch {}
+  return `${st.mtimeMs}|${st.size}|${walMtimeMs}|${walSize}`;
 }
 
-export async function readIndexedThreadsAsync(codexHome, {
-  limit = 400,
-  includeArchived = false,
-} = {}) {
-  const dbFile = indexDbPath(codexHome);
-  const st = await stat(dbFile).catch(() => null);
+async function readCodexDbStatSigAsync(dbFile) {
+  const [st, walSt] = await Promise.all([
+    stat(dbFile).catch(() => null),
+    stat(`${dbFile}-wal`).catch(() => null),
+  ]);
   if (!st?.isFile()) return null;
-  let rows;
+  const walMtimeMs = walSt?.isFile() ? Number(walSt.mtimeMs || 0) : 0;
+  const walSize = walSt?.isFile() ? Number(walSt.size || 0) : 0;
+  return `${st.mtimeMs}|${st.size}|${walMtimeMs}|${walSize}`;
+}
+
+function getOrLoadCodexDbRows(dbFile, sig, { includeArchived = false, limit = 400 } = {}) {
+  const key = `${dbFile}|${includeArchived ? 1 : 0}`;
+  const cached = codexIndexDbCache.get(key);
+  if (cached && cached.sig === sig && cached.limit >= limit) {
+    return cached;
+  }
+  const fetchLimit = Math.max(400, Number(limit) || 400);
   const db = new DatabaseSync(dbFile, { readOnly: true });
   try {
     const whereClause = includeArchived ? "1=1" : "archived = 0";
@@ -315,10 +326,67 @@ export async function readIndexedThreadsAsync(codexHome, {
       ORDER BY updated_at DESC
       LIMIT ?
     `;
-    rows = db.prepare(sql).all(Math.max(1, Number(limit) || 400));
+    const rows = db.prepare(sql).all(fetchLimit);
+    const byId = new Map();
+    for (const row of rows) {
+      if (row?.id) byId.set(row.id, row);
+    }
+    const entry = { sig, limit: fetchLimit, rows, byId };
+    if (codexIndexDbCache.has(key)) codexIndexDbCache.delete(key);
+    else if (codexIndexDbCache.size >= MAX_CODEX_INDEX_DB_CACHE) {
+      const oldest = codexIndexDbCache.keys().next().value;
+      if (oldest !== undefined) codexIndexDbCache.delete(oldest);
+    }
+    codexIndexDbCache.set(key, entry);
+    return entry;
   } finally {
     db.close();
   }
+}
+
+export function readIndexedThreadById(codexHome, rawId) {
+  const id = String(rawId || "").trim();
+  if (!id) return null;
+  const dbFile = indexDbPath(codexHome);
+  const sig = readCodexDbStatSigSync(dbFile);
+  if (!sig) return null;
+  let row = null;
+  for (const suffix of ["1", "0"]) {
+    const cached = codexIndexDbCache.get(`${dbFile}|${suffix}`);
+    if (cached && cached.sig === sig && cached.byId.has(id)) {
+      row = cached.byId.get(id);
+      break;
+    }
+  }
+  if (!row) {
+    const db = new DatabaseSync(dbFile, { readOnly: true });
+    try {
+      row = db.prepare(`
+        SELECT ${INDEXED_THREAD_COLUMNS}
+        FROM threads
+        WHERE id = ?
+        LIMIT 1
+      `).get(id);
+    } finally {
+      db.close();
+    }
+  }
+  if (!row) return null;
+  const item = normalizeCodexIndexedRow(row);
+  enrichIndexedCodexRowHints(item);
+  return item;
+}
+
+export async function readIndexedThreadsAsync(codexHome, {
+  limit = 400,
+  includeArchived = false,
+} = {}) {
+  const dbFile = indexDbPath(codexHome);
+  const sig = await readCodexDbStatSigAsync(dbFile);
+  if (!sig) return null;
+  const safeLimit = Math.max(1, Number(limit) || 400);
+  const loaded = getOrLoadCodexDbRows(dbFile, sig, { includeArchived, limit: safeLimit });
+  const rows = loaded.rows.slice(0, safeLimit);
   const normalized = rows.map(normalizeCodexIndexedRow);
   const toEnrich = [];
   for (const item of normalized) {

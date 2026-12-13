@@ -26,6 +26,8 @@ export class QoderProvider {
   #clients = new Map();
   #active = new Map();
   #operations = new Map();
+  #cachedProfile = null;
+  #cachedProfileAt = 0;
   #onEvent;
   #onServerRequest;
 
@@ -40,18 +42,24 @@ export class QoderProvider {
     if (onServerRequest) this.#onServerRequest = onServerRequest;
   }
 
-  #profile(profileId = "default") {
+  #profile(profileId = "default", { forceRefresh = false } = {}) {
     if (profileId !== "default") throw Object.assign(new Error("未知的 Qoder 实例"), { status: 404 });
+    if (!forceRefresh && this.#cachedProfile && (Date.now() - this.#cachedProfileAt) < 15_000) {
+      return { ...this.#cachedProfile };
+    }
     const home = resolveUserHome(this.#env);
     const executable = resolveExecutableCrossPlatform({ envVar: "QODER_BIN", binaryName: "qoder", env: this.#env, strictExplicit: true,
       candidates: [resolve(home, ".local/bin/qoder"), resolve(home, ".local/bin/qodercli"), "/opt/homebrew/bin/qoder", "/usr/local/bin/qoder", resolve(this.#env.APPDATA || resolve(home, "AppData/Roaming"), "npm/qoder.cmd"), resolve(this.#env.APPDATA || resolve(home, "AppData/Roaming"), "npm/qodercli.cmd")] })
       || (!this.#env.QODER_BIN ? resolveExecutableCrossPlatform({ binaryName: "qodercli", env: this.#env }) : null);
-    return { id: "default", provider: "qoder", label: "Qoder CLI", home: resolve(this.#env.AGENT_CONTROL_QODER_CONFIG_DIR || this.#env.QODER_CONFIG_DIR || resolve(home, ".qoder")),
+    const profile = { id: "default", provider: "qoder", label: "Qoder CLI", home: resolve(this.#env.AGENT_CONTROL_QODER_CONFIG_DIR || this.#env.QODER_CONFIG_DIR || resolve(home, ".qoder")),
       executable, installed: Boolean(executable), online: Boolean(executable), account: { label: "本机 CLI 登录" } };
+    this.#cachedProfile = profile;
+    this.#cachedProfileAt = Date.now();
+    return { ...profile };
   }
 
-  async refreshProfiles() { return [this.#profile()]; }
-  async listProfiles() { return this.refreshProfiles(); }
+  async refreshProfiles() { return [this.#profile("default", { forceRefresh: true })]; }
+  async listProfiles() { return [this.#profile("default")]; }
   async listModels(profileId = "default") { this.#profile(profileId); return QODER_MODELS.map((item) => ({ ...item, profileId })); }
 
   async #load() {

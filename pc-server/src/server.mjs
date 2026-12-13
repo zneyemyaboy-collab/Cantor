@@ -2,6 +2,7 @@ import { lazyMobileItems, mobileTracePage } from "./mobile-traces.mjs";
 import { createCommandReceipts } from "./command-receipts.mjs";
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { pipeline } from "node:stream/promises";
+import { createGzip } from "node:zlib";
 import { appendFileSync, createReadStream, mkdirSync, renameSync, statSync, writeSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import http from "node:http";
@@ -14,7 +15,9 @@ import {
   lookupFileMimeType,
   readPreviewableDirectoryMeta,
   readPreviewableFileMeta,
+  readSmallImageCached,
 } from "./file-preview.mjs";
+import { closeImageCompressorPool } from "./image-compressor.mjs";
 import {
   acceptsGzip,
   compressBufferAsync,
@@ -181,7 +184,15 @@ async function sendFileStream(response, filePath, options) {
   try {
     await pipeline(createReadStream(filePath, options), response);
   } catch (err) {
-    if (!["ERR_STREAM_PREMATURE_CLOSE", "ECONNRESET"].includes(err.code)) throw err;
+    if (!["ERR_STREAM_PREMATURE_CLOSE", "ECONNRESET", "ERR_STREAM_DESTROYED"].includes(err?.code)) throw err;
+  }
+}
+
+async function sendGzippedFileStream(response, filePath) {
+  try {
+    await pipeline(createReadStream(filePath), createGzip({ level: 1 }), response);
+  } catch (err) {
+    if (!["ERR_STREAM_PREMATURE_CLOSE", "ECONNRESET", "ERR_STREAM_DESTROYED"].includes(err?.code)) throw err;
   }
 }
 
@@ -2970,17 +2981,21 @@ export async function createAgentControlServer({
           }
           throw err;
         }
+        const preferWebp = /\bimage\/webp\b/i.test(String(request?.headers?.accept || ""));
         const out = await getCompressedImagePreview(resolved.filePath, {
           size: resolved.size,
           mtimeMs: resolved.mtimeMs,
           mimeType: resolved.mimeType,
           maxDim: maxDimParam ? Number(maxDimParam) : 1280,
-          quality: qualityParam ? Number(qualityParam) : 74,
+          quality: qualityParam ? Number(qualityParam) : 76,
           raw: rawMode,
+          preferWebp,
         });
-        const etag = `W/"${out.size}-${Math.trunc(out.mtimeMs)}-${out.compressed ? 1 : 0}"`;
+        const fmtTag = out.compressed ? (out.mimeType === "image/webp" ? "w" : "j") : "0";
+        const etag = `W/"${out.size}-${Math.trunc(out.mtimeMs)}-${fmtTag}"`;
         const commonHeaders = {
-          "Cache-Control": "private, max-age=600, stale-while-revalidate=3600",
+          "Cache-Control": "private, max-age=1800, stale-while-revalidate=86400",
+          Vary: "Accept",
           ETag: etag,
           "X-Original-Bytes": String(out.originalSize || resolved.size),
           "X-Compressed": out.compressed ? "1" : "0",
@@ -2992,13 +3007,63 @@ export async function createAgentControlServer({
           response.end();
           return;
         }
-        const content = await readFile(out.filePath);
+        if (request.method === "HEAD") {
+          response.writeHead(200, {
+            ...commonHeaders,
+            "Content-Type": out.mimeType,
+            "Content-Length": String(out.size),
+          });
+          response.end();
+          return;
+        }
+        const cachedBuf = await readSmallImageCached(out.filePath, out.size, out.mtimeMs);
+        if (cachedBuf) {
+          response.writeHead(200, {
+            ...commonHeaders,
+            "Content-Type": out.mimeType,
+            "Content-Length": String(cachedBuf.length),
+          });
+          response.end(cachedBuf);
+          return;
+        }
         response.writeHead(200, {
           ...commonHeaders,
           "Content-Type": out.mimeType,
-          "Content-Length": String(content.length),
+          "Content-Length": String(out.size),
         });
-        response.end(request.method === "HEAD" ? undefined : content);
+        await sendFileStream(response, out.filePath);
+        return;
+      }
+
+      if (pathname === "/api/thread/files/probe" && request.method === "POST") {
+        const body = await readJsonBody(request, 64 * 1024);
+        const threadId = String(body?.threadId || "").trim();
+        const rawPaths = Array.isArray(body?.paths) ? body.paths.slice(0, 32) : [];
+        context.threadId = threadId;
+        if (!threadId || !rawPaths.length) {
+          sendJson(response, 200, { ok: true, results: [] }, { requestId });
+          return;
+        }
+        const results = new Array(rawPaths.length);
+        let cursorIdx = 0;
+        const workerCount = Math.min(6, rawPaths.length);
+        await Promise.all(Array.from({ length: workerCount }, async () => {
+          while (cursorIdx < rawPaths.length) {
+            const idx = cursorIdx++;
+            const rawPath = String(rawPaths[idx] || "").trim();
+            if (!rawPath) {
+              results[idx] = { path: rawPath, ok: false, size: 0 };
+              continue;
+            }
+            try {
+              const info = await hub.resolveThreadOutputFile(threadId, rawPath, { allowDirectory: false });
+              results[idx] = { path: rawPath, ok: true, size: Number(info.size) || 0, mtimeMs: Number(info.mtimeMs) || 0 };
+            } catch (err) {
+              results[idx] = { path: rawPath, ok: false, status: Number(err?.status) || 404, size: 0 };
+            }
+          }
+        }));
+        sendJson(response, 200, { ok: true, results }, { requestId });
         return;
       }
 
@@ -3035,9 +3100,10 @@ export async function createAgentControlServer({
           .replace(/^_+|_+$/g, "") || "download";
         const securityHeaders = {
           "Content-Type": mime,
-          "Cache-Control": "private, max-age=120",
+          "Cache-Control": "private, max-age=300",
           "Accept-Ranges": "bytes",
           ETag: etag,
+          Vary: "Accept-Encoding",
           "X-Content-Type-Options": "nosniff",
           "Content-Security-Policy": isActiveDocMime
             ? "sandbox; default-src 'none'"
@@ -3080,6 +3146,22 @@ export async function createAgentControlServer({
         }
 
         const contentLen = totalSize === 0 ? 0 : (end - start + 1);
+        const shouldGzipRaw = Boolean(
+          request.method === "GET"
+          && statusCode === 200
+          && !rangeHeader
+          && !download
+          && contentLen >= GZIP_MIN_BYTES
+          && contentLen <= 16 * 1024 * 1024
+          && isCompressibleContentType(mime)
+          && acceptsGzip(request.headers?.["accept-encoding"]),
+        );
+        if (shouldGzipRaw) {
+          securityHeaders["Content-Encoding"] = "gzip";
+          response.writeHead(200, securityHeaders);
+          await sendGzippedFileStream(response, resolved.filePath);
+          return;
+        }
         securityHeaders["Content-Length"] = String(contentLen);
         response.writeHead(statusCode, securityHeaders);
         if (request.method === "HEAD" || contentLen === 0) {
@@ -3481,17 +3563,81 @@ export async function createAgentControlServer({
         return;
       }
 
-      if (pathname === "/api/wechat/file" && request.method === "GET") {
+      if (pathname === "/api/wechat/file" && (request.method === "GET" || request.method === "HEAD")) {
         const batchId = url.searchParams.get("batch") || "";
         const fileName = url.searchParams.get("name") || "";
+        const maxDimParam = url.searchParams.get("w");
         const info = await wechatImportService.resolveInboxFile(batchId, fileName);
+        const infoStat = await stat(info.path).catch(() => null);
+        const mtimeMs = Number(infoStat?.mtimeMs) || 0;
         const mime = lookupFileMimeType(info.name);
-        response.writeHead(200, {
+        const isRaster = /^image\/(?:png|jpeg|webp)$/i.test(mime);
+        if (isRaster && maxDimParam) {
+          const preferWebp = /\bimage\/webp\b/i.test(String(request?.headers?.accept || ""));
+          const out = await getCompressedImagePreview(info.path, {
+            size: info.size,
+            mtimeMs,
+            mimeType: mime,
+            maxDim: Number(maxDimParam),
+            quality: 76,
+            preferWebp,
+          });
+          const etag = `W/"${out.size}-${Math.trunc(out.mtimeMs)}-${out.compressed ? 1 : 0}"`;
+          const headers = {
+            "Content-Type": out.mimeType,
+            "Cache-Control": "private, max-age=1800, stale-while-revalidate=86400",
+            Vary: "Accept",
+            ETag: etag,
+            "X-Content-Type-Options": "nosniff",
+          };
+          if (matchesIfNoneMatch(request?.headers?.["if-none-match"], etag)) {
+            response.writeHead(304, headers);
+            response.end();
+            return;
+          }
+          if (request.method === "HEAD") {
+            response.writeHead(200, { ...headers, "Content-Length": String(out.size) });
+            response.end();
+            return;
+          }
+          const cachedBuf = await readSmallImageCached(out.filePath, out.size, out.mtimeMs);
+          if (cachedBuf) {
+            response.writeHead(200, { ...headers, "Content-Length": String(cachedBuf.length) });
+            response.end(cachedBuf);
+            return;
+          }
+          response.writeHead(200, { ...headers, "Content-Length": String(out.size) });
+          await sendFileStream(response, out.filePath);
+          return;
+        }
+        const etag = `W/"${info.size}-${Math.trunc(mtimeMs)}"`;
+        const headers = {
           "Content-Type": mime,
-          "Content-Length": info.size,
-          "Cache-Control": "private, max-age=300",
+          "Cache-Control": "private, max-age=600",
+          ETag: etag,
+          Vary: "Accept-Encoding",
           "X-Content-Type-Options": "nosniff",
-        });
+        };
+        if (matchesIfNoneMatch(request?.headers?.["if-none-match"], etag)) {
+          response.writeHead(304, headers);
+          response.end();
+          return;
+        }
+        const shouldGzipWechat = request.method === "GET"
+          && info.size >= GZIP_MIN_BYTES
+          && info.size <= 16 * 1024 * 1024
+          && isCompressibleContentType(mime)
+          && acceptsGzip(request.headers?.["accept-encoding"]);
+        if (shouldGzipWechat) {
+          response.writeHead(200, { ...headers, "Content-Encoding": "gzip" });
+          await sendGzippedFileStream(response, info.path);
+          return;
+        }
+        response.writeHead(200, { ...headers, "Content-Length": String(info.size) });
+        if (request.method === "HEAD") {
+          response.end();
+          return;
+        }
         await sendFileStream(response, info.path);
         return;
       }
@@ -4176,6 +4322,7 @@ export async function createAgentControlServer({
       try { res.end(); } catch {}
     }
     sseClients.clear();
+    closeImageCompressorPool();
     await Promise.allSettled([
       terminalService.closeAll(),
       quickTunnel.close(),
