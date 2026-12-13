@@ -7,7 +7,7 @@ import { execFileCrossPlatform, killProcessTreeCrossPlatform, openUrlInBrowser, 
 import { resolveRealCliExecutable } from "./cli-maintenance.mjs";
 import { codexExecutionPolicy } from "../permissions.mjs";
 import { cleanPreviewText, displayThreadTitle } from "../thread-display.mjs";
-import { visibleControlThreads } from "../thread-access.mjs";
+import { isInternalSubagentThread, requireDirectlyControllableThread, visibleControlThreads } from "../thread-access.mjs";
 import { readCodexAccount } from "./codex-account.mjs";
 import { importCodexAuth, listCodexAuthInbox, parseCodexAuthImport, restoreCodexAuth } from "./codex-auth-import.mjs";
 import {
@@ -1274,6 +1274,9 @@ export class CodexProvider {
   } = {}) {
     const profile = await this.#getProfile(profileId);
     const indexed = readIndexedThreadById(profile.home, rawId);
+    if (indexed && isInternalSubagentThread(indexed)) {
+      await requireDirectlyControllableThread(rawId, { knownThread: indexed });
+    }
     const resolvedCwd = cwd || indexed?.cwd || "";
     const inMemoryActive = this.#writers.getActive(formatCompositeThreadId("codex", profileId, rawId));
     if (steer && expectedTurnId && inMemoryActive?.turnId && expectedTurnId !== inMemoryActive.turnId) {

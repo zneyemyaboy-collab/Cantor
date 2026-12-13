@@ -380,6 +380,11 @@ export class ClaudeProvider {
     this.#bindRunnerEvents();
   }
 
+  setCallbacks({ onEvent, onServerRequest } = {}) {
+    if (typeof onEvent === "function") this.#onEvent = onEvent;
+    if (typeof onServerRequest === "function") this.#onServerRequest = onServerRequest;
+  }
+
   #bindRunnerEvents() {
     const threadKey = (profileId, rawId) => formatCompositeThreadId("claude", profileId, rawId);
 
@@ -828,7 +833,7 @@ export class ClaudeProvider {
 
   #normalizeThread(profile, summary) {
     const rawId = String(summary.id || "");
-    const running = this.#runner.isRunning(rawId);
+    const running = Boolean(this.#runner.getActiveTurn(rawId, profile.id));
     const fallbackDefaultModel = DEFAULT_CLAUDE_MODELS.find((item) => item.isDefault)?.id || DEFAULT_CLAUDE_MODELS[0].id;
     return {
       id: formatCompositeThreadId("claude", profile.id, rawId),
@@ -933,7 +938,7 @@ export class ClaudeProvider {
       readClaudeExternalSessionActivity(storeDir, rawId, { index: this.#index }),
     ]);
     const known = this.#knownSessions.get(`${profileId}:${rawId}`);
-    const activeTurn = this.#runner.getActiveTurn(rawId);
+    const activeTurn = this.#runner.getActiveTurn(rawId, profileId);
     const merged = {
       ...known,
       ...thread,
@@ -969,7 +974,7 @@ export class ClaudeProvider {
   }
 
   async getActivity(profileId, rawId, { cursor = null } = {}) {
-    const activeTurn = this.#runner.getActiveTurn(rawId);
+    const activeTurn = this.#runner.getActiveTurn(rawId, profileId);
     if (activeTurn) {
       const nextCursor = `active:${activeTurn.turnId}:${(activeTurn.lastText || "").length}`;
       return {
@@ -1055,17 +1060,14 @@ export class ClaudeProvider {
     effort = "",
     permissionMode = "workspace",
     steer = false,
+    expectedTurnId = "",
   } = {}) {
-    const profile = await this.#getProfile(profileId);
-    if (steer && this.#runner.isRunning(rawId)) {
-      // Interrupt active run cleanly before starting follow-up turn if requested.
-      await this.#runner.interrupt(rawId);
-      const waitDeadline = Date.now() + 5_000;
-      while (this.#runner.isRunning(rawId) && Date.now() < waitDeadline) {
-        await new Promise((r) => setTimeout(r, 100));
-      }
+    if (steer) {
+      // Only the process that owns this exact session can accept its input.
+      // Never spawn a second CLI, interrupt, or resume an external writer.
+      return this.#runner.steerTurn({ profileId, rawId, expectedTurnId, text, images });
     }
-
+    const profile = await this.#getProfile(profileId);
     const configDir = this.#configDirFor(profile);
     const { dir: storeDir, located } = await this.#resolveSessionStoreDir(profile, rawId);
     let resolvedCwd = cwd;
@@ -1110,11 +1112,11 @@ export class ClaudeProvider {
   }
 
   respondServerRequest(profileId, rawRequest, input) {
-    return this.#runner.respondToControlRequest(rawRequest.rawThreadId, rawRequest, input);
+    return this.#runner.respondToControlRequest(rawRequest.rawThreadId, rawRequest, input, profileId);
   }
 
-  async interrupt({ rawId } = {}) {
-    return this.#runner.interrupt(rawId);
+  async interrupt({ rawId, profileId, turnId } = {}) {
+    return this.#runner.interrupt(rawId, profileId, turnId);
   }
 
   async startProfileLogin(profileId = "default", {

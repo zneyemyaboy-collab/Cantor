@@ -3291,7 +3291,7 @@ export async function createAgentControlServer({
           effort: body.effort || "",
           permissionMode: body.permissionMode || "",
           steer: Boolean(body.steer),
-          allowInterruptOnSteerFallback: body.allowInterruptOnSteerFallback !== false,
+          allowInterruptOnSteerFallback: body.allowInterruptOnSteerFallback === true,
           expectedTurnId: body.expectedTurnId || "",
           runMode: body.runMode || "normal",
           goalMode: Boolean(body.goalMode),
@@ -3449,7 +3449,10 @@ export async function createAgentControlServer({
       }
 
       if (pathname === "/api/wechat/inbox" && request.method === "GET") {
+        const captureId = url.searchParams.get("captureRequestId");
         sendJson(response, 200, {
+          capabilities: { targetSelection: true },
+          ...(captureId ? { captureResult: wechatImportService.getCaptureResult(captureId) } : {}),
           ok: true,
           config: wechatImportService.getPublicConfig(),
           items: wechatImportService.listItems(),
@@ -3494,6 +3497,8 @@ export async function createAgentControlServer({
         const body = await readJsonBody(request);
         const result = await wechatImportService.captureFromDesktop({
           captureRequestId: body?.captureRequestId,
+          selection: body?.selection,
+          targetKeyword: body?.targetKeyword,
           mode: "transfer",
           captureScreenshots: body?.captureScreenshots,
           recentCount: body?.recentCount,

@@ -306,3 +306,30 @@ test("an early completion marker never schedules another goal turn", async t => 
   assert.equal(result.goalState.turnCount, 1);
   assert.equal(result.goalState.active, false);
 });
+
+test("native steer capability is provider-specific and old callers bind to the current turn", async t => {
+  const { hub, provider, notify } = await fixture(t);
+  let writes = 0;
+  provider.sendTurn = async options => {
+    writes++;
+    assert.equal(options.expectedTurnId, "one");
+    assert.equal(options.allowInterruptOnSteerFallback, false);
+    return { turn: { id: options.expectedTurnId }, steered: true };
+  };
+  notify("one", "started");
+  const input = { threadId: tid, steer: true, text: "append" };
+  provider.supportsNativeSteer = false;
+  await assert.rejects(hub.sendTurn(input), { code: "thread_busy" });
+  const queued = await hub.queueTurn({ threadId: tid, text: "wait" });
+  await assert.rejects(hub.steerQueuedTurn(tid, queued.entry.id), { code: "thread_busy" });
+  assert.equal(hub.allQueuedTurns().length, 1);
+  assert.equal(writes, 0);
+  provider.supportsNativeSteer = true;
+  assert.equal((await hub.sendTurn(input)).steered, true);
+  assert.equal(writes, 1);
+  const racing = hub.sendTurn(input);
+  notify("one", "completed");
+  notify("two", "started");
+  await assert.rejects(racing, { code: "turn_changed" });
+  assert.equal(writes, 1);
+});

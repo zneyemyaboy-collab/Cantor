@@ -107,6 +107,7 @@ function serializeToolOutput(raw) {
 
 export class ZCodeProvider {
   id = "zcode";
+  supportsNativeSteer = false;
   label = "ZCode";
   #env;
   #platform;

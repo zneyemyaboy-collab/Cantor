@@ -4612,7 +4612,7 @@ export class ProviderHub {
     runMode = "normal",
     goalMode = false,
     writerConflictPolicy = "reject",
-    allowInterruptOnSteerFallback = true,
+    allowInterruptOnSteerFallback = false,
     isSystemResume = false,
     resumeAttempts = 0,
   } = {}) {
@@ -4685,11 +4685,13 @@ export class ProviderHub {
     const parsed = parseCompositeThreadId(threadId);
     const provider = this.getProvider(parsed.provider);
     const target = this.#activeTurns.get(threadId);
+    // Bind older clients that omit a turn ID before any asynchronous setup.
+    if (steer && !expectedTurnId && target?.turnId) expectedTurnId = target.turnId;
     if (steer && expectedTurnId && ((target?.turnId && target.turnId !== expectedTurnId)
         || this.#isCompleted(threadId, expectedTurnId))) {
       throw Object.assign(new Error("任务已切换，请核对后再追加"), { status: 409, code: "turn_changed" });
     }
-    if (steer && !allowInterruptOnSteerFallback && target && parsed.provider !== "codex" && parsed.provider !== "antigravity") {
+    if (steer && !allowInterruptOnSteerFallback && provider.supportsNativeSteer === false) {
       throw Object.assign(new Error("任务正在运行，请排队等待"), { status: 409, code: "thread_busy" });
     }
     const savedPrefs = this.#metaStore.get(threadId);
@@ -5007,7 +5009,7 @@ export class ProviderHub {
     return {
       ok: true,
       threadId,
-      steered: true,
+      steered: Boolean(turnResult?.steered),
       result: turnResult,
       entry: summarizeQueuedTurnEntry({
         ...entry,

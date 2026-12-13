@@ -25,7 +25,7 @@
     })();
   </script>
   <link rel="stylesheet" href="./fonts/antigravity-fonts.css?v=20261212m20" />
-  <link rel="stylesheet" href="./mobile.css?v=20261212m73" />
+  <link rel="stylesheet" href="./mobile.css?v=20261213m75" />
 </head>
 <body>
   <div id="app" class="app">
@@ -435,11 +435,16 @@
 
         <div class="wx-capture-card">
           <div class="wx-capture-head">
-            <span class="wx-capture-title">手机转「文件传输助手」→ 一键抓取</span>
-            <button type="button" id="wxShotToggleChip" class="inline-toggle-chip is-active" aria-pressed="true">含图自动截屏</button>
+            <span class="wx-capture-title">微信文件传输助手</span>
+            <button type="button" id="wxShotToggleChip" class="inline-toggle-chip is-active" aria-pressed="true">附截图</button>
           </div>
-          <span class="wx-capture-sub">自动翻页读合并记录、展开嵌套记录并匹配本地图片与文件，不碰加密库</span>
-          <button type="button" id="wxCaptureTransferBtn" class="primary-full-btn wx-transfer-btn">一键抓取「文件传输助手」最新记录</button>
+          <div class="seg-group seg-3" id="wxSelection" role="group" aria-label="抓取范围">
+            <button type="button" class="seg-btn is-active" data-wx-selection="record" aria-pressed="true">合并记录</button>
+            <button type="button" class="seg-btn" data-wx-selection="latest" aria-pressed="false">最新一条</button>
+            <button type="button" class="seg-btn" data-wx-selection="auto" aria-pressed="false">最近一组</button>
+          </div>
+          <input type="text" class="sheet-input" id="wxTargetKeyword" maxlength="100" autocomplete="off" aria-label="按卡片标题或摘要筛选" placeholder="可选，输入卡片标题或摘要关键词" />
+          <button type="button" id="wxCaptureTransferBtn" class="primary-full-btn wx-transfer-btn">一键抓取最新合并记录</button>
           <div id="wxProgressWrap" class="wx-progress-wrap" hidden role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
             <div class="wx-progress-head">
               <span id="wxProgressLabel" class="wx-progress-label">准备抓取…</span>
@@ -449,7 +454,7 @@
               <div id="wxProgressFill" class="wx-progress-fill" style="width:0%"></div>
             </div>
           </div>
-          <div id="wxCaptureStatus" class="wx-capture-status" hidden></div>
+          <div id="wxCaptureStatus" role="status" class="wx-capture-status" hidden></div>
         </div>
 
         <div id="wxInboxSection" class="sheet-field" hidden>
@@ -557,6 +562,6 @@
 
     <div id="toast" class="toast" hidden></div>
   </div>
-  <script type="module" src="./mobile.js?v=20261212m74"></script>
+  <script type="module" src="./mobile.js?v=20261213m75"></script>
 </body>
 </html>

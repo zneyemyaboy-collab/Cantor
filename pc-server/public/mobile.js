@@ -253,6 +253,9 @@ const state = {
   wxAttachments: [],
   wxCapturedFiles: [],
   wxInboxItems: [],
+  wxSelection: "record",
+  wxPendingAckId: "",
+  wxTargetSelection: false,
   wxConfig: {
     captureScreenshots: true,
     unreadCount: 0,
@@ -3905,10 +3908,10 @@ function isDeferredThoughtsOnly(deferred) {
   return actionTotal === 0 && (Number(dc.thinking) || 0) > 0;
 }
 
-function buildClaudeTraceSummary(traces) {
+function buildClaudeTraceSummary(traces, excludedMedia = null) {
   const list = Array.isArray(traces) ? traces : [];
   const stepItems = list.filter((x) => x.kind !== "thinking" && x.kind !== "update" && !(x.deferred && isDeferredThoughtsOnly(x.deferred)));
-  const uniqueMedia = collectUniqueTraceVisualMedia(list);
+  const uniqueMedia = collectUniqueTraceVisualMedia(list, excludedMedia);
   let mediaImgCount = 0;
   let mediaVidCount = 0;
   for (const m of uniqueMedia) {
@@ -4046,13 +4049,13 @@ async function loadTracePage(group, more = false) {
   }
 }
 
-function renderClaudeTraceGroupHtml(list, progressKey, groups) {
+function renderClaudeTraceGroupHtml(list, progressKey, groups, excludedMedia) {
   if (!list.length) return "";
   if (list.length === 1 && list[0].deferred) return renderDeferredCommands(list[0].deferred, list[0].turnId, false, progressKey);
   const failed = list.some(tr => tr.isFail);
   const notes = list.some(tr => tr.kind === "update");
   const thoughtsOnly = list.every(tr => tr.kind === "thinking" || (tr.deferred && isDeferredThoughtsOnly(tr.deferred)));
-  const label = buildClaudeTraceSummary(list);
+  const label = buildClaudeTraceSummary(list, excludedMedia);
   groups.set(progressKey, list);
   return `<details class="${thoughtsOnly ? "cc-thinking" : "cc-trace-group"}${notes ? " progress-log" : ""}" data-local-trace data-progress-key="${escapeHtml(progressKey)}">
     <summary><span class="cc-trace-summary-text">${escapeHtml(label)}</span>${failed ? '<span class="cc-step-badge is-fail">有失败</span>' : ""}${renderClaudeChevronSvg()}</summary>
@@ -4825,7 +4828,7 @@ function renderChatStream({ forceDom = false } = {}) {
       }
       if (latest && !trailing) parts.push(latest.html);
       if (settled.length) {
-        parts.push(renderClaudeTraceGroupHtml(settled, traceKey, groups));
+        parts.push(renderClaudeTraceGroupHtml(settled, traceKey, groups, surfacedTraceVisualKeys));
       }
       if (activeSteps.length) {
         parts.push(`<div class="cc-step-list is-flat">${activeSteps.map((tr) => renderClaudeStepRowHtml(tr, { inTimeline: false })).join("")}</div>`);
@@ -5714,6 +5717,8 @@ function applyLoadedThreadData(threadId, data, { forceScroll = false } = {}) {
 
   if (serverRunning) {
     threadObj.live = true;
+    const activeId = data.activity?.turnId || data.streaming?.turnId;
+    if (activeId) state.streamingTurnId = activeId;
     state.liveFalseStreakByThread.delete(threadId);
     ensureLiveStartedAt(threadId, Number(lastTurn?.startedAt || 0));
     const actPhase = String(data.activity?.phase || "").trim();
@@ -6102,7 +6107,11 @@ function scheduleRefreshThreads(delayMs = 450) {
 function currentTurnId(thread) {
   if (!thread) return "";
   const last = thread.turns?.at(-1);
-  return (thread.id === state.activeThreadId && state.streamingTurnId) || (last?.status === "inProgress" ? last.id : "") || "";
+  if (thread.id === state.activeThreadId && state.streamingTurnId) return state.streamingTurnId;
+  // A transcript entry can have a synthetic ID unrelated to the attached
+  // process. The hub binds an empty ID to its live writer before awaiting.
+  if (["claude", "antigravity"].includes(thread.provider)) return "";
+  return (last?.status === "inProgress" ? last.id : "") || "";
 }
 
 function appendLocalMessage(threadId, entry) {
@@ -6204,7 +6213,7 @@ async function handleSendPrompt() {
         renderChatStream({ forceDom: true });
         scheduleActiveThreadReload(180, { force: true });
       }
-      showToast("当前任务无法实时追加，已加入队列", 2600);
+      showToast("已排队，当前任务结束后发送", 2600);
       return;
     }
     if (pending && result.turn?.id) pending.turnId = result.turn.id;
@@ -6217,7 +6226,7 @@ async function handleSendPrompt() {
       scheduleRefreshThreads(100);
     } else if (state.activeThreadId === tid) {
       scheduleActiveThreadReload(450, { force: true });
-      if (running) showToast(result.steered ? "已发送实时引导" : "已提交后续指令");
+      if (running) showToast(result.steered ? "已追加到当前任务" : "已提交后续指令");
     }
   } catch (err) {
     if (submitted) {
@@ -7641,9 +7650,13 @@ function renderWxInboxList() {
   }).join("");
 }
 
+let wxInboxVersion = 0;
 async function syncWeChatInboxFromServer() {
+  const version = ++wxInboxVersion;
   try {
     const res = await apiGet("/api/wechat/inbox");
+    if (version !== wxInboxVersion) return;
+    state.wxTargetSelection = res?.capabilities?.targetSelection === true;
     if (res?.config) state.wxConfig = { ...state.wxConfig, ...res.config };
     if (Array.isArray(res?.items)) state.wxInboxItems = res.items;
     renderWxConfigUi();
@@ -7671,6 +7684,7 @@ function loadWeChatInboxEntry(itemId) {
   const item = state.wxInboxItems.find((x) => x.id === itemId);
   if (!item) return;
   const textarea = $("wxRawTextInput");
+  ++wxDraftVersion;
   if (textarea) textarea.value = String(item.text || "").trim();
   state.wxCapturedFiles = Array.isArray(item.files) ? item.files.slice(0, 10) : [];
   renderWxCapturedFiles();
@@ -7764,6 +7778,7 @@ function openWechatImportSheet({ preferredTarget = "" } = {}) {
     state.wxTarget = state.activeThreadId ? "chat" : "new";
   }
   state.wxTargetThread = state.wxTarget === "chat" ? state.activeThreadId : "";
+  renderCaptureOptions();
   renderWxImportControls();
   $("wechatImportBackdrop").hidden = false;
   void syncWeChatInboxFromServer();
@@ -7880,8 +7895,34 @@ function finishWxProgressBar({ ok = true, label = "" } = {}) {
 }
 
 let wxCaptureRequestId = "";
+let wxDraftVersion = 0;
+
+function renderCaptureOptions() {
+  const busy = Boolean(wxCaptureRequestId);
+  const choice = state.wxSelection;
+  $("wxSelection")?.querySelectorAll("[data-wx-selection]").forEach(btn => {
+    const active = btn.dataset.wxSelection === choice;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-pressed", String(active));
+    btn.disabled = busy;
+  });
+  const input = $("wxTargetKeyword");
+  if (input) {
+    input.disabled = busy;
+    input.placeholder = choice === "record" ? "可选，输入卡片标题或摘要关键词" : "可选，按可见消息关键词查找";
+  }
+  const keyword = Boolean(input?.value.trim());
+  const label = choice === "record" ? (keyword ? "抓取匹配的合并记录" : "一键抓取最新合并记录")
+    : keyword ? "抓取最近匹配的一条" : choice === "latest" ? "抓取最新一条" : "抓取最近一组消息";
+  const button = $("wxCaptureTransferBtn");
+  if (button) button.textContent = busy ? "正在抓取…" : label;
+  for (const id of ["wxCaptureTransferBtn", "wxShotToggleChip", "wxSubmitBtn", "wxFillDraftBtn", "wxClearInboxBtn"]) {
+    if ($(id)) $(id).disabled = busy;
+  }
+}
 
 function applyWeChatCaptureResult(res, { recovered = false, initialDraft } = {}) {
+  ++wxInboxVersion;
   if (res?.config) state.wxConfig = { ...state.wxConfig, ...res.config };
   if (Array.isArray(res?.items)) state.wxInboxItems = res.items;
   renderWxConfigUi();
@@ -7890,8 +7931,19 @@ function applyWeChatCaptureResult(res, { recovered = false, initialDraft } = {})
   const incomingText = String(res?.text || "").trim();
   const textarea = $("wxRawTextInput");
   const incomingFiles = Array.isArray(res?.files) ? res.files : [];
+  const merged = initialDraft?.selection === "record";
+  if (!res || res.captureRequestId !== wxCaptureRequestId || res.selection !== initialDraft?.selection) {
+    throw new Error("返回的抓取目标不匹配，已保留原内容");
+  }
+  if (res.ok !== true || res.incomplete || (merged && (!res.isMergedRecord || !incomingText)) ||
+      (!incomingText && !incomingFiles.length)) {
+    throw new Error(res.warning || (merged ? "未读取到完整的合并记录，已保留原内容" : "未读到目标消息，已保留原内容"));
+  }
   if (incomingText || incomingFiles.length) {
-    if (initialDraft && (initialDraft.text !== textarea?.value ||
+    if (initialDraft && (initialDraft.version !== wxDraftVersion ||
+        initialDraft.attachments.length !== state.wxAttachments.length ||
+        initialDraft.attachments.some((file, i) => file !== state.wxAttachments[i]) ||
+        initialDraft.text !== textarea?.value ||
         initialDraft.files.length !== state.wxCapturedFiles.length ||
         initialDraft.files.some((file, index) => file !== state.wxCapturedFiles[index]))) {
       finishWxProgressBar({ ok: true, label: "已保存在抓取记录中" });
@@ -7906,7 +7958,8 @@ function applyWeChatCaptureResult(res, { recovered = false, initialDraft } = {})
   renderWxParseMeta();
   const parts = [];
   if (recovered) parts.push("公网抖动已自动回查恢复");
-  if (res?.sourceWindow) parts.push(`来源：${res.sourceWindow}`);
+  if (res.recordTitle) parts.push(res.recordTitle);
+  else if (res.sourceWindow) parts.push(res.sourceWindow);
   if (res?.isMergedRecord) parts.push("已展开合并聊天记录");
   if (incomingText) {
     const clientParsed = parseWeChatTextClient(incomingText);
@@ -7926,7 +7979,7 @@ function applyWeChatCaptureResult(res, { recovered = false, initialDraft } = {})
     label: hasData ? (recovered ? "已自动回查并载入结果" : "抓取完成") : "未获取到新内容",
   });
   if (res?.warning) {
-    setWxCaptureStatus(parts.length ? `${parts.join(" · ")}。${res.warning}` : res.warning, hasData ? "ok" : "warn");
+    setWxCaptureStatus(parts.length ? `${parts.join(" · ")}。${res.warning}` : res.warning, "warn");
   } else if (parts.length) {
     setWxCaptureStatus(parts.join(" · "), "ok");
   } else {
@@ -7937,21 +7990,25 @@ function applyWeChatCaptureResult(res, { recovered = false, initialDraft } = {})
 async function triggerPcWeChatCapture() {
   if (wxCaptureRequestId) return;
   wxCaptureRequestId = createId();
-  const initialDraft = { text: $("wxRawTextInput")?.value, files: [...state.wxCapturedFiles] };
-  const trBtn = $("wxCaptureTransferBtn");
-  const origTrLabel = trBtn?.textContent || "一键抓取「文件传输助手」最新记录";
-  if (trBtn) {
-    trBtn.disabled = true;
-    trBtn.textContent = "正在自动抓取…";
-  }
+  const initialDraft = { text: $("wxRawTextInput")?.value, files: [...state.wxCapturedFiles],
+    attachments: [...state.wxAttachments], version: wxDraftVersion, selection: state.wxSelection };
+  renderCaptureOptions();
   startWxProgressBar("正在连接电脑并唤起微信…");
   setWxCaptureStatus("");
   const payload = {
     captureRequestId: wxCaptureRequestId,
     mode: "transfer",
+    selection: initialDraft.selection,
+    targetKeyword: $("wxTargetKeyword")?.value.trim() || "",
+    recentCount: initialDraft.selection === "record" ? 20 : state.wxConfig.recentCount,
     captureScreenshots: state.wxConfig?.captureScreenshots !== false,
   };
   try {
+    if (!state.wxTargetSelection) {
+      const check = await apiGet("/api/wechat/inbox");
+      if (!check?.capabilities?.targetSelection) throw new Error("电脑端尚未启用精准抓取，请先更新电脑服务");
+      state.wxTargetSelection = true;
+    }
     let res = null;
     try {
       res = await apiPost("/api/wechat/capture", payload);
@@ -7964,8 +8021,8 @@ async function triggerPcWeChatCapture() {
         setWxCaptureStatus("连接中断，正在核对本次抓取结果…", "warn");
         const recovered = await recoverWeChatCaptureResult({
           captureRequestId: payload.captureRequestId,
-          fetchInbox: () => apiGet("/api/wechat/inbox"),
-          maxWaitMs: 55_000,
+          fetchInbox: () => apiGet("/api/wechat/inbox?captureRequestId=" + encodeURIComponent(payload.captureRequestId)),
+          maxWaitMs: 95_000,
           intervalMs: 2_000,
           onPoll: (attempt) => {
             renderWxProgressBar(Math.min(94, 60 + attempt * 2), `公网抖动，正在回查电脑抓取结果（第 ${attempt} 次）…`, { monotonic: true });
@@ -8001,10 +8058,7 @@ async function triggerPcWeChatCapture() {
     }
   } finally {
     wxCaptureRequestId = "";
-    if (trBtn) {
-      trBtn.disabled = false;
-      trBtn.textContent = origTrLabel;
-    }
+    renderCaptureOptions();
   }
 }
 
@@ -8025,6 +8079,7 @@ function transferWxAttachmentsTo(target) {
 }
 
 async function applyWeChatImport({ autoSend = true } = {}) {
+  if (wxCaptureRequestId) return;
   const composed = buildWeChatComposedPrompt();
   if (!composed && !state.wxAttachments.length) {
     showToast("请先点上方抓取「文件传输助手」或输入内容");
@@ -8206,8 +8261,9 @@ function startLiveActivityPolling() {
                 state.retiringLiveThought = false;
                 streamUpdated = true;
               }
-              if (act.streaming?.turnId && act.streaming.turnId !== state.streamingTurnId) {
-                state.streamingTurnId = act.streaming.turnId;
+              const activeId = act.activity?.turnId || act.streaming?.turnId;
+              if (activeId && activeId !== state.streamingTurnId) {
+                state.streamingTurnId = activeId;
                 state.streamingText = srvText;
                 state.streamingThought = srvThought;
                 state.retiringLiveText = false;
@@ -8354,7 +8410,7 @@ function bindSseEvents(listen) {
   listen("wechat_capture_progress", (ev) => {
     try {
       const prog = JSON.parse(ev.data || "{}");
-      if (wxCaptureRequestId && (!prog.captureRequestId || prog.captureRequestId === wxCaptureRequestId) && prog?.active) {
+      if (wxCaptureRequestId && prog.captureRequestId === wxCaptureRequestId && prog.active) {
         renderWxProgressBar(prog.pct, prog.label || "正在抓取…", { error: false, monotonic: true });
       }
     } catch {}
@@ -9630,6 +9686,14 @@ function bindEvents() {
   $("wechatImportBackdrop")?.addEventListener("click", (e) => {
     if (e.target === $("wechatImportBackdrop")) closeWechatImportSheet();
   });
+  $("wxSelection")?.addEventListener("click", e => {
+    const btn = e.target.closest("[data-wx-selection]");
+    if (!btn || wxCaptureRequestId) return;
+    state.wxSelection = btn.dataset.wxSelection;
+    renderCaptureOptions();
+    setWxCaptureStatus("");
+  });
+  $("wxTargetKeyword")?.addEventListener("input", renderCaptureOptions);
   $("wxCaptureTransferBtn")?.addEventListener("click", () => void triggerPcWeChatCapture());
   $("wxShotToggleChip")?.addEventListener("click", () => {
     void updateWeChatWatchConfig({ captureScreenshots: state.wxConfig?.captureScreenshots === false });
@@ -9645,12 +9709,14 @@ function bindEvents() {
     renderWxBadge();
     await apiPost("/api/wechat/inbox/ack", { action: "clear" }).catch(() => {});
   });
-  $("wxRawTextInput")?.addEventListener("input", renderWxParseMeta);
+  $("wxRawTextInput")?.addEventListener("input", () => { ++wxDraftVersion; renderWxParseMeta(); });
   $("wxFormatChip")?.addEventListener("click", () => {
     state.wxAutoFormat = !state.wxAutoFormat;
     renderWxImportControls();
   });
   $("wxClearBtn")?.addEventListener("click", () => {
+    ++wxDraftVersion;
+    state.wxPendingAckId = "";
     if ($("wxRawTextInput")) $("wxRawTextInput").value = "";
     clearAttachments("wx");
     state.wxCapturedFiles = [];

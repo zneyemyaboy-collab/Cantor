@@ -82,6 +82,13 @@ test("codex-thread-index, large-preview, and activity read SQLite/rollout fixtur
   assert.equal(rows.length, 2);
   assert.equal(rows[1].id, "thr-main");
   assert.equal(rows[0].threadSource, "subagent");
+  const guarded = new CodexProvider({ env: {
+    ...process.env, CODEX_BIN: MOCK_CODEX_BIN,
+    AGENT_CONTROL_CODEX_HOMES: JSON.stringify([{id:"default", label:"test", home:dir}]),
+  }});
+  deferCleanup(t, () => guarded.close());
+  await assert.rejects(guarded.sendTurn({profileId:"default", rawId:"thr-sub", text:"example"}),
+    { code:"thread_not_directly_controllable", status:409 });
   const asyncRows = await readIndexedThreadsAsync(dir);
   assert.deepEqual(asyncRows, rows);
   const singleRow = readIndexedThreadById(dir, "thr-main");

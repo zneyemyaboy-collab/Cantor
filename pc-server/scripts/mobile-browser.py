@@ -133,10 +133,17 @@ window.fetch=async (path, opt={})=>{
     return ok({ok:true,items:[]});
   }
   if(route==="/api/thread/queue")return ok({ok:true,items:[{id:"queued",text:b.text}]});
-  if(route==="/api/wechat/inbox")return ok({items:f.wxItems || [{id:"old",text:"旧记录"}],config:{}});
+  if(route==="/api/wechat/inbox"){
+    const id=url.searchParams.get("captureRequestId");
+    return ok({capabilities:{targetSelection:!f.noTargets}, items:f.wxItems || [{id:"old",text:"旧记录"}],config:{},
+      captureResult: id && f.receipt?.captureRequestId===id ? f.receipt : null});
+  }
   if(route==="/api/wechat/capture"){
-    const item={id:"wx-"+f.requests.length, text:"合成记录", captureRequestId:b.captureRequestId};
-    f.wxItems=[{id:"unrelated",text:"另一台设备"},item];
+    const item={id:"wx-"+f.requests.length, ok:true, selection:b.selection, isMergedRecord:true,
+      text:"合成记录", captureRequestId:b.captureRequestId, recordTitle:"项目组的聊天记录"};
+    if(f.wxFailure)return ok({...item,...f.wxFailure});
+    f.wxItems=[{id:"unrelated",text:"另一台设备"}];
+    f.receipt=item;
     throw new TypeError("Failed to fetch");
   }
   if(route==="/api/approval"||route==="/api/server-request") { f.pending=[];return ok({ok:true}); }
@@ -260,13 +267,15 @@ def check_gallery(page, prefix, provider, width, errors):
         const note={id:"note",type:"reasoning",content:["核对画面。".repeat(50)]};
         second.turns=[{id:"long",status:"completed",items:[
             {id:"prompt",type:"userMessage",content:[{type:"text",text:"检查长任务"}]},...body,pair(1),pair(2),
-            note,pair(3),pair(4),
+            note,pair(2),pair(3),pair(4),
             {id:"done",type:"agentMessage",phase:"final_answer",text:"已输出两组预览。"}
         ]}];
     }""")
     page.locator(f'[data-open-thread="{provider}:b:sample"]').first.click()
     wait('document.querySelector("#chatStream")?.innerText.includes("已输出两组预览")')
     assert page.locator("#chatStream .is-trace-surface.is-grid:visible").count()==2
+    assert page.locator("#chatStream .is-trace-surface img").count()==4
+    assert "生成了 3 张图片" not in page.inner_text("#chatStream")
     assert page.locator("#chatStream .cc-tl-node").count()==0
     assert page.locator("#chatStream > .cc-trace-group > summary .is-fail").count()==1
     long_group=page.locator("#chatStream > .cc-trace-group").first
@@ -487,6 +496,24 @@ def check(browser, prefix, width, dark, provider=None):
         click("#wxCaptureTransferBtn")
         wait("document.querySelector('#wxRawTextInput').value==='合成记录'")
         assert count("/api/wechat/capture")==1
+        assert ev("fixture.requests.find(r=>r.route==='/api/wechat/capture').selection==='record'")
+        assert "项目组的聊天记录" in page.inner_text("#wxCaptureStatus")
+        if args.screens:
+            page.screenshot(path=str(args.screens / f"Cantor_微信合并记录_{width}_v5.png"))
+        for result in ({"ok":False,"text":"错误回填","warning":"抓取不完整"},
+                       {"isMergedRecord":False,"text":"其他聊天区"},
+                       {"text":"截断的记录","incomplete":True},
+                       {"text":"另一台设备","captureRequestId":"mismatch"}):
+            ev("x=>fixture.wxFailure=x",result)
+            page.fill("#wxTargetKeyword", "项目组")
+            click("#wxCaptureTransferBtn")
+            wait("document.querySelector('#wxCaptureTransferBtn').disabled===false")
+            assert page.input_value("#wxRawTextInput")=="合成记录"
+            assert "失败" in page.inner_text("#wxCaptureStatus")
+        assert ev("fixture.requests.filter(r=>r.route==='/api/wechat/capture').at(-1).targetKeyword==='项目组'")
+        ev("fixture.wxFailure=null")
+        page.fill("#wxTargetKeyword", "")
+        click('[data-wx-selection="latest"]')
         ev("fixture.delay['/api/wechat/capture']=600")
         click("#wxCaptureTransferBtn")
         page.fill("#wxRawTextInput", "手工编辑")
@@ -506,7 +533,8 @@ def check(browser, prefix, width, dark, provider=None):
         assert page.locator("#wxAttachStrip [data-remove-attach]").count()==1
         assert "资料.dat" in page.inner_text("#wxAttachStrip")
         assert "中断.dat" not in page.inner_text("#wxAttachStrip")
-        assert count("/api/wechat/capture")==2
+        assert count("/api/wechat/capture")==6
+        assert ev("fixture.requests.filter(r=>r.route==='/api/wechat/capture').at(-1).selection==='latest'")
         click("#closeWechatImportBtn")
         ev("""fixture.history=true; fixture.running=false;fixture.threads[1].turns=Array.from({length:18},(_,i)=>({
           id:"late-"+i,status:"completed",items:[{type:"agentMessage",phase:"final_answer",id:"msg-"+i,text:"本页消息 "+i+" 保持阅读位置。"}]}));""")

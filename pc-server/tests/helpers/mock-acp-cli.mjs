@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { createInterface } from "node:readline";
+import { appendFileSync } from "node:fs";
 
 const args = process.argv.slice(2);
 if (args.includes("--version") || args.includes("-v")) {
@@ -59,13 +60,20 @@ rl.on("line", async (line) => {
     return;
   }
 
+  if (process.env.MOCK_ACP_STEER_LOG && msg.method) {
+    appendFileSync(process.env.MOCK_ACP_STEER_LOG, JSON.stringify({ method: msg.method, args, ...msg.params }) + "\n");
+  }
+
   if (msg.method === "initialize") {
     writeMsg({
       jsonrpc: "2.0",
       id: msg.id,
       result: {
         protocolVersion: 1,
-        agentCapabilities: { loadSession: !unsupportedLoad },
+        agentCapabilities: {
+          loadSession: !unsupportedLoad,
+          ...(process.env.MOCK_ACP_STEER === "1" ? { _meta: { cantorSteer: true } } : {}),
+        },
         agentInfo: { name: agentName, version: "1.0.0" },
       },
     });
@@ -125,6 +133,31 @@ rl.on("line", async (line) => {
     const sid = msg.params?.sessionId;
     const sess = sessions.get(sid);
     if (sess?.cancel) sess.cancel();
+    return;
+  }
+
+  if (msg.method === "_cantor/steer") {
+    const { sessionId, requestId, turnId, prompt } = msg.params;
+    const session = sessions.get(sessionId);
+    const text = prompt[0]?.text;
+    const reject = (message, code = -32602) => writeMsg({ jsonrpc: "2.0", id: msg.id, error: { code, message } });
+    if (process.env.MOCK_ACP_STEER !== "1") return reject("Method not found", -32601);
+    if (!session?.turnId || session.turnId !== turnId) return reject("cantor_steer_stale");
+    if (text === "unsupported") return reject("cantor_steer_unavailable");
+    if (text === "stale") return reject("cantor_steer_stale");
+    if (text === "invalid") return reject("cantor_steer_invalid");
+    if (text === "unknown") return reject("unexpected error", -32603);
+    if (text === "disconnect") return process.exit(1);
+    const result = { sessionId, requestId, turnId, steered: true };
+    if (text.startsWith("wrong-")) result[text.slice(6)] = "wrong";
+    if (text === "complete-before-reply") session.release("end_turn");
+    writeMsg({ jsonrpc: "2.0", id: msg.id, result });
+    if (text === "finish") {
+      setTimeout(() => {
+        emitUpdate(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "after steer" } });
+        session.release("end_turn");
+      }, 15);
+    }
     return;
   }
 
@@ -210,6 +243,16 @@ rl.on("line", async (line) => {
         return;
       }
 
+      if (activePrompt.includes("[MOCK_STEER]")) {
+        sess.turnId = msg.params?._meta?.cantorTurnId;
+        sess.release = stopReason => {
+          sess.turnId = "";
+          writeMsg({ jsonrpc: "2.0", id: msg.id, result: { stopReason } });
+        };
+        sess.cancel = () => sess.release("cancelled");
+        emitUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "before steer" } });
+        return;
+      }
       if (activePrompt.includes("[MOCK_ACP_SLOW]")) {
         emitUpdate(sid, {
           sessionUpdate: "agent_message_chunk",

@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { copyFile, mkdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { constants, createReadStream } from "node:fs";
+import { copyFile, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -12,10 +12,12 @@ const DEFAULT_SCRIPT_PATH = resolve(REPO_ROOT, "scripts", "capture-wechat-record
 const MAX_CAPTURED_FILES = 10;
 const MAX_SINGLE_FILE_BYTES = 45 * 1024 * 1024;
 const MAX_INBOX_ITEMS = 20;
-const CAPTURE_TIMEOUT_MS = 85_000;
+const CAPTURE_TIMEOUT_MS = 105_000;
 const PROGRESS_LINE_PREFIX = "@@PROGRESS@@ ";
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp)$/i;
 const BATCH_ID_RE = /^[0-9a-zA-Z_-]{10,48}$/;
+const REQUEST_ID_RE = /^[a-f0-9]{32}$/;
+const SELECTIONS = new Set(["auto", "latest", "record"]);
 
 const DEFAULT_CONFIG = Object.freeze({
   autoWatch: false,
@@ -38,7 +40,9 @@ function sanitizeFileName(rawName, fallback = "wechat-file") {
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned || cleaned === "." || cleaned === "..") return fallback;
-  return cleaned.slice(0, 140);
+  if (cleaned.length <= 140) return cleaned;
+  const extension = extname(cleaned).slice(0, 24).toWellFormed();
+  return cleaned.slice(0, 140 - extension.length).toWellFormed() + extension;
 }
 
 function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
@@ -56,17 +60,26 @@ function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
   };
 }
 
-function computeCaptureSignature({ recordTitle = "", text = "", files = [] }) {
+async function computeCaptureSignature({ recordTitle = "", text = "", files = [], compareContent = false }) {
   const h = createHash("sha256");
   h.update(String(recordTitle || "").trim());
   h.update("\0");
   h.update(String(text || "").replace(/\s+/g, " ").trim());
   h.update("\0");
-  const fileNames = files
-    .filter((f) => f && f.kind !== "screenshot")
-    .map((f) => `${f.name}:${f.size || 0}`)
-    .sort();
-  h.update(fileNames.join("|"));
+  const originals = files.filter(f => f.kind !== "screenshot");
+  // Watcher snapshots can share the name, size and visible text even when a
+  // document has been revised. Keep the extra I/O off ordinary manual grabs.
+  const parts = [];
+  for (const f of (text || originals.length) ? originals : files) {
+    let part = `${f.kind === "screenshot" ? "screenshot" : f.name}:${f.size || 0}`;
+    if (compareContent) {
+      const digest = createHash("sha256");
+      for await (const chunk of createReadStream(f.path)) digest.update(chunk);
+      part += ":" + digest.digest("hex");
+    }
+    parts.push(part);
+  }
+  h.update(parts.sort().join("|"));
   return h.digest("hex").slice(0, 24);
 }
 
@@ -223,6 +236,8 @@ export function parseWeChatChatText(rawText = "") {
 function runPowerShellCapture({
   scriptPath,
   mode,
+  selection,
+  targetKeyword,
   inboxDir,
   recentCount = 6,
   captureScreenshots = true,
@@ -239,6 +254,8 @@ function runPowerShellCapture({
       scriptPath,
       "-Mode",
       mode,
+      "-Selection",
+      selection,
       "-InboxDir",
       inboxDir,
       "-RecentCount",
@@ -250,6 +267,8 @@ function runPowerShellCapture({
     }
     const child = spawn("powershell.exe", args, {
       windowsHide: true,
+      // Keep private search text out of command-line arguments and logs.
+      env: { ...process.env, CANTOR_WECHAT_TARGET_KEYWORD: targetKeyword },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let lineBuf = "";
@@ -284,6 +303,7 @@ function runPowerShellCapture({
 
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
+      if (settled) return;
       lineBuf += chunk;
       let nl;
       while ((nl = lineBuf.indexOf("\n")) >= 0) {
@@ -337,6 +357,8 @@ export class WeChatImportService {
   #closed = false;
   #inFlight = null;
   #inFlightId = "";
+  #inFlightKey = "";
+  #receipts = new Map();
   #saveTail = Promise.resolve();
 
   constructor({
@@ -369,10 +391,17 @@ export class WeChatImportService {
       const parsed = JSON.parse(raw);
       this.#config = normalizeConfig(parsed?.config, DEFAULT_CONFIG);
       this.#items = Array.isArray(parsed?.items) ? parsed.items.slice(0, MAX_INBOX_ITEMS) : [];
+      this.#receipts.clear();
+      if (Array.isArray(parsed?.receipts)) {
+        for (const entry of parsed.receipts.slice(-2 * MAX_INBOX_ITEMS)) {
+          if (REQUEST_ID_RE.test(entry?.captureRequestId)) this.#receipts.set(entry.captureRequestId, entry);
+        }
+      }
       this.#lastSeenSignature = String(parsed?.lastSeenSignature || "").trim();
     } catch {
       this.#config = { ...DEFAULT_CONFIG };
       this.#items = [];
+      this.#receipts.clear();
       this.#lastSeenSignature = "";
     }
     this.#syncWatchTimer();
@@ -386,6 +415,7 @@ export class WeChatImportService {
       config: this.#config,
       lastSeenSignature: this.#lastSeenSignature,
       items: this.#items.slice(0, MAX_INBOX_ITEMS),
+      receipts: [...this.#receipts.values()],
     }, null, 2);
     const task = this.#saveTail.then(async () => {
       await mkdir(root, { recursive: true });
@@ -413,6 +443,44 @@ export class WeChatImportService {
     return this.#items.slice(0, MAX_INBOX_ITEMS);
   }
 
+  // Only the matching manual request can be recovered. Do not substitute the
+  // newest capture, even if both requests produced identical text.
+  getCaptureResult(captureRequestId) {
+    if (!captureRequestId) return null;
+    if (typeof captureRequestId !== "string" || !REQUEST_ID_RE.test(captureRequestId)) {
+      throw Object.assign(new Error("无效的抓取编号"), { status: 400 });
+    }
+    if (captureRequestId === this.#inFlightId) return { captureRequestId, pending: true };
+    const item = this.#items.find(it => it.captureRequestId === captureRequestId);
+    if (item) return { ...item };
+    const receipt = this.#receipts.get(captureRequestId);
+    if (!receipt) return null;
+    return {
+      captureRequestId, ok: false, text: "", files: [],
+      incomplete: Boolean(receipt.incomplete),
+      warning: receipt.warning || "本次抓取已过期，请重新抓取。",
+    };
+  }
+
+  #rememberResult(captureRequestId, key, result) {
+    if (!captureRequestId) return;
+    // Successful payloads already live in the inbox. Keep only the lookup
+    // key and a bounded number of failures so recovery never reopens WeChat.
+    const receipt = { captureRequestId, key };
+    if (!result.ok) {
+      receipt.warning = result.warning || "未读取到目标消息，请检查文件传输助手。";
+      receipt.incomplete = Boolean(result.incomplete);
+    }
+    this.#receipts.set(captureRequestId, receipt);
+    if (this.#receipts.size > 2 * MAX_INBOX_ITEMS) {
+      const keep = new Set(this.#items.map(it => it.captureRequestId));
+      for (const id of this.#receipts.keys()) {
+        if (!keep.has(id)) this.#receipts.delete(id);
+        if (this.#receipts.size <= 2 * MAX_INBOX_ITEMS) break;
+      }
+    }
+  }
+
   async updateConfig(patch = {}) {
     const prevWatch = this.#config.autoWatch;
     this.#config = normalizeConfig(patch, this.#config);
@@ -430,7 +498,9 @@ export class WeChatImportService {
     const cleanId = String(id || "").trim();
     if (action === "clear") {
       this.#items = [];
+      this.#receipts.clear();
     } else if (action === "delete" && cleanId) {
+      this.#receipts.delete(this.#items.find(it => it.id === cleanId)?.captureRequestId);
       this.#items = this.#items.filter((it) => it.id !== cleanId);
     } else if (cleanId) {
       for (const it of this.#items) {
@@ -497,7 +567,8 @@ export class WeChatImportService {
   }
 
   async captureFromDesktop({
-    mode = "transfer",
+    selection = "auto",
+    targetKeyword = "",
     captureScreenshots,
     recentCount,
     skipIfUserActiveSec = 0,
@@ -505,86 +576,171 @@ export class WeChatImportService {
     captureRequestId = "",
   } = {}) {
     if (this.#closed) throw Object.assign(new Error("微信采集已关闭"), { status: 503 });
-    if (typeof captureRequestId !== "string" || (captureRequestId && !/^[a-f0-9]{32}$/.test(captureRequestId))) {
+    if (typeof captureRequestId !== "string" || (captureRequestId && !REQUEST_ID_RE.test(captureRequestId))) {
       throw Object.assign(new Error("无效的抓取编号"), { status: 400 });
     }
+    if (!SELECTIONS.has(selection)) throw Object.assign(new Error("无效的抓取范围"), { status: 400 });
+    if (typeof targetKeyword !== "string" || /[\u0000-\u001f\u007f]/.test(targetKeyword) ||
+        targetKeyword.trim().length > 100) {
+      throw Object.assign(new Error("抓取关键词应为 100 字以内的单行文字"), { status: 400 });
+    }
+    targetKeyword = targetKeyword.trim();
+    const key = createHash("sha256").update(JSON.stringify([
+      selection, targetKeyword, captureScreenshots, recentCount,
+    ])).digest("hex");
     if (captureRequestId) {
-      const item = this.#items.find(entry => entry.captureRequestId === captureRequestId);
-      if (item) return { ...item, config: this.getPublicConfig(), items: this.listItems() };
+      const pending = this.#inFlightId === captureRequestId;
+      const existing = this.getCaptureResult(captureRequestId);
+      if (existing) {
+        const priorKey = pending ? this.#inFlightKey : this.#receipts.get(captureRequestId)?.key;
+        if (priorKey ? key !== priorKey : selection !== "auto" || targetKeyword) {
+          throw Object.assign(new Error("该抓取编号已用于其他目标，请重新发起抓取"), { status: 409 });
+        }
+        if (pending) return this.#inFlight;
+        return { ...existing, config: this.getPublicConfig(), items: this.listItems() };
+      }
     }
     if (this.#inFlight) {
       if (fromWatcher) return { ok: true, skipped: true, skipReason: "busy" };
-      if (captureRequestId && this.#inFlightId === captureRequestId) return this.#inFlight;
       throw Object.assign(new Error("电脑正在采集另一批记录，请稍后再试"), { status: 409 });
     }
-    const batchId = `${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}_${randomUUID().slice(0, 12)}`;
+    const batchId = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19) + "_" + randomUUID().slice(0, 12);
     const batchDir = resolve(this.getInboxRoot(), batchId);
     const job = this.#runCapture({
-      captureRequestId, batchId, batchDir,
-      mode,
+      captureRequestId, key, batchId, batchDir, selection, targetKeyword,
       captureScreenshots: captureScreenshots !== undefined ? Boolean(captureScreenshots) : this.#config.captureScreenshots,
-      recentCount: Number.isFinite(Number(recentCount)) ? Number(recentCount) : this.#config.recentCount,
+      recentCount: normalizeConfig({ recentCount }, this.#config).recentCount,
       skipIfUserActiveSec: Math.max(0, Number(skipIfUserActiveSec || 0)),
       fromWatcher: Boolean(fromWatcher),
     });
     this.#inFlight = job;
     this.#inFlightId = captureRequestId;
+    this.#inFlightKey = key;
     try {
       return await job;
     } finally {
       if (this.#inFlight === job) {
         this.#inFlight = null;
         this.#inFlightId = "";
+        this.#inFlightKey = "";
       }
-      // An empty, failed or text-only run has no attachments to retain.
-      await rmdir(batchDir).catch(() => {});
     }
   }
 
-  async #runCapture({ captureRequestId, batchId, batchDir, captureScreenshots, recentCount, skipIfUserActiveSec, fromWatcher }) {
+  async #runCapture(options) {
+    const { captureRequestId, key, batchDir, batchId, selection, targetKeyword, fromWatcher } = options;
     if (this.#platform !== "win32") {
       throw Object.assign(new Error("电脑微信合规采集当前仅支持 Windows 桌面端"), { status: 400 });
     }
-    const cleanMode = "transfer";
-    await mkdir(batchDir, { recursive: true });
-
     const emitProg = (prog) => {
       if (fromWatcher) return;
-      try { this.#onProgress({ ...prog, captureRequestId, mode: cleanMode, at: Date.now() }); } catch {}
+      try { this.#onProgress({ ...prog, captureRequestId, mode: "transfer", at: Date.now() }); } catch {}
     };
-    emitProg({ active: true, pct: 6, label: "正在启动「文件传输助手」采集…" });
-    let raw;
+    const root = this.getInboxRoot();
+    if (!BATCH_ID_RE.test(batchId) || dirname(batchDir) !== root || basename(batchDir) !== batchId) {
+      throw new Error("无效的微信暂存目录");
+    }
+    await mkdir(root, { recursive: true });
+    await mkdir(batchDir);
+    let retained = false;
     try {
-      raw = await this.#captureRunner({
+      emitProg({ active: true, pct: 6, label: "正在启动「文件传输助手」采集…" });
+      const raw = await this.#captureRunner({
         scriptPath: this.#scriptPath,
-        mode: cleanMode,
+        mode: "transfer",
+        selection,
+        targetKeyword,
         inboxDir: batchDir,
-        recentCount,
-        captureScreenshots,
-        skipIfUserActiveSec,
+        recentCount: options.recentCount,
+        captureScreenshots: options.captureScreenshots,
+        skipIfUserActiveSec: options.skipIfUserActiveSec,
         onProgress: emitProg,
       });
+      this.#lastPollAt = new Date().toISOString();
+      if (fromWatcher && raw?.skipped) {
+        this.#lastPollNote = "检测到你正在使用电脑，本轮自动轮询已避让";
+        return { ok: true, skipped: true, skipReason: String(raw.skipReason || "skipped") };
+      }
+
+      emitProg({ active: true, pct: 96, label: "正在整理聊天文本与附件…" });
+      const entry = await this.#buildEntry(raw, options);
+      if (!entry.ok) {
+        this.#lastPollNote = entry.warning.slice(0, 80);
+        this.#rememberResult(captureRequestId, key, entry);
+        if (captureRequestId) await this.#saveState();
+        emitProg({ active: false, pct: 0, label: entry.warning, error: true });
+        return { ...entry, config: this.getPublicConfig(), items: this.listItems() };
+      }
+
+      if (fromWatcher && (!this.#lastSeenSignature || this.#lastSeenSignature === entry.signature)) {
+        const seeded = !this.#lastSeenSignature;
+        this.#lastPollNote = seeded ? "已建立基线，等待你转发下一条新需求" : "监听正常，暂无新消息";
+        if (seeded) {
+          this.#lastSeenSignature = entry.signature;
+          await this.#saveState();
+        }
+        return { ok: true, [seeded ? "seeded" : "unchanged"]: true };
+      }
+      // A targeted search for an older record must not move the watcher
+      // baseline away from the most recent transfer.
+      if (selection === "auto" && !targetKeyword) this.#lastSeenSignature = entry.signature;
+      // Never evict another phone's receipt because the contents match.
+      const previous = this.#items.filter(it => it.captureRequestId || it.signature !== entry.signature);
+      this.#items = [entry, ...previous].slice(0, MAX_INBOX_ITEMS);
+      this.#rememberResult(captureRequestId, key, entry);
+      retained = entry.files.length > 0;
+      this.#lastPollNote = (fromWatcher ? "已自动抓回：" : "手动抓回：") + (entry.recordTitle || entry.sourceWindow || "新内容");
+      await this.#saveState();
+      if (fromWatcher) {
+        this.#onNewItem(entry);
+        return { ...entry, isNew: true };
+      }
+      emitProg({ active: false, pct: 100, label: "抓取完成" });
+      return { ...entry, config: this.getPublicConfig(), items: this.listItems() };
     } catch (err) {
-      emitProg({ active: false, pct: 0, label: err.message || "采集失败", error: true });
+      const warning = err?.status === 504 ? "电脑微信采集超时，请检查微信窗口后重试。" : "电脑微信采集未完成，请检查微信窗口后重试。";
+      emitProg({ active: false, pct: 0, label: warning, error: true });
+      if (captureRequestId && !this.#items.some(it => it.captureRequestId === captureRequestId)) {
+        this.#rememberResult(captureRequestId, key, { ok: false, warning });
+        await this.#saveState().catch(() => {});
+      }
       throw err;
+    } finally {
+      // Only remove the unique staging folder created above. Never remove a
+      // source file, a previous batch, or a path referenced by a chat prompt.
+      if (!retained) await rm(batchDir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
     }
-    emitProg({ active: true, pct: 96, label: "正在整理聊天文本与附件…" });
+  }
 
-    this.#lastPollAt = new Date().toISOString();
-    if (raw?.skipped) {
-      this.#lastPollNote = "检测到你正在使用电脑，本轮自动轮询已避让";
-      return { ok: true, skipped: true, skipReason: String(raw.skipReason || "skipped") };
+  async #buildEntry(raw, { captureRequestId, selection, targetKeyword, batchId, batchDir, fromWatcher }) {
+    const failed = (warning, incomplete = false) => ({
+      captureRequestId, selection, ok: false, incomplete, text: "", files: [], warning,
+    });
+    const rawText = String(raw?.text || "").trim();
+    const rawWarning = String(raw?.warning || "").trim();
+    if (!raw?.ok || raw?.incomplete || raw?.skipped) {
+      return failed(rawWarning || "未能完整读取目标消息，请检查文件传输助手。", Boolean(raw?.incomplete));
+    }
+    if ((raw.selection ?? "auto") !== selection || (targetKeyword && raw.targetMatched !== true)) {
+      return failed("未确认抓取目标匹配，已保留原内容。");
+    }
+    if (selection === "record" && (raw.isMergedRecord !== true || !rawText)) {
+      return failed("未读取到完整的合并聊天记录，请确认已转发到文件传输助手。", true);
     }
 
-    const rawFiles = Array.isArray(raw?.files) ? raw.files : [];
+    const rawFiles = Array.isArray(raw.files) ? raw.files : [];
+    const warnings = rawWarning ? [rawWarning] : [];
     const stagedFiles = [];
     const usedNames = new Set();
+    let unavailable = 0;
+    let oversized = 0;
+    let excess = 0;
     for (const item of rawFiles) {
-      if (stagedFiles.length >= MAX_CAPTURED_FILES) break;
+      if (stagedFiles.length >= MAX_CAPTURED_FILES) { excess++; continue; }
       const srcPath = typeof item === "string" ? item : String(item?.path || "").trim();
-      if (!srcPath) continue;
-      const st = await stat(srcPath).catch(() => null);
-      if (!st?.isFile() || st.size <= 0 || st.size > MAX_SINGLE_FILE_BYTES) continue;
+      const st = srcPath && await stat(srcPath).catch(() => null);
+      if (!st || !st.isFile() || st.size <= 0) { unavailable++; continue; }
+      if (st.size > MAX_SINGLE_FILE_BYTES) { oversized++; continue; }
 
       const preferred = sanitizeFileName(item?.name || basename(srcPath), `file-${stagedFiles.length + 1}`);
       const ext = extname(preferred);
@@ -620,18 +776,22 @@ export class WeChatImportService {
       });
     }
 
-    const rawText = String(raw?.text || "").trim();
-    const recordTitle = String(raw?.recordTitle || "").trim();
+    if (unavailable) warnings.push(`${unavailable} 个附件未找到或为空。`);
+    if (oversized) warnings.push(`${oversized} 个附件超过单文件 45 MB 上限。`);
+    if (excess) warnings.push(`${excess} 个附件超出本次 ${MAX_CAPTURED_FILES} 个附件上限。`);
+    if (!rawText && !stagedFiles.length) return failed(warnings.join(" ") || "文件传输助手暂无可读取的内容。");
+    const recordTitle = String(raw.recordTitle || "").trim();
     const parsed = parseWeChatChatText(rawText);
-    const hasContent = Boolean(rawText || stagedFiles.length);
-    const signature = hasContent ? computeCaptureSignature({ recordTitle, text: rawText, files: stagedFiles }) : "";
-
-    const entry = {
+    const signature = await computeCaptureSignature({
+      recordTitle, text: rawText, files: stagedFiles, compareContent: fromWatcher || this.#config.autoWatch,
+    });
+    return {
       id: `wx_${randomUUID().slice(0, 10)}`,
       ...(captureRequestId ? { captureRequestId } : {}),
       signature,
-      ok: Boolean(raw?.ok || hasContent),
-      mode: cleanMode,
+      ok: true,
+      selection,
+      mode: "transfer",
       sourceWindow: String(raw?.sourceWindow || "").trim(),
       recordTitle,
       isMergedRecord: Boolean(raw?.isMergedRecord),
@@ -643,49 +803,10 @@ export class WeChatImportService {
       isStructured: parsed.isStructured,
       files: stagedFiles,
       inboxDir: stagedFiles.length ? batchDir : "",
-      warning: String(raw?.warning || "").trim(),
+      warning: warnings.join(" "),
       capturedAt: this.#lastPollAt,
       createdAtMs: Date.now(),
       imported: !fromWatcher,
-    };
-
-    if (fromWatcher) {
-      if (!hasContent) {
-        this.#lastPollNote = entry.warning ? entry.warning.slice(0, 64) : "文件传输助手暂无新内容";
-        return entry;
-      }
-      if (!this.#lastSeenSignature) {
-        this.#lastSeenSignature = signature;
-        this.#lastPollNote = "已建立基线，等待你转发下一条新需求";
-        await this.#saveState();
-        return { ...entry, seeded: true };
-      }
-      if (signature === this.#lastSeenSignature) {
-        this.#lastPollNote = "监听正常，暂无新消息";
-        return { ...entry, unchanged: true };
-      }
-      this.#lastSeenSignature = signature;
-      this.#items = [entry, ...this.#items.filter((it) => it.signature !== signature)].slice(0, MAX_INBOX_ITEMS);
-      this.#lastPollNote = `已自动抓回：${recordTitle || entry.sourceWindow || "新消息"}`;
-      await this.#saveState();
-      this.#onNewItem(entry);
-      return { ...entry, isNew: true };
-    }
-
-    if (hasContent) {
-      this.#lastSeenSignature = signature;
-      this.#items = [entry, ...this.#items.filter((it) => it.signature !== signature)].slice(0, MAX_INBOX_ITEMS);
-      this.#lastPollNote = `手动抓回：${recordTitle || entry.sourceWindow || "新内容"}`;
-      await this.#saveState();
-    } else if (entry.warning) {
-      this.#lastPollNote = entry.warning.slice(0, 64);
-    }
-
-    emitProg({ active: false, pct: 100, label: hasContent ? "抓取完成" : "未获取到新内容" });
-    return {
-      ...entry,
-      config: this.getPublicConfig(),
-      items: this.listItems(),
     };
   }
 }

@@ -1,6 +1,6 @@
 import { deferCleanup } from "./helpers/cleanup.mjs";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { resolve } from "node:path";
 import test from "node:test";
@@ -1243,3 +1243,76 @@ test("ClaudeSessionHistoryIndex negatively caches ping/empty files and invalidat
   const afterDelete = await index.listSessions(dir);
   assert.equal(afterDelete.length, 0);
 });
+
+for (const mode of ["separate", "batch", "lost"]) {
+  test("Claude native steer in an existing stream: " + mode, async t => {
+    const root = await mkdtemp(resolve(os.tmpdir(), "ac-claude-followup-"));
+    const home = resolve(root, "claude-config");
+    await mkdir(home);
+    const env = {
+      ...process.env, HOME: root, USERPROFILE: root,
+      CLAUDE_BIN: MOCK_CLAUDE_BIN, CLAUDE_CONFIG_DIR: home,
+      AGENT_CONTROL_CLAUDE_CONFIG_DIRS: JSON.stringify([{ id: "default", label: "Claude 1", home }]),
+      AGENT_CONTROL_DISABLE_SEARCH_INDEX: "1",
+    };
+    const provider = new ClaudeProvider({ env });
+    const hub = new ProviderHub({
+      env, dataDir: resolve(root, "hub"), providers: [provider],
+      enableSearchIndex: false, enableQueueDrain: false,
+    });
+    deferCleanup(t, async () => {
+      await hub.close();
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    });
+    await hub.init();
+    const events = [];
+    hub.subscribe((type, data) => { if (type === "provider_event") events.push(data); });
+    const first = await hub.startThread({
+      provider: "claude", profileId: "default", cwd: root,
+      text: "[STEER_PAIR:" + mode + "]", memoryBrief: false,
+    });
+    const threadId = first.thread.id;
+    const expectedTurnId = first.turn.id;
+    const rawId = first.thread.rawId;
+    const body = { threadId, steer: true, text: "请追加", expectedTurnId, allowInterruptOnSteerFallback: false };
+    const image = { name: "sample.png", dataUrl: "data:image/png;base64,eA==" };
+    const count = type => events.filter(e => e.type === type && e.threadId === threadId);
+    await assert.rejects(hub.sendTurn({ ...body, expectedTurnId: "old" }), { code: "turn_changed" });
+    await assert.rejects(provider.sendTurn({ ...body, rawId, profileId: "other" }), { code: "turn_changed" });
+    await assert.rejects(provider.sendTurn({ ...body, rawId: "elsewhere", expectedTurnId: "history" }), { code: "thread_busy" });
+    await assert.rejects(provider.interrupt({ rawId, profileId: "default", turnId: "old" }), { code: "turn_changed" });
+    assert.equal((await provider.getActivity("default", rawId)).activity.turnId, expectedTurnId);
+    if (mode === "separate") {
+      const res = await hub.sendTurn({ ...body, images: [image] });
+      assert.equal(res.steered, true);
+      assert.equal(res.turn.id, expectedTurnId);
+    } else {
+      const queued = await hub.queueTurn({ threadId, text: body.text, images: [image] });
+      const action = hub.steerQueuedTurn(threadId, queued.entry.id, { expectedTurnId });
+      if (mode === "lost") {
+        await assert.rejects(action, { code: "delivery_uncertain", uncertain: true });
+        assert.equal(hub.allQueuedTurns().length, 1);
+        assert.equal(hub.allQueuedTurns()[0].needsReview, true);
+      } else {
+        const res = await action;
+        assert.equal(res.steered, true);
+        assert.equal(res.result.turn.id, expectedTurnId);
+        assert.equal(res.items.length, 0);
+      }
+    }
+    await waitFor(() => count("turn_completed").length > 0);
+    assert.equal(count("turn_started").length, 1);
+    const [end] = count("turn_completed");
+    assert.equal(end.turnId, expectedTurnId);
+    assert.equal(end.status, mode === "lost" ? "failed" : "completed");
+    if (mode !== "lost") assert.equal(end.lastAgentMessage, mode === "batch" ? "batch accepted" : "follow-up accepted");
+    await assert.rejects(hub.sendTurn(body), { code: "turn_changed" });
+    const log = await readFile(resolve(home, "projects", "-tmp-mock-claude", rawId + ".jsonl"), "utf8");
+    const input = log.trim().split("\n").map(s => JSON.parse(s));
+    assert.equal(input.length, 2);
+    assert.notEqual(input[0].uuid, input[1].uuid);
+    assert.equal(input[1].message.content[0].source.data, "eA==");
+    assert.equal(input[1].message.content[1].text, "请追加");
+    assert.equal(count("turn_completed").length, 1);
+  });
+}

@@ -788,6 +788,7 @@ export class AntigravityAcpClient extends EventEmitter {
     return this.request("session/prompt", {
       sessionId,
       prompt: promptBlocks,
+      ...(options?.cantorTurnId ? { _meta: { cantorTurnId: options.cantorTurnId } } : {}),
     }, {
       idleTimeoutMs: options?.idleTimeoutMs ?? this.#promptIdleTimeoutMs,
       maxTimeoutMs: options?.maxTimeoutMs ?? this.#promptMaxTimeoutMs,

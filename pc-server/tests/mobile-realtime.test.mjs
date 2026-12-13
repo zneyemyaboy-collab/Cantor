@@ -297,3 +297,19 @@ test("capture recovery refuses old or unrelated items and locates the exact comp
   const res = await recoverWeChatCaptureResult({ ...opts, captureRequestId: "mine" });
   assert.equal(res.res.id, "wx_new");
 });
+
+test("exact WeChat receipt takes precedence over history, including explicit failures", async () => {
+  for (const ok of [false, true]) {
+    const mine = { ok, captureRequestId: "mine", text: ok ? "new" : "", warning: ok ? "" : "not complete" };
+    let n = 0;
+    const outcome = await recoverWeChatCaptureResult({
+      captureRequestId: "mine", now: () => n, sleep: async () => {}, maxWaitMs: 3,
+      fetchInbox: async () => ({items: [{ id:"other", captureRequestId:"peer", text:"unrelated" }],
+        captureResult: ++n === 1 ? {captureRequestId:"mine", pending:true} : n === 2 ? {...mine, captureRequestId:"peer"} : mine }),
+    });
+    assert.equal(outcome.attempts, 3);
+    assert.equal(outcome.res.ok, ok);
+    assert.equal(outcome.res.text, mine.text);
+    assert.equal(outcome.res.warning, mine.warning);
+  }
+});

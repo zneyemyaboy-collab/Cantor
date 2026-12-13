@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { formatCompositeThreadId } from "../composite-id.mjs";
@@ -25,6 +25,47 @@ import {
   readDeepSeekNativeSession,
 } from "./deepseek-history.mjs";
 import { resolveAcpCliExecutable } from "./generic-acp-catalog.mjs";
+
+function deepSeekSteerUnavailable() {
+  return Object.assign(new Error("当前 DeepSeek 连接无法实时引导，可加入队列"), {
+    status: 409, code: "deepseek_steer_unavailable",
+  });
+}
+
+function staleDeepSeekTurn() {
+  return Object.assign(new Error("DeepSeek 任务已切换，请核对后再追加"), {
+    status: 409, code: "turn_changed",
+  });
+}
+
+function unconfirmedDeepSeekSteer() {
+  return Object.assign(new Error("无法确认 DeepSeek 是否已收到引导，请先核对会话"), {
+    status: 504, code: "delivery_uncertain", uncertain: true,
+  });
+}
+
+function promptBlocks(label, text, images) {
+  const prompt = [{ type: "text", text: String(text) }];
+  for (const image of images) {
+    const url = typeof image === "string" ? image : image.dataUrl || image.url || "";
+    const match = url.match(/^data:([^;]+);base64,([\s\S]+)$/);
+    if (!match) {
+      throw Object.assign(new Error(`${label} 图片需要上传为内嵌图片`), { status: 400 });
+    }
+    prompt.push({ type: "image", mimeType: match[1], data: match[2] });
+  }
+  return prompt;
+}
+
+function userMessage(id, text, images) {
+  return {
+    id, type: "userMessage",
+    content: [
+      { type: "text", text },
+      ...images.map((image) => ({ type: "image", url: typeof image === "string" ? image : image.dataUrl || image.url })),
+    ],
+  };
+}
 
 function isSessionLoadUnsupportedError(error) {
   if (!error) return false;
@@ -232,6 +273,7 @@ export class GenericAcpProvider {
   short;
   spec;
   isGenericAcp = true;
+  get supportsNativeSteer() { return this.id === "deepseek"; }
   threadsFile;
 
   #env;
@@ -484,9 +526,22 @@ export class GenericAcpProvider {
     return this.#runtimeSessionIds.get(rawId) || rawId;
   }
 
+  #deepSeekBridge() {
+    if (this.id !== "deepseek" || this.spec.customConfigured || this.spec.binaryName !== "dsh"
+        || String(this.#env.DSH_BIN || "").trim()) return "";
+    // Resolve a locally installed, account-scoped entry only. Never look
+    // for executable bridges in the current project or a session directory.
+    const folder = join(this.#dataDir, "deepseek-steer");
+    const entry = join(folder, "bridge.mjs");
+    try {
+      return lstatSync(folder).isDirectory() && lstatSync(entry).isFile() ? entry : "";
+    } catch { return ""; }
+  }
+
   async #client(thread) {
     if (this.#closed) throw Object.assign(new Error("会话服务已关闭"), { status: 409 });
-    const settings = JSON.stringify([thread.model, thread.reasoningEffort, thread.permissionMode]);
+    const bridge = this.#deepSeekBridge();
+    const settings = JSON.stringify([thread.model, thread.reasoningEffort, thread.permissionMode, bridge]);
     const previous = this.#clients.get(thread.rawId);
     if (previous?.settings === settings && previous.client.isConnected) return previous.client;
     if (previous) {
@@ -506,7 +561,11 @@ export class GenericAcpProvider {
     let launchExecutable = profile.executable;
     let launchArgs = Array.isArray(this.spec.acpArgs) ? [...this.spec.acpArgs] : ["--acp"];
     const launchEnv = { ...this.#childEnv() };
-    if (this.id === "deepseek" && process.platform === "win32" && /dsh\.cmd$/i.test(launchExecutable)) {
+    if (bridge) {
+      launchExecutable = process.execPath;
+      launchArgs = [bridge, "--profile", "acp"];
+      if (process.versions.electron) launchEnv.ELECTRON_RUN_AS_NODE = "1";
+    } else if (this.id === "deepseek" && process.platform === "win32" && /(?:^|[\\/])dsh\.cmd$/i.test(launchExecutable)) {
       const appRoot = resolve(dirname(launchExecutable), "..", "..", "..", "..");
       const directExe = join(appRoot, "DeepSeek Harness.exe");
       const cliJs = join(appRoot, "resources", "app.asar", "dsh", "node_modules", "@deepseek-ai", "dsh-desktop-host", "lib", "cli.js");
@@ -868,6 +927,62 @@ export class GenericAcpProvider {
     }
   }
 
+  // The regular ACP prompt remains open. Only the opt-in Harness extension
+  // may steer the live engine, on its existing process and runtime session.
+  async #steerDeepSeek(rawId, expectedTurnId, text, images) {
+    const active = this.#active.get(rawId);
+    if (!active || active.interrupted || active.turn.status !== "inProgress"
+        || (expectedTurnId && expectedTurnId !== active.turn.id)) throw staleDeepSeekTurn();
+    const { client, sessionId } = active.steerTarget || {};
+    if (!active.promptSent || !client || !client.isConnected || this.#closed
+        || this.#clients.get(rawId)?.client !== client
+        || this.#runtimeSessionIdFor(rawId) !== sessionId) throw deepSeekSteerUnavailable();
+
+    const turnId = active.turn.id;
+    const requestId = randomUUID();
+    const prompt = promptBlocks(this.label, text, images);
+    const position = active.turn.items.length;
+    let ack;
+    try {
+      ack = await client.request("_cantor/steer", { sessionId, turnId, requestId, prompt }, 12_000);
+    } catch (error) {
+      if (error?.code === -32601) throw deepSeekSteerUnavailable();
+      if (error?.code === -32602) {
+        if (error.message === "cantor_steer_stale") throw staleDeepSeekTurn();
+        if (error.message === "cantor_steer_unavailable") throw deepSeekSteerUnavailable();
+        if (error.message === "cantor_steer_invalid") {
+          throw Object.assign(new Error("DeepSeek 无法接受这条引导，请检查内容和附件"), {
+            status: 400, code: "deepseek_steer_invalid",
+          });
+        }
+      }
+      throw unconfirmedDeepSeekSteer();
+    }
+    if (ack?.steered !== true || ack.sessionId !== sessionId || ack.turnId !== turnId
+        || ack.requestId !== requestId) throw unconfirmedDeepSeekSteer();
+
+    // Receipt belongs to the original turn even if a terminal update raced
+    // its delivery. Do not restore the running state or restart the prompt.
+    const item = userMessage(requestId, text, images);
+    active.turn.items.splice(position, 0, item);
+    active.segment++;
+    active.seq++;
+    const thread = this.#threads.get(rawId);
+    if (thread?.turns?.at(-1) === active.turn) {
+      thread.updatedAt = Math.floor(Date.now() / 1000);
+      thread.preview = cleanPreviewText(text);
+    }
+    if (this.#active.get(rawId) === active && active.turn.status === "inProgress") {
+      this.#emit("item_completed", rawId, { turnId, item });
+    }
+    // A local write failure cannot undo the accepted input or warrant a retry.
+    const persisted = await this.#save().then(() => true, () => false);
+    return {
+      steered: true, ...(persisted ? {} : { historySyncFailed: true }),
+      turn: { id: turnId, status: active.turn.status, startedAt: active.turn.startedAt },
+    };
+  }
+
   async sendTurn({
     profileId = "default",
     rawId,
@@ -876,9 +991,12 @@ export class GenericAcpProvider {
     model = "",
     effort = "",
     permissionMode = "",
+    steer = false,
+    expectedTurnId = "",
   } = {}) {
     this.#profile(profileId);
     await this.#load();
+    if (steer && this.id === "deepseek") return this.#steerDeepSeek(rawId, expectedTurnId, text, images);
     if (this.#active.has(rawId)) {
       throw Object.assign(new Error(`${this.label} 会话正在运行，请加入排队`), { status: 409, code: "thread_busy" });
     }
@@ -905,14 +1023,7 @@ export class GenericAcpProvider {
       startedAt: Math.floor(Date.now() / 1000),
       model: thread.model,
       effort: thread.reasoningEffort,
-      items: [{
-        id: randomUUID(),
-        type: "userMessage",
-        content: [
-          { type: "text", text },
-          ...images.map((image) => ({ type: "image", url: typeof image === "string" ? image : image.dataUrl || image.url })),
-        ],
-      }],
+      items: [userMessage(randomUUID(), text, images)],
     };
     const active = { turn, text: "", thought: "", phase: `${this.label} 执行中`, seq: 0, segment: 0, planEntries: [] };
     this.#active.set(rawId, active);
@@ -981,15 +1092,7 @@ export class GenericAcpProvider {
       const promptText = usedFreshFallback && thread.turns.length > 0
         ? buildResumeContextPrompt(thread, text)
         : String(text);
-      const prompt = [{ type: "text", text: promptText }];
-      for (const image of images) {
-        const url = typeof image === "string" ? image : image.dataUrl || image.url || "";
-        const match = url.match(/^data:([^;]+);base64,([\s\S]+)$/);
-        if (!match) {
-          throw Object.assign(new Error(`${this.label} 图片需要上传为内嵌图片`), { status: 400 });
-        }
-        prompt.push({ type: "image", mimeType: match[1], data: match[2] });
-      }
+      const prompt = promptBlocks(this.label, promptText, images);
 
       if (active.interrupted || this.#closed) {
         throw Object.assign(new Error("已取消尚未提交的指令"), { status: 409, code: "turn_cancelled" });
@@ -1023,7 +1126,10 @@ export class GenericAcpProvider {
         return { thread: this.#summary(thread), turn: { id: turn.id, status: "interrupted", startedAt: turn.startedAt } };
       }
       active.promptSent = true;
-      void client.sendPrompt(sessionIdToPrompt, prompt)
+      if (this.id === "deepseek" && client.initializeResult?.agentCapabilities?._meta?.cantorSteer === true) {
+        active.steerTarget = { client, sessionId: sessionIdToPrompt };
+      }
+      void client.sendPrompt(sessionIdToPrompt, prompt, active.steerTarget ? { cantorTurnId: turn.id } : {})
         .then((response) => finish(null, response), (error) => finish(error))
         .catch((error) => {
           if (this.#active.get(rawId) !== active) return;
@@ -1089,6 +1195,7 @@ export class GenericAcpProvider {
         ok: true,
         latencyMs: Date.now() - started,
         agentInfo,
+        ...(this.id === "deepseek" ? { nativeSteer: client.initializeResult?.agentCapabilities?._meta?.cantorSteer === true } : {}),
         note: "ACP 协议可连接；账号可用性以实际任务为准",
       };
     } finally {

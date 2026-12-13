@@ -2,9 +2,12 @@
   [ValidateSet('transfer')]
   [string]$Mode = 'transfer',
   [string]$InboxDir = '',
+  [ValidateSet('auto', 'latest', 'record')]
+  [string]$Selection = 'auto',
+  [string]$TargetKeyword = $env:CANTOR_WECHAT_TARGET_KEYWORD,
   [int]$RecentCount = 6,
   [int]$RecentFileMinutes = 20,
-  [int]$MaxPages = 12,
+  [int]$MaxPages = 40,
   [int]$MaxScreenshots = 8,
   [int]$MaxNestedDepth = 2,
   [int]$MaxNestedCards = 3,
@@ -178,7 +181,7 @@ Add-Type -AssemblyName UIAutomationTypes
 
 $RecentCount = [Math]::Max(1, [Math]::Min(20, $RecentCount))
 $RecentFileMinutes = [Math]::Max(1, [Math]::Min(180, $RecentFileMinutes))
-$MaxPages = [Math]::Max(1, [Math]::Min(16, $MaxPages))
+$MaxPages = [Math]::Max(1, [Math]::Min(64, $MaxPages))
 $MaxScreenshots = [Math]::Max(0, [Math]::Min(8, $MaxScreenshots))
 
 $result = [ordered]@{
@@ -186,6 +189,9 @@ $result = [ordered]@{
   skipped = $false
   skipReason = ''
   mode = $Mode
+  selection = $Selection
+  incomplete = $false
+  uiUnavailable = $false
   sourceWindow = ''
   recordTitle = ''
   isMergedRecord = $false
@@ -193,6 +199,8 @@ $result = [ordered]@{
   files = @()
   warning = ''
 }
+
+if ($TargetKeyword.Trim()) { $result.targetMatched = $false }
 
 $capturedFiles = New-Object System.Collections.Generic.List[object]
 $seenPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
@@ -207,7 +215,6 @@ $script:CopyMediaCount = 0
 $script:MaxCopiedMedia = 12
 $script:CopyMediaDeadlineSec = 46
 $script:CopiedImgSeq = 0
-$script:VisitedNestedKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
 $script:AttemptedDownloadKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 $script:CopiedCardKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 $script:SeenContentHashes = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
@@ -236,7 +243,9 @@ function Close-WeChatPopupWindow {
   } catch {}
   try {
     [WxNative]::ForceForeground($Win.Hwnd)
-    [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+    if ([WxNative]::GetForegroundWindow() -eq $Win.Hwnd) {
+      [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+    }
     Start-Sleep -Milliseconds 160
   } catch {}
 }
@@ -433,7 +442,8 @@ function Extract-ElementLines {
     [System.Windows.Automation.AutomationElement]$RootElement,
     [double]$MinLeft = -99999,
     [int]$MaxNodes = 2400,
-    [int]$MaxDepth = 18
+    [int]$MaxDepth = 18,
+    [switch]$MessageBody
   )
   $lines = New-Object System.Collections.Generic.List[string]
   if ($null -eq $RootElement) { return $lines }
@@ -468,7 +478,7 @@ function Extract-ElementLines {
         } else {
           $tp = $null
           if ($node.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp)) {
-            $val = [string]$tp.DocumentRange.GetText(4000)
+            $val = [string]$tp.DocumentRange.GetText(-1)
           }
         }
       }
@@ -476,7 +486,7 @@ function Extract-ElementLines {
         $val = [string]$node.Current.Name
       }
       $clean = ([regex]::Replace($val, "`r`n?", "`n")).Trim()
-      if ($clean.Length -gt 0 -and -not $script:NoiseSet.Contains($clean)) {
+      if ($clean.Length -gt 0 -and ($MessageBody -or -not $script:NoiseSet.Contains($clean))) {
         $prev = if ($lines.Count -gt 0) { $lines[$lines.Count - 1] } else { '' }
         if ($clean -ne $prev -and -not ($prev.Length -gt $clean.Length -and $prev.Contains($clean))) {
           $lines.Add($clean) | Out-Null
@@ -496,6 +506,7 @@ function Extract-ElementLines {
       }
     } catch {}
   }
+  if ($MessageBody -and $stack.Count) { Set-CaptureIncomplete '单条消息过长，正文可能不完整。请分批转发。' }
   return $lines
 }
 
@@ -506,9 +517,12 @@ function Find-MessageListControl {
   )
   $winRect = $RootWindow.Current.BoundingRectangle
   $minLeft = $winRect.Left + ($winRect.Width * $MinLeftRatio)
-  $listCond = New-Object System.Windows.Automation.PropertyCondition(
-    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-    [System.Windows.Automation.ControlType]::List
+  $listCond = New-Object System.Windows.Automation.OrCondition(
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::List)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::DataGrid)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'chat_message_list')),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'msg_list')),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'record_list'))
   )
   $lists = $RootWindow.FindAll([System.Windows.Automation.TreeScope]::Descendants, $listCond)
   $best = $null
@@ -518,12 +532,17 @@ function Find-MessageListControl {
     try {
       $r = $lst.Current.BoundingRectangle
       if ([double]::IsInfinity($r.Width) -or $r.Width -lt 150 -or $r.Height -lt 120) { continue }
-      if ($r.Left + 20 -lt $minLeft) { continue }
       $nm = [string]$lst.Current.Name
       $aid = [string]$lst.Current.AutomationId
+      $isMessageList = $nm -match '^(消息|Messages?|聊天记录|Chat History|Records?)(?:列表| List)?$'
+      $isMessageId = $aid -match 'chat_message_list|msg_list|record_list'
+      # 大屏最大化时，左栏往往只占 15%。不能按固定的 25% 筛掉真正的消息列表。
+      if ($lst.Current.IsOffscreen -or $r.Right -lt ($winRect.Left + $winRect.Width * 0.6)) { continue }
+      if ($r.Left + 20 -lt $minLeft -and -not ($isMessageList -or $isMessageId)) { continue }
+      if ($nm -match '会话|通讯录|联系人|Session|Contact' -or $aid -match 'session_list|contact_list') { continue }
       $score = ($r.Width * $r.Height) / 1000.0
-      if ($nm -match '消息|Message|聊天记录|Record') { $score += 5000 }
-      if ($aid -match 'chat_message_list|msg_list|record_list') { $score += 6000 }
+      if ($isMessageList) { $score += 5000 }
+      if ($isMessageId) { $score += 6000 }
       if ($score -gt $bestScore) {
         $bestScore = $score
         $best = $lst
@@ -537,9 +556,10 @@ function Get-DirectListItems {
   param([System.Windows.Automation.AutomationElement]$ListEl)
   $items = New-Object System.Collections.Generic.List[object]
   if ($null -eq $ListEl) { return $items }
-  $itemCond = New-Object System.Windows.Automation.PropertyCondition(
-    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-    [System.Windows.Automation.ControlType]::ListItem
+  $listRect = $ListEl.Current.BoundingRectangle
+  $itemCond = New-Object System.Windows.Automation.OrCondition(
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ListItem)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::DataItem))
   )
   $found = $ListEl.FindAll([System.Windows.Automation.TreeScope]::Children, $itemCond)
   if ($found.Count -eq 0) {
@@ -549,8 +569,9 @@ function Get-DirectListItems {
     $it = $found.Item($i)
     try {
       $r = $it.Current.BoundingRectangle
-      if ([double]::IsInfinity($r.Height) -or $r.Height -le 4) { continue }
-      $lines = Extract-ElementLines -RootElement $it -MaxNodes 120 -MaxDepth 8
+      if ($it.Current.IsOffscreen -or [double]::IsInfinity($r.Height) -or $r.Height -le 4 -or
+          $r.Bottom -le $listRect.Top -or $r.Top -ge $listRect.Bottom) { continue }
+      $lines = Extract-ElementLines -RootElement $it -MaxNodes 240 -MaxDepth 12 -MessageBody
       $text = ($lines -join "`n").Trim()
       if ([string]::IsNullOrWhiteSpace($text)) {
         $text = ([string]$it.Current.Name).Trim()
@@ -575,78 +596,114 @@ function Get-DirectListItems {
   return $out
 }
 
-function Select-FileTransferChat {
+function Test-TransferHeading {
+  param($Name, $Rect, $ListRect, $WindowRect)
+  # 只有右侧消息列表上方的标题可确认会话。左侧联系人和消息正文可能同名。
+  return (([string]$Name).Trim() -match '^(文件传输助手|File Transfer( Assistant)?)$' -and
+    $Rect.Width -gt 0 -and $Rect.Height -gt 0 -and
+    $Rect.Left -ge ($ListRect.Left - 4) -and $Rect.Right -le ($ListRect.Right + 4) -and
+    $Rect.Top -ge $WindowRect.Top -and $Rect.Top -lt $ListRect.Top -and $Rect.Bottom -le ($ListRect.Top + 8))
+}
+
+function Test-FileTransferChat {
+  param($MainWin, $ListEl)
+  try {
+    if ($null -eq $ListEl -or $ListEl.Current.IsOffscreen) { return $false }
+    $listRect = $ListEl.Current.BoundingRectangle
+    $winRect = $MainWin.Element.Current.BoundingRectangle
+    # 不限制前 120 个节点，长会话和 UIA 节点顺序变化均不应跳过标题。
+    $cond = New-Object System.Windows.Automation.OrCondition(
+      (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, '文件传输助手')),
+      (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, 'File Transfer')),
+      (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, 'File Transfer Assistant'))
+    )
+    $captions = $MainWin.Element.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+    foreach ($cap in $captions) {
+      $c = $cap.Current
+      if (-not $c.IsOffscreen -and (Test-TransferHeading $c.Name $c.BoundingRectangle $listRect $winRect)) { return $true }
+    }
+  } catch {}
+  return $false
+}
+
+function Select-TransferSidebarItem {
   param($MainWin)
-  $winEl = $MainWin.Element
-  $winRect = $MainWin.Rect
-
-  $rightTexts = $winEl.FindAll(
-    [System.Windows.Automation.TreeScope]::Descendants,
-    (New-Object System.Windows.Automation.PropertyCondition(
-      [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-      [System.Windows.Automation.ControlType]::Text
-    ))
-  )
-  for ($i = 0; $i -lt [Math]::Min(120, $rightTexts.Count); $i++) {
-    try {
-      $t = $rightTexts.Item($i)
-      $tr = $t.Current.BoundingRectangle
-      if ($tr.Left -ge ($winRect.Left + $winRect.Width * 0.25) -and $tr.Top -le ($winRect.Top + 110)) {
-        if ($t.Current.Name -match '^(?:文件传输助手|File Transfer)$') {
-          return $true
-        }
-      }
-    } catch {}
-  }
-
+  $winRect = $MainWin.Element.Current.BoundingRectangle
   $listCond = New-Object System.Windows.Automation.PropertyCondition(
     [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
     [System.Windows.Automation.ControlType]::ListItem
   )
-  $allItems = $winEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, $listCond)
-  for ($i = 0; $i -lt [Math]::Min(200, $allItems.Count); $i++) {
+  $items = $MainWin.Element.FindAll([System.Windows.Automation.TreeScope]::Descendants, $listCond)
+  foreach ($it in $items) {
     try {
-      $it = $allItems.Item($i)
       $ir = $it.Current.BoundingRectangle
-      if ($ir.Width -lt 60 -or $ir.Height -lt 24) { continue }
-      if ($ir.Left -gt ($winRect.Left + $winRect.Width * 0.36)) { continue }
-      if ($it.Current.Name -match '^(?:文件传输助手|File Transfer)') {
-        $cx = [int]($ir.Left + $ir.Width * 0.5)
-        $cy = [int]($ir.Top + $ir.Height * 0.5)
-        [WxNative]::ForceForeground($MainWin.Hwnd)
-        [WxNative]::ClickAt($cx, $cy, $false)
-        Start-Sleep -Milliseconds 420
-        return $true
-      }
+      if ($it.Current.IsOffscreen -or $ir.Width -lt 60 -or $ir.Height -lt 24) { continue }
+      if ($ir.Right -gt ($winRect.Left + $winRect.Width * 0.62) -or $ir.Top -lt $winRect.Top -or $ir.Bottom -gt $winRect.Bottom) { continue }
+      if ($it.Current.Name -notmatch '^(?:文件传输助手|File Transfer(?: Assistant)?)(?:\s|$)') { continue }
+      if ([WxNative]::GetForegroundWindow() -ne $MainWin.Hwnd) { return $false }
+      [WxNative]::ClickAt([int]($ir.Left + $ir.Width * 0.5), [int]($ir.Top + $ir.Height * 0.5), $false)
+      return $true
     } catch {}
   }
+  return $false
+}
 
-  $savedClipText = $null
-  try {
-    if ([System.Windows.Forms.Clipboard]::ContainsText([System.Windows.Forms.TextDataFormat]::UnicodeText)) {
-      $savedClipText = [System.Windows.Forms.Clipboard]::GetText([System.Windows.Forms.TextDataFormat]::UnicodeText)
-    }
-  } catch {}
-  try {
-    [WxNative]::ForceForeground($MainWin.Hwnd)
-    Start-Sleep -Milliseconds 120
-    [System.Windows.Forms.Clipboard]::SetText('文件传输助手', [System.Windows.Forms.TextDataFormat]::UnicodeText)
-    [WxNative]::PressCtrlCombo(0x46)
-    Start-Sleep -Milliseconds 260
-    [WxNative]::PressCtrlCombo(0x41)
-    Start-Sleep -Milliseconds 80
-    [WxNative]::PressCtrlCombo(0x56)
-    Start-Sleep -Milliseconds 620
-    [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-    Start-Sleep -Milliseconds 480
-    return $true
-  } catch {
-    return $false
-  } finally {
-    if ($null -ne $savedClipText) {
-      try { [System.Windows.Forms.Clipboard]::SetText($savedClipText, [System.Windows.Forms.TextDataFormat]::UnicodeText) } catch {}
-    }
+# 某些微信版本只向系统暴露一个空白渲染窗格。此时没有可验证的目标，
+# 不尝试键盘搜索或从任意位置读取文字，交给调用端决定是否有其他可用方式。
+function Test-WeChatControlTree {
+  param($RootWindow)
+  $conditions = foreach ($type in 'List','ListItem','DataGrid','DataItem','Edit','Text','Document') {
+    New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::$type)
   }
+  $cond = [System.Windows.Automation.OrCondition]::new([System.Windows.Automation.Condition[]]$conditions)
+  for ($attempt = 0; $attempt -lt 4; $attempt++) {
+    if ($attempt) { Start-Sleep -Milliseconds 240 }
+    if ($null -ne $RootWindow.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)) { return $true }
+  }
+  return $false
+}
+
+function Select-FileTransferChat {
+  param($MainWin)
+  $list = Find-MessageListControl -RootWindow $MainWin.Element -MinLeftRatio 0.25
+  if (Test-FileTransferChat $MainWin $list) { return $true }
+  if (-not $list -and -not (Test-WeChatControlTree $MainWin.Element)) {
+    $result.uiUnavailable = $true
+    return $false
+  }
+  [WxNative]::ForceForeground($MainWin.Hwnd)
+  if (-not (Select-TransferSidebarItem $MainWin)) {
+    # 先确认焦点位于微信左上角搜索框，搜索结果按名称点击。绝不向未知焦点粘贴或按 Enter。
+    if ([WxNative]::GetForegroundWindow() -ne $MainWin.Hwnd) { return $false }
+    [WxNative]::PressCtrlCombo(0x46)
+    Start-Sleep -Milliseconds 290
+    try {
+      $search = [System.Windows.Automation.AutomationElement]::FocusedElement
+      $sr = $search.Current.BoundingRectangle
+      $wr = $MainWin.Element.Current.BoundingRectangle
+      if ($search.Current.ProcessId -ne $MainWin.Pid -or $search.Current.IsOffscreen -or
+          $search.Current.ControlType -ne [System.Windows.Automation.ControlType]::Edit -or
+          $sr.Left -gt ($wr.Left + $wr.Width * 0.4) -or $sr.Top -gt ($wr.Top + $wr.Height * 0.25)) { return $false }
+      $backup = Save-ClipboardBackup
+      try {
+        if (-not $backup -or [WxNative]::GetForegroundWindow() -ne $MainWin.Hwnd -or -not $search.Current.HasKeyboardFocus) { return $false }
+        [System.Windows.Forms.Clipboard]::SetText('文件传输助手', [System.Windows.Forms.TextDataFormat]::UnicodeText)
+        [WxNative]::PressCtrlCombo(0x41)
+        if (-not $search.Current.HasKeyboardFocus) { return $false }
+        [WxNative]::PressCtrlCombo(0x56)
+        Start-Sleep -Milliseconds 570
+      } finally {
+        Restore-ClipboardBackup -Backup $backup
+      }
+      if (-not (Select-TransferSidebarItem $MainWin)) { return $false }
+    } catch { return $false }
+  }
+  for ($attempt = 0; $attempt -lt 5; $attempt++) {
+    Start-Sleep -Milliseconds 240
+    $list = Find-MessageListControl -RootWindow $MainWin.Element -MinLeftRatio 0.25
+    if (Test-FileTransferChat $MainWin $list) { return $true }
+  }
+  return $false
 }
 
 function Test-BitmapMostlyUniform {
@@ -673,7 +730,7 @@ function Save-WindowScreenshot {
   param(
     [IntPtr]$Hwnd,
     [string]$FileName,
-    [double]$CropTopRatio = 0.0
+    $ClipRect = $null
   )
   if ($MaxScreenshots -le 0 -or $Hwnd -eq [IntPtr]::Zero) { return '' }
   if (-not (Ensure-InboxDir)) { return '' }
@@ -689,6 +746,8 @@ function Save-WindowScreenshot {
   $outPath = Join-Path $InboxDir $FileName
 
   $captured = $null
+  $originX = $wr.Left
+  $originY = $wr.Top
   # 1. 优先用 PrintWindow(PW_RENDERFULLCONTENT) 直接离屏截取目标窗口本身，彻底免疫高 DPI 坐标偏移与遮挡
   try {
     $pwBmp = New-Object System.Drawing.Bitmap($pwW, $pwH, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
@@ -724,6 +783,7 @@ function Save-WindowScreenshot {
 
   # 2. 若窗口采用不支持 PrintWindow 的渲染层，则回落到 Per-Monitor V2 真实物理像素 CopyFromScreen
   if ($null -eq $captured) {
+    if ([WxNative]::GetForegroundWindow() -ne $Hwnd) { return '' }
     $vScreen = [System.Windows.Forms.SystemInformation]::VirtualScreen
     $x = [Math]::Max($vScreen.Left, $wr.Left)
     $y = [Math]::Max($vScreen.Top, $wr.Top)
@@ -740,17 +800,20 @@ function Save-WindowScreenshot {
       $g.Dispose()
     }
     $captured = $scrBmp
+    $originX = $x
+    $originY = $y
   }
 
   try {
-    if ($CropTopRatio -gt 0 -and $CropTopRatio -lt 0.4) {
-      $cutY = [int]($captured.Height * $CropTopRatio)
-      $newH = $captured.Height - $cutY
-      if ($newH -ge 120) {
-        $cropped = $captured.Clone((New-Object System.Drawing.Rectangle(0, $cutY, $captured.Width, $newH)), $captured.PixelFormat)
-        $captured.Dispose()
-        $captured = $cropped
-      }
+    if ($null -ne $ClipRect) {
+      $left = [Math]::Max(0, [int]($ClipRect.Left - $originX))
+      $top = [Math]::Max(0, [int]($ClipRect.Top - $originY))
+      $width = [Math]::Min($captured.Width, [int]($ClipRect.Right - $originX)) - $left
+      $height = [Math]::Min($captured.Height, [int]($ClipRect.Bottom - $originY)) - $top
+      if ($width -lt 48 -or $height -lt 36) { return '' }
+      $cropped = $captured.Clone((New-Object System.Drawing.Rectangle($left, $top, $width, $height)), $captured.PixelFormat)
+      $captured.Dispose()
+      $captured = $cropped
     }
     $captured.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png)
   } finally {
@@ -797,109 +860,19 @@ function Get-WeChatReceivedFileDirs {
   return $dirs.ToArray()
 }
 
-function Collect-MatchingReceivedFiles {
-  param([string]$CapturedText)
-  Emit-Progress -Pct 91 -Label '正在匹配微信接收目录的图片、视频与文件原件…'
-  $dirs = Get-WeChatReceivedFileDirs
-  if ($dirs.Count -eq 0) { return }
-  $rawText = [string]$CapturedText
-  $normText = ([regex]::Replace($rawText, '\s+', ' ')).ToLowerInvariant()
-  $mentioned = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-  $fileMatches = [regex]::Matches($rawText, '([^\r\n\[\]<>:"/\\|?*]{1,120}\.(?:pptx?|docx?|xlsx?|pdf|zip|rar|7z|tar|gz|csv|txt|md|json|xml|html?|mp4|mov|mkv|avi|webm|m4v|mp3|m4a|wav|aac|flac|ogg|png|jpe?g|webp|gif|bmp|svg))', 'IgnoreCase')
-  foreach ($m in $fileMatches) {
-    $fn = ([regex]::Replace($m.Groups[1].Value.Trim(), '^(?:文件|图片|视频|音频)\s*', '')).Trim()
-    if ($fn.Length -ge 3) { [void]$mentioned.Add($fn) }
-  }
-  $textMatchCutoff = (Get-Date).AddDays(-30)
-  $recentWindow = (Get-Date).AddMinutes(-15)
-  $allFiles = New-Object System.Collections.Generic.List[object]
-  $existingNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-  foreach ($d in $dirs) {
-    $isVideoDir = ($d -match '(?:msg|FileStorage)\\video$')
-    Get-ChildItem -LiteralPath $d -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
-      $name = $_.Name
-      if ($name -match '\.(?:tmp|part|crdownload|downloading|dat|db|db-wal|db-shm|bak|ini|lnk)$') { return }
-      if ($isVideoDir -and $name -match '\.(?:jpe?g|png|webp)$') { return }
-      if ($_.LastWriteTime -lt $textMatchCutoff) { return }
-      [void]$existingNames.Add($name)
-      $allFiles.Add([pscustomobject]@{ File = $_; IsVideoDir = $isVideoDir }) | Out-Null
-    }
-  }
-  $exactExts = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-  foreach ($entry in $allFiles) {
-    $ln = $entry.File.Name.ToLowerInvariant()
-    if ($mentioned.Contains($entry.File.Name) -or ($ln.Length -ge 5 -and $normText.Contains($ln))) {
-      [void]$exactExts.Add([System.IO.Path]::GetExtension($ln))
-    }
-  }
-  $mentionedSizesMb = New-Object System.Collections.Generic.List[double]
-  foreach ($sm in ([regex]::Matches($rawText, '(?i)\b(\d+(?:\.\d+)?)\s*([MG])B?\b'))) {
-    $v = [double]$sm.Groups[1].Value
-    if ($sm.Groups[2].Value -match 'G') { $v *= 1024.0 }
-    $mentionedSizesMb.Add($v) | Out-Null
-  }
-  $candidates = New-Object System.Collections.Generic.List[object]
-  foreach ($entry in $allFiles) {
-    $f = $entry.File
-    $name = $f.Name
-    # 微信 4.2 视频目录常同时存 xxx.mp4 与 xxx_raw.mp4，优先保留主 .mp4 避免重复占槽
-    if ($entry.IsVideoDir -and $name -match '^(.+)_raw(\.[^.]+)$') {
-      $mainVid = "$($Matches[1])$($Matches[2])"
-      if ($existingNames.Contains($mainVid)) { continue }
-    }
-    $lowerName = $name.ToLowerInvariant()
-    $stem = [System.IO.Path]::GetFileNameWithoutExtension($lowerName)
-    $ext = [System.IO.Path]::GetExtension($lowerName)
-    $stemNoCopy = [regex]::Replace($stem, '\(\d+\)$', '').Trim()
-    $nameNoCopy = "$stemNoCopy$ext"
-    $isExact = $mentioned.Contains($name) -or ($lowerName.Length -ge 5 -and $normText.Contains($lowerName))
-    $isCopyOfExact = (-not $isExact) -and ($nameNoCopy -ne $lowerName) -and ($mentioned.Contains($nameNoCopy) -or $normText.Contains($nameNoCopy))
-    $fileMb = $f.Length / 1048576.0
-    $sizeMatched = $false
-    foreach ($mb in $mentionedSizesMb) {
-      if ([Math]::Abs($fileMb - $mb) -le [Math]::Max(0.15, $mb * 0.02)) { $sizeMatched = $true; break }
-    }
-    $isPrefixMatch = $false
-    if (-not $isExact -and -not $isCopyOfExact -and -not $exactExts.Contains($ext) -and $stem.Length -ge 8 -and $ext.Length -ge 2) {
-      $probeLen = [Math]::Min(14, $stem.Length)
-      $prefix = $stem.Substring(0, $probeLen)
-      if ($normText.Contains($prefix) -and $normText.Contains($ext.TrimStart('.'))) {
-        $isPrefixMatch = $true
-      }
-    }
-    if ($isExact -or $isCopyOfExact) {
-      $prio = if ($sizeMatched) { 5 } elseif ($isExact) { 4 } else { 3 }
-      $candidates.Add([pscustomobject]@{ File = $f; Priority = $prio; BaseKey = $nameNoCopy }) | Out-Null
-    } elseif ($isPrefixMatch) {
-      $candidates.Add([pscustomobject]@{ File = $f; Priority = 2; BaseKey = $nameNoCopy }) | Out-Null
-    } elseif ($f.LastWriteTime -ge $recentWindow) {
-      $candidates.Add([pscustomobject]@{ File = $f; Priority = 1; BaseKey = $lowerName }) | Out-Null
-    }
-  }
-  $ordered = $candidates | Sort-Object @{ Expression = 'Priority'; Descending = $true }, @{ Expression = { $_.File.LastWriteTime }; Descending = $true }
-  $pickedBaseKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-  foreach ($c in $ordered) {
-    if ($capturedFiles.Count -ge 24) { break }
-    if ($script:CopiedFileNames.Contains($c.File.Name)) { continue }
-    if ($c.Priority -ge 3 -and -not $pickedBaseKeys.Add($c.BaseKey)) { continue }
-    Add-CapturedFile -Path $c.File.FullName -Kind 'file'
-  }
-}
-
 function Find-MatchingLocalFileInfo {
   param(
     [string]$FileName,
     [double]$ExpectedMb = -1.0,
     [datetime]$MinWriteTime = ([datetime]::MinValue)
   )
-  $dirs = Get-WeChatReceivedFileDirs
-  if ($dirs.Count -eq 0 -or [string]::IsNullOrWhiteSpace($FileName)) { return $null }
+  # 禁止用近期时间、近似前缀或普通消息正文匹配文件。只对具体文件卡片，按全名、大小、唯一性匹配。
+  if ([string]::IsNullOrWhiteSpace($FileName) -or $ExpectedMb -le 0) { return $null }
+  $dirs = @(Get-WeChatReceivedFileDirs)
+  if (-not $dirs.Count) { return $null }
   $targetLower = $FileName.Trim().ToLowerInvariant()
-  $targetStem = [System.IO.Path]::GetFileNameWithoutExtension($targetLower)
-  $targetExt = [System.IO.Path]::GetExtension($targetLower)
-  $targetBase = "$([regex]::Replace($targetStem, '\(\d+\)$', '').Trim())$targetExt"
   $cutoff = if ($MinWriteTime -gt [datetime]::MinValue) { $MinWriteTime } else { (Get-Date).AddDays(-30) }
-  $best = $null
+  $matchesByPath = @{}
   foreach ($d in $dirs) {
     $isVideoDir = ($d -match '(?:msg|FileStorage)\\video$')
     Get-ChildItem -LiteralPath $d -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
@@ -908,21 +881,14 @@ function Find-MatchingLocalFileInfo {
       if ($isVideoDir -and $nm -match '\.(?:jpe?g|png|webp)$') { return }
       if ($_.Length -le 0 -or $_.LastWriteTime -lt $cutoff) { return }
       $ln = $nm.ToLowerInvariant()
-      $st = [System.IO.Path]::GetFileNameWithoutExtension($ln)
-      $ex = [System.IO.Path]::GetExtension($ln)
-      $base = "$([regex]::Replace($st, '\(\d+\)$', '').Trim())$ex"
-      if ($ln -ne $targetLower -and $base -ne $targetBase) { return }
-      if ($ExpectedMb -gt 0) {
-        $fMb = $_.Length / 1048576.0
-        $tol = [Math]::Max(0.08, $ExpectedMb * 0.03)
-        if ([Math]::Abs($fMb - $ExpectedMb) -gt $tol) { return }
-      }
-      if ($null -eq $best -or $_.LastWriteTime -gt $best.LastWriteTime) {
-        $best = $_
-      }
+      if ($ln -ne $targetLower) { return }
+      $tol = [Math]::Max(0.001, [Math]::Min(0.05, $ExpectedMb * 0.025))
+      if ([Math]::Abs($_.Length / 1048576.0 - $ExpectedMb) -gt $tol) { return }
+      $matchesByPath[$_.FullName] = $_
     }
   }
-  return $best
+  if ($matchesByPath.Count -eq 1) { return ($matchesByPath.Values | Select-Object -First 1) }
+  return $null
 }
 
 function Get-WeChatVideoFilesMap {
@@ -955,7 +921,7 @@ function Find-NewDownloadedVideoInfo {
     $entry = $kv.Value
     if ($entry.Length -le 0) { continue }
     $prev = if ($BeforeMap.ContainsKey($kv.Key)) { $BeforeMap[$kv.Key] } else { $null }
-    if ($null -eq $prev -or $entry.Length -ne $prev.Length -or $entry.LastWriteTime -ge $StartedAt) {
+    if ($entry.LastWriteTime -ge $StartedAt -and ($null -eq $prev -or $entry.Length -ne $prev.Length -or $entry.LastWriteTime -gt $prev.LastWriteTime)) {
       $changed.Add($entry.File) | Out-Null
       [void]$names.Add($entry.File.Name)
     }
@@ -967,8 +933,9 @@ function Find-NewDownloadedVideoInfo {
     }
     return $true
   }
-  $pool = if ($preferred) { $preferred } else { $changed }
-  return ($pool | Sort-Object LastWriteTime -Descending | Select-Object -First 1)
+  $pool = @($preferred)
+  if ($pool.Count -ne 1) { return $null }
+  return $pool[0]
 }
 
 function Save-ClipboardBackup {
@@ -997,12 +964,12 @@ function Save-ClipboardBackup {
         $backup.kind = 'text'
         $backup.data = [System.Windows.Forms.Clipboard]::GetText([System.Windows.Forms.TextDataFormat]::UnicodeText)
       }
-      break
+      return $backup
     } catch {
       Start-Sleep -Milliseconds 45
     }
   }
-  return $backup
+  return $null
 }
 
 function Restore-ClipboardBackup {
@@ -1148,7 +1115,8 @@ function Close-WeChatChildDialogs {
     $cur = @(Get-WeChatAllPopupRoots -HostWin $HostWin -IncludeDialogs)
     foreach ($pw in $cur) {
       if ($pw.HwndInt -gt 0 -and $null -ne $BeforeHwnds -and $BeforeHwnds.Contains($pw.HwndInt)) { continue }
-      if ($pw.ClassName -match 'MainWindow|RecordDetailWindow') { continue }
+      if (-not $pw.IsMenu -and $pw.ClassName -notmatch 'Dialog|Popup|MessageBox') { continue }
+      if ($pw.Element.Current.ProcessId -ne $HostWin.Pid) { continue }
       Close-WeChatPopupWindow -Win $pw
     }
   } catch {}
@@ -1197,7 +1165,8 @@ function Wait-WeChatContextMenuAndClick {
       if ($menuWins.Count -eq 0) { continue }
       $sawAnyNamedItem = $false
       foreach ($mw in $menuWins) {
-        if ($null -ne $HostWin -and $mw.HwndInt -eq $HostWin.HwndInt) { continue }
+        if ($null -ne $HostWin -and ($mw.HwndInt -eq $HostWin.HwndInt -or $mw.Element.Current.ProcessId -ne $HostWin.Pid)) { continue }
+        if (-not $mw.IsMenu -and (-not $IncludeDialogs -or $mw.ClassName -notmatch 'Dialog|Popup|MessageBox')) { continue }
         $items = $mw.Element.FindAll([System.Windows.Automation.TreeScope]::Subtree, $cond)
         for ($mi = 0; $mi -lt $items.Count; $mi++) {
           $mEl = $items.Item($mi)
@@ -1344,8 +1313,9 @@ function Try-CopyCardViaClipboard {
   if (-not (Ensure-InboxDir)) { return @{ status = 'no_inbox' } }
   $beforeWins = New-Object 'System.Collections.Generic.HashSet[long]'
   foreach ($w in (Get-WeChatAllPopupRoots -HostWin $HostWin)) { if ($w.HwndInt -gt 0) { [void]$beforeWins.Add($w.HwndInt) } }
-  [void](Invoke-ClipboardClear)
+  if (-not (Invoke-ClipboardClear)) { return @{ status = 'clipboard_busy' } }
   [WxNative]::ForceForeground($HostWin.Hwnd)
+  if ([WxNative]::GetForegroundWindow() -ne $HostWin.Hwnd) { return @{ status = 'focus_lost' } }
   [WxNative]::RightClickAt($ClickX, $ClickY)
 
   $clicked = Wait-WeChatContextMenuAndClick -BeforeWins $beforeWins -Pattern '^(?:复制|Copy)$' -WaitMs 560 -HostWin $HostWin
@@ -1372,6 +1342,9 @@ function Try-CopyCardViaClipboard {
             if ([string]::IsNullOrWhiteSpace($srcPath) -or -not (Test-Path -LiteralPath $srcPath -PathType Leaf)) { continue }
             $fi = Get-Item -LiteralPath $srcPath -ErrorAction SilentlyContinue
             if ($null -eq $fi -or $fi.Length -le 0) { continue }
+            if ($MediaType -eq 'file' -and $LabelHint -and $fi.Name -ne $LabelHint -and ($fi.Name -replace '\s*\(\d+\)(?=\.[^.]+$)', '') -ne $LabelHint) { continue }
+            if ($MediaType -eq 'image' -and $fi.Name -notmatch '\.(png|jpe?g|webp|gif|bmp|heic)$') { continue }
+            if ($MediaType -eq 'video' -and $fi.Name -notmatch '\.(mp4|mov|mkv|avi|webm|m4v)$') { continue }
             if ($fi.Name -match '\.(?:tmp|part|crdownload|downloading|lnk|db|db-wal|db-shm|ini)$') { continue }
             if ($fi.Length -gt 47185920) {
               $mbStr = "$([Math]::Round($fi.Length / 1048576.0, 1))MB"
@@ -1451,7 +1424,7 @@ function Try-CopyVisibleMediaCards {
     $HostWin,
     $ListEl,
     $WinRect,
-    [double]$MinItemTop = -1e9,
+    $SelectedRows = $null,
     [switch]$RightAligned
   )
   if ($null -eq $HostWin -or $null -eq $ListEl) { return }
@@ -1480,7 +1453,7 @@ function Try-CopyVisibleMediaCards {
     if ($vt -match '聊天记录|Chat History|已过期|已被清理|文件已失效|视频已过期|动画表情') { continue }
 
     $vr = $vi.Rect
-    if ($vr.Top -lt $MinItemTop) { continue }
+    if (-not (Test-SelectedTransferRow $vi $SelectedRows)) { continue }
     $visH = [Math]::Min($vr.Bottom, $WinRect.Bottom - 8) - [Math]::Max($vr.Top, $WinRect.Top + 54)
     $hasUniqueRt = ($vi.RuntimeKey -and $rtCounts[$vi.RuntimeKey] -eq 1)
     $normTxt = Normalize-WeChatLineForOverlap $vt
@@ -1500,7 +1473,7 @@ function Try-CopyVisibleMediaCards {
     $fm = [regex]::Match($vt, $extPattern, 'IgnoreCase')
     if ($fm.Success -and $vt -notmatch '未下载|下载中|接收中|正在下载|正在接收') {
       if ($visH -lt 36) { continue }
-      $fileName = ([regex]::Replace($fm.Groups[1].Value.Trim(), '^(?:文件|图片|视频|音频)\s*', '')).Trim()
+      $fileName = ([regex]::Replace($fm.Groups[1].Value.Trim(), '^(?:文件|图片|视频|音频)\s+', '')).Trim()
       if ($fileName.Length -lt 3) { continue }
       $expectedMb = -1.0
       $sizeLabel = ''
@@ -1519,12 +1492,8 @@ function Try-CopyVisibleMediaCards {
         if (-not $script:SkippedLargeFiles.Contains($tag)) { $script:SkippedLargeFiles.Add($tag) | Out-Null }
         continue
       }
-      if ($script:CopiedFileNames.Contains($fileName) -or $null -ne (Find-MatchingLocalFileInfo -FileName $fileName -ExpectedMb $expectedMb)) {
-        [void]$script:CopiedCardKeys.Add($baseKey)
-        continue
-      }
       $shortName = if ($fileName.Length -gt 24) { "$($fileName.Substring(0, 24))…" } else { $fileName }
-      $fileTargets.Add([pscustomobject]@{ Item = $vi; MediaType = 'file'; Key = $baseKey; Label = "附件：$shortName"; Hint = $fileName }) | Out-Null
+      $fileTargets.Add([pscustomobject]@{ Item = $vi; MediaType = 'file'; Key = $baseKey; Label = "附件：$shortName"; Hint = $fileName; ExpectedMb = $expectedMb }) | Out-Null
       continue
     }
 
@@ -1544,6 +1513,7 @@ function Try-CopyVisibleMediaCards {
   if ($ordered.Count -eq 0) { return }
 
   $clipBackup = Save-ClipboardBackup
+  if ($null -eq $clipBackup) { return }
   try {
     foreach ($t in $ordered) {
       if ($script:CopyMediaCount -ge $script:MaxCopiedMedia) { break }
@@ -1555,6 +1525,10 @@ function Try-CopyVisibleMediaCards {
       if ($res.status -eq 'copied') {
         $script:CopyMediaCount++
       } elseif ($res.status -eq 'no_menu' -or $res.status -eq 'empty_clip') {
+        if ($t.MediaType -eq 'file') {
+          $match = Find-MatchingLocalFileInfo -FileName $t.Hint -ExpectedMb $t.ExpectedMb
+          if ($match) { Add-CapturedFile -Path $match.FullName -Kind 'file'; continue }
+        }
         # 当前位置露出不全时允许下一页再试一次
         $vr = $t.Item.Rect
         if ($vr.Top -lt ($WinRect.Top + 54) -or $vr.Bottom -gt ($WinRect.Bottom - 10)) {
@@ -1581,7 +1555,7 @@ function Try-DownloadMissingFileCards {
     $HostWin,
     $ListEl,
     $WinRect,
-    [double]$MinItemTop = -1e9,
+    $SelectedRows = $null,
     [switch]$RightAligned
   )
   if ($null -eq $HostWin -or $null -eq $ListEl) { return }
@@ -1593,7 +1567,7 @@ function Try-DownloadMissingFileCards {
   foreach ($vi in $visItems) {
     if ($script:AutoDownloadCount -ge $script:MaxAutoDownloads) { break }
     if ($script:RunTimer.Elapsed.TotalSeconds -ge $script:AutoDownloadDeadlineSec) { break }
-    if ($vi.Rect.Top -lt $MinItemTop) { continue }
+    if (-not (Test-SelectedTransferRow $vi $SelectedRows)) { continue }
     $vt = [string]$vi.Text
     if ($vt -match '聊天记录|Chat History|已过期|已被清理|文件已失效|视频已过期') { continue }
 
@@ -1669,7 +1643,7 @@ function Try-DownloadMissingFileCards {
         # 关闭因触发视频下载而弹出的微信视频播放/预览或确认窗口
         Close-WeChatChildDialogs -HostWin $HostWin -BeforeHwnds $beforeMenuHwnds
         try {
-          $extraWins = Get-WeChatTopWindows | Where-Object { -not $beforeWins.Contains($_.HwndInt) }
+          $extraWins = Get-WeChatTopWindows | Where-Object { $_.Pid -eq $HostWin.Pid -and $_.ClassName -match 'VideoPlayer|VideoPreview' -and -not $beforeWins.Contains($_.HwndInt) }
           foreach ($ew in $extraWins) {
             Close-WeChatPopupWindow -Win $ew
           }
@@ -1690,6 +1664,7 @@ function Try-DownloadMissingFileCards {
         $copiedOk = $false
         if ($script:RunTimer.Elapsed.TotalSeconds -lt $script:CopyMediaDeadlineSec) {
           $clipBackup = Save-ClipboardBackup
+          if ($null -eq $clipBackup) { continue }
           try {
             Emit-Progress -Pct 89 -Label "视频（$durLabel）已下载，正在提取原件…"
             $copyPt = Find-MediaCardClickPoint -ListItem $vi -WinRect $WinRect -MediaType 'video' -RightAligned:$RightAligned
@@ -1713,7 +1688,7 @@ function Try-DownloadMissingFileCards {
     if ($vt -notmatch '未下载') { continue }
     $fm = [regex]::Match($vt, $extPattern, 'IgnoreCase')
     if (-not $fm.Success) { continue }
-    $fileName = ([regex]::Replace($fm.Groups[1].Value.Trim(), '^(?:文件|图片|视频|音频)\s*', '')).Trim()
+    $fileName = ([regex]::Replace($fm.Groups[1].Value.Trim(), '^(?:文件|图片|视频|音频)\s+', '')).Trim()
     if ($fileName.Length -lt 3) { continue }
 
     $expectedMb = -1.0
@@ -1734,11 +1709,7 @@ function Try-DownloadMissingFileCards {
       continue
     }
 
-    # 本地接收目录已有同名且体积一致的原件时直接复用，不重复触发点击
-    if ($null -ne (Find-MatchingLocalFileInfo -FileName $fileName -ExpectedMb $expectedMb)) {
-      continue
-    }
-
+    # 卡片明确标为未下载，不能把同名历史文件当作本次附件。
     $vr = $vi.Rect
     if ($vr.Top -lt ($WinRect.Top + 56) -or $vr.Bottom -gt ($WinRect.Bottom - 16) -or $vr.Height -lt 36) {
       [void]$script:AttemptedDownloadKeys.Remove($dedupeKey)
@@ -1788,6 +1759,7 @@ function Try-DownloadMissingFileCards {
           if ($hit.Length -eq $lastLen -and $hit.Length -gt 0) {
             $stableHits++
             if ($stableHits -ge 1) {
+              Add-CapturedFile -Path $hit.FullName -Kind 'file'
               $downloaded = $true
               break
             }
@@ -1799,8 +1771,9 @@ function Try-DownloadMissingFileCards {
         $curDocTxt = Read-ListItemCurrentText -Element $vi.Element
         if ($curDocTxt -and $curDocTxt -notmatch '未下载|下载中|接收中|正在下载|正在接收|等待下载') {
           Start-Sleep -Milliseconds 450
-          $hitAfter = Find-MatchingLocalFileInfo -FileName $fileName -ExpectedMb $expectedMb
+          $hitAfter = Find-MatchingLocalFileInfo -FileName $fileName -ExpectedMb $expectedMb -MinWriteTime $startedAt
           if ($null -ne $hitAfter) {
+            Add-CapturedFile -Path $hitAfter.FullName -Kind 'file'
             $downloaded = $true
           }
           break
@@ -1813,6 +1786,7 @@ function Try-DownloadMissingFileCards {
     }
     if (-not $downloaded -and $script:RunTimer.Elapsed.TotalSeconds -lt $script:CopyMediaDeadlineSec) {
       $clipBackup = Save-ClipboardBackup
+      if ($null -eq $clipBackup) { continue }
       try {
         $copyRes = Try-CopyCardViaClipboard -HostWin $HostWin -ClickX $cx -ClickY $cy -MediaType 'file' -LabelHint $fileName
         if ($copyRes.status -in @('copied', 'duplicate', 'too_large')) {
@@ -1840,204 +1814,350 @@ function Normalize-WeChatLineForOverlap {
   return [regex]::Replace($s, '\s+', ' ').Trim()
 }
 
-function Capture-RecordWindowAllPages {
-  param(
-    $RecWin,
-    [int]$Depth = 1
-  )
-  [WxNative]::ForceForeground($RecWin.Hwnd)
-  Start-Sleep -Milliseconds 680
-  $listEl = Find-MessageListControl -RootWindow $RecWin.Element -MinLeftRatio 0.0
-  $scrollContainer = if ($listEl) { $listEl } else { $RecWin.Element }
-  $wr = [WxNative]::GetPhysicalWindowRect($RecWin.Hwnd)
-  $winW = [Math]::Max(200, $wr.Right - $wr.Left)
-  $winH = [Math]::Max(200, $wr.Bottom - $wr.Top)
-  $scrollX = [int]($wr.Left + $winW * 0.89)
-  $scrollY = [int]($wr.Top + $winH * 0.50)
+function Test-MergedTransferCard {
+  param([string]$Text)
+  # 微信 4.2 可把类型、标题、首条预览无分隔地拼成“聊天记录小明的聊天记录小明: …”。
+  # 单纯在正文提到聊天记录并不能证明那一行是合并卡片。
+  return ($Text -match '(?im)^\s*(?:\[聊天记录\]|聊天记录[^\r\n]{1,140}的聊天记录|(?:群聊(?:的)?聊天记录|聊天记录|Chat History)(?:\s|$)|[^\r\n]{1,140}的聊天记录(?:\s|$))')
+}
 
-  # 确保回到列表最顶部
-  $sp = $null
-  $hasScroll = $scrollContainer.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern, [ref]$sp)
-  if ($hasScroll -and $sp.Current.VerticallyScrollable) {
-    try {
-      $sp.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll, 0.0)
+function Select-TransferMessages {
+  param($Items, [int]$RecentCount, [string]$Selection, [string]$TargetKeyword)
+  $timeSepRe = '^(?:(?:昨天|前天|今天|星期[一二三四五六日天]|周[一二三四五六日天])\s*)?\d{1,2}:\d{2}(?::\d{2})?$|^(?:\d{4}年)?\d{1,2}月\d{1,2}日(?:\s*(?:星期|周)[一二三四五六日天])?(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?$'
+  $entries = New-Object System.Collections.Generic.List[object]
+  $groupId = 0
+  foreach ($it in $Items) {
+    $t = ([string]$it.Text).Trim()
+    if (-not $t -or $t -match '^(?:查看更多消息|以上是新消息|以下是新消息|加载更多|View More Messages)$') { continue }
+    if ($t -match $timeSepRe) { $groupId++; continue }
+    $entries.Add([pscustomobject]@{
+      Item = $it
+      Text = $t
+      GroupId = $groupId
+      IsMerged = (Test-MergedTransferCard $t)
+    }) | Out-Null
+  }
+  $keyword = ([regex]::Replace($TargetKeyword, '\s+', ' ')).Trim()
+  $start = [Math]::Max(0, $entries.Count - $RecentCount)
+  $chosen = New-Object System.Collections.Generic.List[object]
+  # 严格从尾部选取；关键词为字面匹配，未命中时不退回别的卡片或整页。
+  for ($i = $entries.Count - 1; $i -ge $start; $i--) {
+    $e = $entries[$i]
+    if ($Selection -eq 'record' -and -not $e.IsMerged) { continue }
+    if ($keyword -and ([regex]::Replace($e.Text, '\s+', ' ')).IndexOf($keyword, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+    if ($chosen.Count -gt 0 -and ($e.IsMerged -or $chosen[0].GroupId -ne $e.GroupId)) { break }
+    $chosen.Insert(0, $e)
+    if ($e.IsMerged -or $Selection -ne 'auto' -or $keyword) { break }
+  }
+  return $chosen.ToArray()
+}
+
+function Test-SelectedTransferRow {
+  param($Candidate, $Selected)
+  if ($null -eq $Selected) { return $true }
+  # 对新插入的消息和被回收的 UIA 行，不靠单一纵坐标决定附件归属。
+  foreach ($entry in $Selected) {
+    $original = $entry.Item
+    if ($original.RuntimeKey -and $original.RuntimeKey -ne $Candidate.RuntimeKey) { continue }
+    if ([Math]::Abs($original.Rect.Top - $Candidate.Rect.Top) -gt 4) { continue }
+    if ((Normalize-WeChatLineForOverlap $entry.Text) -ceq (Normalize-WeChatLineForOverlap $Candidate.Text)) { return $true }
+  }
+  return $false
+}
+
+function Test-RecordPopup {
+  param($Window, $Owner, $Before, [string]$CardText = '')
+  if ($null -eq $Window -or $Window.Pid -ne $Owner.Pid -or $Window.HwndInt -eq $Owner.HwndInt -or
+      $Before.Contains($Window.HwndInt)) { return $false }
+  if ($Window.ClassName -notmatch 'RecordDetailWindow|ChatHistory|ChatRecord' -and
+      $Window.Title -notmatch '聊天记录|Chat History') { return $false }
+  # 详细窗口提供具体标题时，应与所点击卡片一致。通用“聊天记录”窗口仍按新窗口和所属进程核对。
+  $title = ([regex]::Replace([string]$Window.Title, '\s+', '')).Trim()
+  if ($title -match '^.+的聊天记录$' -and $CardText -match '的聊天记录') {
+    return ([regex]::Replace($CardText, '\s+', '')).Contains($title)
+  }
+  return $true
+}
+
+function Move-TransferToBottom {
+  param($MainWin, $ListEl)
+  $scroll = $null
+  try {
+    if ($ListEl.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern, [ref]$scroll) -and $scroll.Current.VerticallyScrollable) {
+      $scroll.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll, 100.0)
       Start-Sleep -Milliseconds 260
+      if ($scroll.Current.VerticalScrollPercent -ge 99.9) { return $true }
+    }
+  } catch {}
+  # Qt 偶尔不提供 ScrollPattern 或报告不可滚动。用连续两次末行和位置相同确认到达底部。
+  $last = ''
+  for ($i = 0; $i -lt 6; $i++) {
+    $bounds = $ListEl.Current.BoundingRectangle
+    if ($bounds.IsEmpty -or $bounds.Width -lt 80 -or $bounds.Height -lt 80 -or
+        [WxNative]::GetForegroundWindow() -ne $MainWin.Hwnd) { return $false }
+    [WxNative]::WheelScrollAt([int]($bounds.Left + $bounds.Width * 0.52), [int]($bounds.Top + $bounds.Height * 0.6), -120, 8)
+    Start-Sleep -Milliseconds 220
+    $visible = @(Get-DirectListItems -ListEl $ListEl)
+    if (-not $visible.Count) { return $false }
+    $tail = $visible[-1]
+    $signature = "$([int]$tail.Rect.Bottom)|$($tail.Text)|$($visible[0].Text)"
+    if ($signature -ceq $last) {
+      try {
+        if ($scroll -and $scroll.Current.VerticallyScrollable -and $scroll.Current.VerticalScrollPercent -ge 0 -and
+            $scroll.Current.VerticalScrollPercent -lt 99.9) { return $false }
+      } catch {}
+      return $true
+    }
+    $last = $signature
+  }
+  return $false
+}
+
+function Set-CaptureIncomplete {
+  param([string]$Reason)
+  $result.incomplete = $true
+  if (-not $result.warning) { $result.warning = $Reason }
+  elseif (-not $result.warning.Contains($Reason)) { $result.warning += " $Reason" }
+}
+
+function Get-RecordPage {
+  param($ListEl)
+  for ($attempt = 0; $attempt -lt 3; $attempt++) {
+    if ($attempt) { Start-Sleep -Milliseconds 220 }
+    $rows = @(Get-DirectListItems -ListEl $ListEl)
+    if (-not $rows.Count) { continue }
+    $rows = @($rows | Where-Object { $_.Text.Trim() -and $_.Text.Trim() -notmatch '^(加载中[.…]*|Loading[.…]*)$' })
+    if (-not $rows.Count) { continue }
+    $lines = @($rows | ForEach-Object { Normalize-WeChatLineForOverlap $_.Text })
+    # 只有重复文本需借助可用的行标识判定滚动，避免两整页“收到”视为同一页。
+    $rowKeys = ''
+    if ($lines.Count -gt 1 -and @($lines | Select-Object -Unique).Count -lt $lines.Count) {
+      $rowKeys = ($rows | ForEach-Object { $_.RuntimeKey }) -join '|'
+    }
+    $rect = $ListEl.Current.BoundingRectangle
+    $top = [int]($rows[0].Rect.Top - $rect.Top)
+    $bottom = [int]($rows[-1].Rect.Bottom - $rect.Bottom)
+    return [pscustomobject]@{
+      Rows = $rows; Lines = $lines; Top = $top; Bottom = $bottom
+      HasRepeated = [bool]$rowKeys
+      Signature = "$top|$bottom|$rowKeys|" + ($lines -join "`n")
+    }
+  }
+  return $null
+}
+
+function Get-RecordOverlap {
+  param($Previous, $Current)
+  if (-not $Previous) { return 0 }
+  # 比较相邻可视区的整条消息，不能全局按文字去重。多人同发“收到”或相同图片必须保留。
+  for ($size = [Math]::Min($Previous.Lines.Count, $Current.Lines.Count); $size -gt 0; $size--) {
+    $start = $Previous.Lines.Count - $size
+    $matched = $true
+    for ($i = 0; $i -lt $size; $i++) {
+      if ($Previous.Lines[$start + $i] -cne $Current.Lines[$i]) { $matched = $false; break }
+      if ($Previous.HasRepeated -or $Current.HasRepeated) {
+        $a = $Previous.Rows[$start + $i].RuntimeKey
+        $b = $Current.Rows[$i].RuntimeKey
+        if ($a -and $b -and $a -ne $b) { $matched = $false; break }
+      }
+    }
+    if ($matched) { return $size }
+  }
+  return 0
+}
+
+function Get-RecordScrollPosition {
+  param($Scroll)
+  try {
+    if ($Scroll -and $Scroll.Current.VerticallyScrollable) {
+      return [double]$Scroll.Current.VerticalScrollPercent
+    }
+  } catch {}
+  return -1.0
+}
+
+function Move-RecordViewport {
+  param($RecWin, $ListEl, $Scroll, [switch]$ToTop)
+  if ([WxNative]::GetForegroundWindow() -ne $RecWin.Hwnd) { return $false }
+  $pos = Get-RecordScrollPosition $Scroll
+  if ($pos -ge 0) {
+    try {
+      $size = [double]$Scroll.Current.VerticalViewSize
+      # 每次只移动约六成页面，保留与上一页的重叠，才能核对接缝。
+      if ($ToTop -or ($size -gt 0 -and $size -lt 100)) {
+        $next = if ($ToTop) { 0.0 } else { [Math]::Min(100.0, $pos + 60.0 * $size / (100.0 - $size)) }
+        $Scroll.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll, $next)
+        Start-Sleep -Milliseconds 290
+        $after = Get-RecordScrollPosition $Scroll
+        if ($after -ge 0 -and ($after -gt $pos -or ($ToTop -and $after -le 0.01))) { return $true }
+      }
     } catch {}
   }
+  $r = $ListEl.Current.BoundingRectangle
+  if ($r.IsEmpty -or $r.Height -lt 80 -or [WxNative]::GetForegroundWindow() -ne $RecWin.Hwnd) { return $false }
+  $delta = if ($ToTop) { 120 } else { -120 }
+  $steps = if ($ToTop) { 8 } else { 2 }
+  [WxNative]::WheelScrollAt([int]($r.Left + 0.8 * $r.Width), [int]($r.Top + 0.5 * $r.Height), $delta, $steps)
+  Start-Sleep -Milliseconds 300
+  return $true
+}
 
-  $allLines = New-Object System.Collections.Generic.List[string]
-  $seenOrder = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
-  $prevPageLines = New-Object System.Collections.Generic.List[string]
-  $prevPageJoined = ''
-  $stagnant = 0
+function Read-RecordFromTop {
+  param($RecWin, $ListEl, $Scroll)
+  $view = Get-RecordPage $ListEl
+  if (-not $view) { return $null }
+  for ($attempt = 0; $attempt -lt 6; $attempt++) {
+    $pos = Get-RecordScrollPosition $Scroll
+    if ($pos -ge 0 -and $pos -le 0.01) { return $view }
+    if (-not (Move-RecordViewport $RecWin $ListEl $Scroll -ToTop)) { return $null }
+    $newView = Get-RecordPage $ListEl
+    if (-not $newView) { return $null }
+    $pos = Get-RecordScrollPosition $Scroll
+    if ($pos -lt 0 -and $view.Signature -ceq $newView.Signature -and $newView.Top -ge -8) { return $newView }
+    $view = $newView
+  }
+  return $null
+}
+
+function Read-NestedRecord {
+  param($RecWin, $Card, [int]$Depth)
+  if ($Depth -ge $MaxNestedDepth -or $script:NestedOpenedCount -ge $MaxNestedCards) {
+    Set-CaptureIncomplete '嵌套聊天记录超过本次展开上限，请单独转发内层记录。'
+    return ''
+  }
+  if ([WxNative]::GetForegroundWindow() -ne $RecWin.Hwnd) {
+    Set-CaptureIncomplete '聊天记录窗口已切换，未能展开嵌套记录。'
+    return ''
+  }
+  $before = New-Object 'System.Collections.Generic.HashSet[long]'
+  foreach ($w in (Get-WeChatTopWindows)) { [void]$before.Add($w.HwndInt) }
+  $vr = $Card.Rect
+  $cx = [int]($vr.Left + [Math]::Min(180, $vr.Width * 0.36))
+  $cy = [int]($vr.Top + $vr.Height * 0.5)
+  [WxNative]::ClickAt($cx, $cy, $false)
+  $subWin = $null
+  for ($attempt = 0; $attempt -lt 7; $attempt++) {
+    Start-Sleep -Milliseconds 200
+    $subWin = Get-WeChatTopWindows | Where-Object { Test-RecordPopup $_ $RecWin $before $Card.Text } | Select-Object -First 1
+    if ($subWin) { break }
+  }
+  if (-not $subWin) {
+    Set-CaptureIncomplete '有嵌套聊天记录未能打开，请单独转发内层记录。'
+    return ''
+  }
+  $script:NestedOpenedCount++
+  Emit-Progress -Pct ([Math]::Min(88, 60 + $script:NestedOpenedCount * 7)) -Label '正在展开嵌套聊天记录…'
+  try {
+    $body = Capture-RecordWindowAllPages -RecWin $subWin -Depth ($Depth + 1)
+    if (-not $body) { Set-CaptureIncomplete '未读到嵌套记录正文。'; return '' }
+    return "【嵌套记录：$($subWin.Title)】`n$body`n【/嵌套记录】"
+  } finally {
+    Close-WeChatPopupWindow -Win $subWin
+    [WxNative]::ForceForeground($RecWin.Hwnd)
+    Start-Sleep -Milliseconds 220
+  }
+}
+
+function Capture-RecordWindowAllPages {
+  param($RecWin, [int]$Depth = 1)
+  [WxNative]::ForceForeground($RecWin.Hwnd)
+  Start-Sleep -Milliseconds 480
+  $listEl = $null
+  for ($attempt = 0; $attempt -lt 5; $attempt++) {
+    if ($attempt) { Start-Sleep -Milliseconds 250 }
+    $listEl = Find-MessageListControl -RootWindow $RecWin.Element
+    if ($listEl) { break }
+  }
+  if (-not $listEl) {
+    if (-not (Test-WeChatControlTree $RecWin.Element)) { $result.uiUnavailable = $true }
+    Set-CaptureIncomplete '未找到聊天记录正文列表，未采用窗口标题或卡片摘要。'
+    return ''
+  }
+  $sp = $null
+  try { [void]$listEl.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern, [ref]$sp) } catch {}
+  $view = Read-RecordFromTop $RecWin $listEl $sp
+  if (-not $view) {
+    Set-CaptureIncomplete '无法确认聊天记录首条消息，请等记录加载完后再试。'
+    return ''
+  }
+  $wr = [WxNative]::GetPhysicalWindowRect($RecWin.Hwnd)
+  $allRows = New-Object System.Collections.Generic.List[string]
+  $nested = @{}
+  $prev = $null
+  $reachedEnd = $false
   $shotPrefix = (Get-Date).ToString('HHmmss')
-  $pageCap = if ($Depth -gt 1) { [Math]::Min(6, $MaxPages) } else { $MaxPages }
 
-  for ($page = 1; $page -le $pageCap; $page++) {
+  for ($page = 1; $page -le $MaxPages; $page++) {
+    if ($script:RunTimer.Elapsed.TotalSeconds -gt 73) {
+      Set-CaptureIncomplete '本次读取超时，请分批转发较长的记录。'
+      break
+    }
+    if ([WxNative]::GetForegroundWindow() -ne $RecWin.Hwnd) {
+      Set-CaptureIncomplete '聊天记录窗口已切换，本次未能完整读取。'
+      break
+    }
     if ($Depth -eq 1) {
-      $pct = [Math]::Min(82, 48 + ($page * 4))
-      Emit-Progress -Pct $pct -Label "正在翻页提取第 $page 页聊天记录…"
+      Emit-Progress -Pct ([Math]::Min(82, 48 + ($page * 4))) -Label "正在翻页提取第 $page 页聊天记录…"
     }
-    $pageLines = New-Object System.Collections.Generic.List[string]
-    if ($null -ne $listEl) {
-      $rawVis = Get-DirectListItems -ListEl $listEl
-      foreach ($rv in $rawVis) {
-        $rvText = ([string]$rv.Text).Trim()
-        if ([string]::IsNullOrWhiteSpace($rvText)) { continue }
-        foreach ($subLn in ($rvText -split "`n")) {
-          $st = $subLn.Trim()
-          if ($st.Length -gt 0 -and -not $script:NoiseSet.Contains($st)) {
-            $pageLines.Add($st) | Out-Null
-          }
-        }
-      }
+    $overlap = Get-RecordOverlap $prev $view
+    if ($prev -and -not $overlap) {
+      Set-CaptureIncomplete '翻页时无法核对前后两页的衔接，请将聊天记录分批转发。'
+      break
     }
-    if ($pageLines.Count -eq 0) {
-      $pageLines = Extract-ElementLines -RootElement $scrollContainer -MaxNodes 1800 -MaxDepth 16
+    $start = $allRows.Count - $overlap
+    for ($i = $overlap; $i -lt $view.Rows.Count; $i++) {
+      $allRows.Add(([string]$view.Rows[$i].Text).Trim())
     }
-    $addedThisPage = 0
-    $pageJoined = ($pageLines -join "`n")
-    $pageNormJoined = (($pageLines | ForEach-Object { Normalize-WeChatLineForOverlap $_ }) -join "`n")
-    if ($page -eq 1 -or $prevPageLines.Count -eq 0) {
-      foreach ($ln in $pageLines) {
-        $allLines.Add($ln) | Out-Null
-        [void]$seenOrder.Add($ln)
-        $addedThisPage++
-      }
-    } elseif ($pageNormJoined -cne $prevPageJoined -and $pageLines.Count -gt 0) {
-      $maxOverlap = [Math]::Min($prevPageLines.Count, $pageLines.Count)
-      $overlap = 0
-      for ($ov = $maxOverlap; $ov -ge 1; $ov--) {
-        $allMatch = $true
-        $baseIdx = $prevPageLines.Count - $ov
-        for ($k = 0; $k -lt $ov; $k++) {
-          if ((Normalize-WeChatLineForOverlap $prevPageLines[$baseIdx + $k]) -cne (Normalize-WeChatLineForOverlap $pageLines[$k])) {
-            $allMatch = $false
-            break
-          }
-        }
-        if ($allMatch) { $overlap = $ov; break }
-      }
-      if ($overlap -gt 0) {
-        for ($k = $overlap; $k -lt $pageLines.Count; $k++) {
-          $ln = $pageLines[$k]
-          $allLines.Add($ln) | Out-Null
-          [void]$seenOrder.Add($ln)
-          $addedThisPage++
-        }
-      } else {
-        foreach ($ln in $pageLines) {
-          $isMediaLine = ($ln -match '^(?:\[(?:图片|视频|语音|动画表情)\]|(?:图片|视频|语音|动画表情)(?:\s|$))')
-          if ($isMediaLine -or $seenOrder.Add($ln)) {
-            $allLines.Add($ln) | Out-Null
-            $addedThisPage++
-          }
-        }
-      }
-    }
-    $prevPageLines = $pageLines
-    $prevPageJoined = $pageNormJoined
-    $hasDirectImage = ($pageJoined -match '\[(?:图片|视频|链接|位置|小程序)\]') -or
-                      ($pageJoined -match '(?m)^(?:图片|视频|链接|位置|小程序)(?:\s|$)')
-    $isOnlyNestedRef = ($Depth -eq 1) -and ($pageJoined -match '聊天记录') -and (-not ($pageJoined -match '(?m)^(?:图片|视频)(?:\s|$)'))
-    if ($CaptureScreenshots -and ($hasDirectImage -or $pageLines.Count -eq 0) -and -not $isOnlyNestedRef -and $script:TotalShotCount -lt $MaxScreenshots -and ($addedThisPage -gt 0 -or $page -eq 1)) {
+    $pageJoined = $view.Lines -join "`n"
+    $hasImage = $pageJoined -match '(?m)\[(?:图片|视频|链接|位置|小程序)\]|^(?:图片|视频|链接|位置|小程序)(?:\s|$)'
+    if ($CaptureScreenshots -and $hasImage -and $script:TotalShotCount -lt $MaxScreenshots -and $overlap -lt $view.Rows.Count) {
       $script:TotalShotCount++
       Emit-Progress -Pct ([Math]::Min(86, 52 + $script:TotalShotCount * 5)) -Label "正在截取第 $($script:TotalShotCount) 张内嵌图片画面…"
-      [WxNative]::ForceForeground($RecWin.Hwnd)
-      Start-Sleep -Milliseconds 160
       [void](Save-WindowScreenshot -Hwnd $RecWin.Hwnd -FileName "wechat-record-$shotPrefix-d$Depth-p$($script:TotalShotCount).png")
     }
-
-    # 自动触发本地尚未落盘的「未下载」文件/视频卡片下载（优先复用已有原件，受单次时长上限保护）
-    if ($null -ne $listEl -and $pageJoined -match '未下载|(?:^|\s)视频\s+(?:未)?下载|\[视频\].*下载') {
+    if ($pageJoined -match '未下载|(?:^|\s)视频\s+(?:未)?下载|\[视频\].*下载') {
       Try-DownloadMissingFileCards -HostWin $RecWin -ListEl $listEl -WinRect $wr
     }
-
-    # 通过微信官方右键「复制」合规提取已下载视频、未落盘附件与独立图片原图（操作前后自动备份恢复剪贴板）
-    if ($null -ne $listEl) {
+    if ($hasImage -or $pageJoined -match '(?m)\[文件\]|^文件|[.][a-zA-Z0-9]{2,5}(?:\s|$)') {
       Try-CopyVisibleMediaCards -HostWin $RecWin -ListEl $listEl -WinRect $wr
     }
 
-    # 自动展开可见的二级嵌套“聊天记录”子卡片（例如转发里套着的客户原聊天记录与截图）
-    if ($Depth -lt $MaxNestedDepth -and $script:NestedOpenedCount -lt $MaxNestedCards -and $null -ne $listEl) {
-      $visItems = Get-DirectListItems -ListEl $listEl
-      foreach ($vi in $visItems) {
-        if ($script:NestedOpenedCount -ge $MaxNestedCards) { break }
-        $vt = [string]$vi.Text
-        if ($vt -notmatch '聊天记录|Chat History') { continue }
-        $normKey = ([regex]::Replace($vt, '\s+', ' ')).Trim()
-        if ($normKey.Length -lt 4 -or -not $script:VisitedNestedKeys.Add($normKey)) { continue }
-        $vr = $vi.Rect
-        if ($vr.Top -lt ($wr.Top + 56) -or $vr.Bottom -gt ($wr.Bottom - 16) -or $vr.Height -lt 36) {
-          # 若卡片仅露出半截，撤销已访问标记，滚到下一页完整露出时再点
-          [void]$script:VisitedNestedKeys.Remove($normKey)
-          continue
-        }
-        $beforeSub = New-Object 'System.Collections.Generic.HashSet[long]'
-        foreach ($w in (Get-WeChatTopWindows)) { [void]$beforeSub.Add($w.HwndInt) }
-        $subWin = $null
-        $cx = [int]($vr.Left + [Math]::Min(180, [Math]::Max(86, $vr.Width * 0.36)))
-        $cy = [int]($vr.Top + $vr.Height * 0.5)
-        [WxNative]::ForceForeground($RecWin.Hwnd)
-        [WxNative]::ClickAt($cx, $cy, $false)
-        for ($sw = 0; $sw -lt 6; $sw++) {
-          Start-Sleep -Milliseconds 200
-          $subWin = Get-WeChatTopWindows | Where-Object { -not $beforeSub.Contains($_.HwndInt) } | Select-Object -First 1
-          if ($null -ne $subWin) { break }
-        }
-        if ($null -ne $subWin) {
-          $script:NestedOpenedCount++
-          Emit-Progress -Pct ([Math]::Min(88, 60 + $script:NestedOpenedCount * 7)) -Label "正在展开嵌套记录：$($subWin.Title)…"
-          try {
-            $subText = Capture-RecordWindowAllPages -RecWin $subWin -Depth ($Depth + 1)
-            if ($subText.Length -gt 0) {
-              $headerLine = "【嵌套记录：$($subWin.Title)】"
-              if ($seenOrder.Add("$headerLine::$($script:NestedOpenedCount)")) {
-                $allLines.Add($headerLine) | Out-Null
-                $allLines.Add($subText) | Out-Null
-                $allLines.Add("【/嵌套记录】") | Out-Null
-              }
-            }
-          } finally {
-            Close-WeChatPopupWindow -Win $subWin
-            [WxNative]::ForceForeground($RecWin.Hwnd)
-            Start-Sleep -Milliseconds 220
-          }
-        }
-      }
+    # 跨页保留嵌套卡片的位置，半截卡片等后续页面；不得把同名的两张卡片合并。
+    $bounds = $listEl.Current.BoundingRectangle
+    for ($i = 0; $i -lt $view.Rows.Count; $i++) {
+      $row = $view.Rows[$i]
+      if (-not (Test-MergedTransferCard $row.Text)) { continue }
+      $index = $start + $i
+      if ($nested[$index]) { continue }
+      $nested[$index] = ''
+      if ($row.Rect.Top -lt ($bounds.Top - 4) -or $row.Rect.Bottom -gt ($bounds.Bottom + 4) -or $row.Rect.Height -lt 36) { continue }
+      $nested[$index] = Read-NestedRecord $RecWin $row $Depth
+      if ($result.incomplete) { break }
     }
+    if ($result.incomplete) { break }
+    if ((Get-RecordScrollPosition $sp) -ge 99.99) { $reachedEnd = $true; break }
 
-    if ($addedThisPage -eq 0 -and $page -gt 1) {
-      $stagnant++
-      if ($stagnant -ge 2) { break }
-    } else {
-      $stagnant = 0
+    # 没有 ScrollPattern 时，必须连续两次停在同一位置且最后一条没有被裁切。
+    $nextView = $null
+    for ($tryScroll = 0; $tryScroll -lt 2; $tryScroll++) {
+      if (-not (Move-RecordViewport $RecWin $listEl $sp)) { break }
+      $nextView = Get-RecordPage $listEl
+      if (-not $nextView -or $nextView.Signature -cne $view.Signature) { break }
+      if ($tryScroll -eq 1 -and (Get-RecordScrollPosition $sp) -lt 0 -and $view.Bottom -le 8) { $reachedEnd = $true }
     }
-    if ($page -eq $pageCap) { break }
-
-    # 先尝试 ScrollPattern；微信 4.2 Qt 列表若汇报百分比无变化则直接用真鼠标滚轮下滑
-    $scrolledByUia = $false
-    if ($hasScroll -and $sp.Current.VerticallyScrollable) {
-      try {
-        $beforePct = $sp.Current.VerticalScrollPercent
-        if ($beforePct -ge 0 -and $beforePct -lt 99.0) {
-          $sp.ScrollVertical([System.Windows.Automation.ScrollAmount]::LargeIncrement)
-          Start-Sleep -Milliseconds 300
-          $afterPct = $sp.Current.VerticalScrollPercent
-          if ([Math]::Abs($afterPct - $beforePct) -ge 0.5) {
-            $scrolledByUia = $true
-          }
-        }
-      } catch {}
-    }
-    if (-not $scrolledByUia) {
-      [WxNative]::ForceForeground($RecWin.Hwnd)
-      $wheelSteps = if ($stagnant -eq 1) { 8 } else { 5 }
-      [WxNative]::WheelScrollAt($scrollX, $scrollY, -120, $wheelSteps)
-      Start-Sleep -Milliseconds 420
-    }
+    if ($reachedEnd -or -not $nextView -or $nextView.Signature -ceq $view.Signature) { break }
+    $prev = $view
+    $view = $nextView
   }
-  return ($allLines -join "`n").Trim()
+  if (-not $reachedEnd -and -not $result.incomplete) {
+    Set-CaptureIncomplete '未能确认已读到最后一条记录，请稍后重试或分批转发。'
+  }
+  foreach ($index in $nested.Keys) {
+    if (-not $nested[$index]) { Set-CaptureIncomplete '部分嵌套卡片未能完整展开，请单独转发内层记录。'; break }
+    $allRows[$index] += "`n" + $nested[$index]
+  }
+  if ($result.incomplete) { return '' }
+  return ($allRows -join "`n").Trim()
 }
 
 if ([WxNative]::IsDesktopLocked()) {
@@ -2069,117 +2189,123 @@ try {
     exit 0
   }
 
+function Invoke-WeChatVisualFallback {
+  $visualScript = Join-Path $PSScriptRoot 'capture-wechat-visual.py'
+  if (-not (Test-Path -LiteralPath $visualScript)) { return $null }
+  $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+  if ($null -eq $pyCmd) { $pyCmd = Get-Command python3 -ErrorAction SilentlyContinue }
+  if ($null -eq $pyCmd) { return $null }
+
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $pyCmd.Source
+  $argList = New-Object System.Collections.Generic.List[string]
+  $argList.Add('-X')
+  $argList.Add('utf8')
+  $argList.Add('"' + $visualScript.Replace('"', '\"') + '"')
+  $argList.Add('--selection')
+  $argList.Add($Selection)
+  $argList.Add('--recent-count')
+  $argList.Add([string]$RecentCount)
+  $argList.Add('--max-pages')
+  $argList.Add([string]$MaxPages)
+  $argList.Add('--max-screenshots')
+  $argList.Add([string]$MaxScreenshots)
+  $argList.Add('--max-nested-depth')
+  $argList.Add([string]$MaxNestedDepth)
+  $argList.Add('--max-nested-cards')
+  $argList.Add([string]$MaxNestedCards)
+  if (-not [string]::IsNullOrWhiteSpace($InboxDir)) {
+    $argList.Add('--inbox-dir')
+    $argList.Add('"' + $InboxDir.Replace('"', '\"') + '"')
+  }
+  if ($CaptureScreenshots) { $argList.Add('--capture-screenshots') }
+  if ($KeepRecordWindowOpen) { $argList.Add('--keep-record-window-open') }
+  $psi.Arguments = ($argList -join ' ')
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+  $psi.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+  if (-not [string]::IsNullOrWhiteSpace($TargetKeyword)) {
+    $psi.EnvironmentVariables['CANTOR_WECHAT_TARGET_KEYWORD'] = $TargetKeyword
+  }
+
+  $proc = New-Object System.Diagnostics.Process
+  $proc.StartInfo = $psi
+  try {
+    if (-not $proc.Start()) { return $null }
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    $lastJson = $null
+    while ($null -ne ($line = $proc.StandardOutput.ReadLine())) {
+      $trim = $line.Trim()
+      if ($trim.StartsWith('@@PROGRESS@@ ')) {
+        Write-Output $trim
+      } elseif ($trim.StartsWith('{') -and $trim.EndsWith('}')) {
+        $lastJson = $trim
+      }
+    }
+    $proc.WaitForExit(15000) | Out-Null
+    if ($proc.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($lastJson)) {
+      return $lastJson
+    }
+    return $null
+  } catch {
+    return $null
+  } finally {
+    try {
+      if (-not $proc.HasExited) { $proc.Kill() }
+    } catch {}
+    $proc.Dispose()
+  }
+}
+
   Emit-Progress -Pct 24 -Label '正在定位「文件传输助手」…'
   $switched = Select-FileTransferChat -MainWin $mainWin
   if (-not $switched) {
-    $result.warning = '已唤起电脑微信，但未能自动切换到「文件传输助手」。'
+    if ($result.uiUnavailable) {
+      $visualJson = Invoke-WeChatVisualFallback
+      if ($null -ne $visualJson) {
+        Write-Output $visualJson
+        exit 0
+      }
+    }
+    $result.warning = if ($result.uiUnavailable) {
+      '电脑微信只提供了空的窗口，暂时无法定位文件传输助手。请恢复微信主窗口并等消息载入后再试。'
+    } else {
+      '未能确认文件传输助手的消息列表。请在电脑微信打开文件传输助手后再试。'
+    }
     $result | ConvertTo-Json -Depth 4 -Compress
     exit 0
   }
 
   Emit-Progress -Pct 35 -Label '正在读取「文件传输助手」最新消息…'
   $msgList = Find-MessageListControl -RootWindow $mainWin.Element -MinLeftRatio 0.25
-  if ($null -eq $msgList) {
-    $fallbackLines = Extract-ElementLines -RootElement $mainWin.Element -MinLeft ($mainWin.Rect.Left + $mainWin.Rect.Width * 0.28)
-    $fbText = ($fallbackLines -join "`n").Trim()
-    $result.sourceWindow = '文件传输助手'
-    $result.text = $fbText
-    $result.ok = ($fbText.Length -gt 0)
-    if ($result.ok) {
-      Collect-MatchingReceivedFiles -CapturedText $fbText
-      $result.warning = '未精准定位到消息列表控件，已提取右侧聊天区可见文字。'
+  if ($null -eq $msgList -or -not (Test-FileTransferChat $mainWin $msgList)) {
+    $result.warning = '无法确认文件传输助手的消息列表，未读取聊天区。请先在电脑微信打开文件传输助手再试。'
+    $result | ConvertTo-Json -Depth 4 -Compress
+    exit 0
+  }
+  if (-not (Move-TransferToBottom $mainWin $msgList) -or -not (Test-FileTransferChat $mainWin $msgList)) {
+    $result.warning = '未能确认文件传输助手已到消息底部。请在电脑微信滚到最后一条再试。'
+    $result | ConvertTo-Json -Depth 4 -Compress
+    exit 0
+  }
+  $items = @(Get-DirectListItems -ListEl $msgList)
+  $batchEntries = @(Select-TransferMessages $items $RecentCount $Selection $TargetKeyword)
+  if (-not $batchEntries.Count) {
+    $result.warning = if ($TargetKeyword.Trim()) {
+      '最近的可见消息中没有匹配项。请检查标题或关键词，或重新转发目标记录。'
+    } elseif ($Selection -eq 'record') {
+      '最近的可见消息中没有合并聊天记录。请在手机微信合并转发到文件传输助手，等电脑同步后再试。'
     } else {
-      $result.warning = '已切换到「文件传输助手」，但未读取到消息列表（请确认电脑微信已登录且无弹窗遮挡）。'
+      '文件传输助手没有可读取的消息。请先从手机微信转发，等电脑同步后再试。'
     }
-    $result.files = @(Get-PrioritizedCapturedFiles -Limit 10)
     $result | ConvertTo-Json -Depth 4 -Compress
     exit 0
   }
-
-  $msp = $null
-  $needWheelBottom = $false
-  if ($msgList.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern, [ref]$msp) -and $msp.Current.VerticallyScrollable) {
-    try {
-      $msp.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll, 100.0)
-      Start-Sleep -Milliseconds 260
-      $afterPct = $msp.Current.VerticalScrollPercent
-      if ($afterPct -ge 0 -and $afterPct -lt 99.0) { $needWheelBottom = $true }
-    } catch {
-      $needWheelBottom = $true
-    }
-  }
-  if ($needWheelBottom) {
-    try {
-      $mlrScroll = $msgList.Current.BoundingRectangle
-      if (-not $mlrScroll.IsEmpty -and $mlrScroll.Width -gt 80 -and $mlrScroll.Height -gt 80) {
-        $sx = [int]($mlrScroll.Left + $mlrScroll.Width * 0.52)
-        $sy = [int]($mlrScroll.Top + $mlrScroll.Height * 0.6)
-        [WxNative]::ForceForeground($mainWin.Hwnd)
-        for ($ws = 0; $ws -lt 2; $ws++) {
-          [WxNative]::WheelScrollAt($sx, $sy, -120, 12)
-          Start-Sleep -Milliseconds 240
-          try {
-            if ($msp.Current.VerticalScrollPercent -ge 99.0) { break }
-          } catch {}
-        }
-      }
-    } catch {}
-  }
-
-  $items = Get-DirectListItems -ListEl $msgList
-  $timeSepRe = '^(?:\d{1,2}:\d{2}|昨天\s*\d{1,2}:\d{2}|前天\s*\d{1,2}:\d{2}|星期[一二三四五六日天]\s*\d{1,2}:\d{2}|(?:\d{4}年)?\d{1,2}月\d{1,2}日.*)$'
-  $mergedRe = '聊天记录|Chat History|\[聊天记录\]'
-  $mediaOrCardRe = '(?i)(?:^|\s)视频\s*(?:(?:未)?下载|播放)?\s*\d{1,2}:\d{2}(?:\s|$)|(?m)^(?:\[(?:视频|图片|文件|语音|链接|小程序|视频号|音乐|位置)\]|(?:视频|图片|文件|语音|链接|小程序|视频号))(?:\s|$)|[^\r\n\[\]<>:"/\\|?*]{1,120}\.(?:pptx?|docx?|xlsx?|pdf|zip|rar|7z|tar|gz|csv|txt|md|json|xml|html?|mp4|mov|mkv|avi|webm|m4v|mp3|m4a|wav|aac|flac|ogg|jpe?g|png|webp|gif)(?:\s|$)'
-  $nonTimeEntries = New-Object System.Collections.Generic.List[object]
-  $groupId = 0
-  foreach ($it in $items) {
-    $t = ([string]$it.Text).Trim()
-    if ([string]::IsNullOrWhiteSpace($t)) { continue }
-    if ($t -match $timeSepRe) {
-      $groupId++
-      continue
-    }
-    $isMerged = ($t -match $mergedRe)
-    $isMedia = (-not $isMerged) -and ($t -match $mediaOrCardRe)
-    $nonTimeEntries.Add([pscustomobject]@{
-      Item = $it
-      Text = $t
-      GroupId = $groupId
-      IsMerged = $isMerged
-      IsMedia = $isMedia
-    }) | Out-Null
-  }
-
-  if ($nonTimeEntries.Count -eq 0) {
-    $result.sourceWindow = '文件传输助手'
-    $result.warning = '「文件传输助手」当前可见区域暂无消息，请先在手机微信把需求转发到「文件传输助手」。'
-    $result | ConvertTo-Json -Depth 4 -Compress
-    exit 0
-  }
-
-  # 以最新一条消息为准：仅当最新一条本身是合并转发记录，或紧跟在同一时间段合并记录后的简短纯文字备注（≤80字）时才展开合并记录；
-  # 避免新发单条视频/图片/文件或跨时间段新消息被更早的旧合并聊天记录抢占。
-  $recordCard = $null
-  $trailingNotes = New-Object System.Collections.Generic.List[string]
-  $lastEntry = $nonTimeEntries[$nonTimeEntries.Count - 1]
-  if ($lastEntry.IsMerged) {
-    $recordCard = $lastEntry.Item
-  } elseif ((-not $lastEntry.IsMedia) -and $lastEntry.Text.Length -le 80) {
-    $minLookback = [Math]::Max(0, $nonTimeEntries.Count - 3)
-    for ($i = $nonTimeEntries.Count - 2; $i -ge $minLookback; $i--) {
-      $cand = $nonTimeEntries[$i]
-      if ($cand.GroupId -ne $lastEntry.GroupId) { break }
-      if ($cand.IsMedia) { break }
-      if ($cand.IsMerged) {
-        $recordCard = $cand.Item
-        for ($j = $i + 1; $j -lt $nonTimeEntries.Count; $j++) {
-          $trailingNotes.Add($nonTimeEntries[$j].Text) | Out-Null
-        }
-        break
-      }
-      if ($cand.Text.Length -gt 80) { break }
-    }
-  }
+  if ($TargetKeyword.Trim()) { $result.targetMatched = $true }
+  $recordCard = if ($batchEntries[-1].IsMerged) { $batchEntries[-1].Item } else { $null }
 
   if ($null -ne $recordCard) {
     Emit-Progress -Pct 44 -Label '检测到合并转发聊天记录，正在展开…'
@@ -2195,12 +2321,17 @@ try {
     )
 
     foreach ($pt in $clickPoints) {
+      if ($pt[0] -lt $mlr.Left -or $pt[0] -gt $mlr.Right -or $pt[1] -lt $mlr.Top -or $pt[1] -gt $mlr.Bottom) { continue }
+      if (-not (Test-FileTransferChat $mainWin $msgList)) { break }
+      $currentRows = @(Get-DirectListItems -ListEl $msgList)
+      if (-not ($currentRows | Where-Object { Test-SelectedTransferRow $_ $batchEntries })) { break }
       [WxNative]::ForceForeground($mainWin.Hwnd)
+      if ([WxNative]::GetForegroundWindow() -ne $mainWin.Hwnd) { break }
       [WxNative]::ClickAt($pt[0], $pt[1], $false)
       for ($wait = 0; $wait -lt 7; $wait++) {
         Start-Sleep -Milliseconds 220
         $afterWins = Get-WeChatTopWindows
-        $openedRecordWin = $afterWins | Where-Object { -not $beforeHwnds.Contains($_.HwndInt) } | Select-Object -First 1
+        $openedRecordWin = $afterWins | Where-Object { Test-RecordPopup $_ $mainWin $beforeHwnds $recordCard.Text } | Select-Object -First 1
         if ($null -ne $openedRecordWin) { break }
       }
       if ($null -ne $openedRecordWin) { break }
@@ -2215,15 +2346,8 @@ try {
         $result.text = $recText
         $result.ok = $true
       } else {
-        $result.text = $recordCard.Text
-        $result.ok = ($capturedFiles.Count -gt 0 -or $recordCard.Text.Length -gt 0)
-        $result.warning = '已打开合并转发记录窗口，但仅读取到摘要（已附上可视区截图）。'
+        Set-CaptureIncomplete '目标记录没有可读取的正文。请等聊天记录加载完成后重试。'
       }
-      if ($trailingNotes.Count -gt 0) {
-        $noteBlock = "[补充说明]`n" + ($trailingNotes -join "`n")
-        $result.text = if ($result.text) { "$($result.text)`n`n$noteBlock" } else { $noteBlock }
-      }
-      Collect-MatchingReceivedFiles -CapturedText "$($recordCard.Text)`n$recText"
       if ($script:SkippedLargeFiles.Count -gt 0) {
         $largeHint = "以下附件超过单文件 45 MB 上限，已跳过自动下载：$($script:SkippedLargeFiles -join '、')。"
         $result.warning = if ($result.warning) { "$($result.warning) $largeHint" } else { $largeHint }
@@ -2237,24 +2361,9 @@ try {
         $result.warning = if ($result.warning) { "$($result.warning) $hint" } else { $hint }
       }
     } else {
-      $result.sourceWindow = '文件传输助手（卡片摘要）'
-      $result.text = $recordCard.Text
-      $result.ok = $true
-      $result.warning = '检测到合并转发聊天记录卡片，但点击未能弹出独立窗口，已先抓回卡片摘要。'
-      Collect-MatchingReceivedFiles -CapturedText $recordCard.Text
+      Set-CaptureIncomplete '未打开所选合并记录，未使用卡片摘要。请关闭已有聊天记录窗口并让目标卡片完整可见后重试。'
     }
   } else {
-    $batchEntries = New-Object System.Collections.Generic.List[object]
-    $minIdx = [Math]::Max(0, $nonTimeEntries.Count - $RecentCount)
-    for ($i = $nonTimeEntries.Count - 1; $i -ge $minIdx; $i--) {
-      $e = $nonTimeEntries[$i]
-      if ($e.GroupId -ne $lastEntry.GroupId) { break }
-      if ($e.IsMerged) { break }
-      $batchEntries.Insert(0, $e)
-    }
-    if ($batchEntries.Count -eq 0) {
-      $batchEntries.Add($lastEntry) | Out-Null
-    }
     $chunks = New-Object System.Collections.Generic.List[string]
     foreach ($be in $batchEntries) {
       $chunks.Add($be.Text) | Out-Null
@@ -2267,7 +2376,14 @@ try {
                         ($joined -match '(?m)^(?:图片|视频|链接|小程序)(?:\s+\d{4}年|\s*\d{1,2}:\d{2}|\s+(?:未)?下载|\s*$)')
     if ($CaptureScreenshots -and $hasTransferMedia) {
       $shotTs = (Get-Date).ToString('HHmmss')
-      [void](Save-WindowScreenshot -Hwnd $mainWin.Hwnd -FileName "wechat-transfer-$shotTs.png")
+      $mlr = $msgList.Current.BoundingRectangle
+      $clip = [pscustomobject]@{
+        Top = [Math]::Max($mlr.Top, $batchEntries[0].Item.Rect.Top)
+        Bottom = [Math]::Min($mlr.Bottom, $batchEntries[-1].Item.Rect.Bottom)
+        Left = $mlr.Left
+        Right = $mlr.Right
+      }
+      [void](Save-WindowScreenshot -Hwnd $mainWin.Hwnd -FileName "wechat-transfer-$shotTs.png" -ClipRect $clip)
     }
     $mainRect = [WxNative]::GetPhysicalWindowRect($mainWin.Hwnd)
     $listClipRect = $mainRect
@@ -2282,12 +2398,10 @@ try {
         }
       }
     } catch {}
-    $batchMinTop = $batchEntries[0].Item.Rect.Top - 8.0
     if ($joined -match '未下载|(?:^|\s)视频\s*(?:未)?下载|\[视频\].*下载') {
-      Try-DownloadMissingFileCards -HostWin $mainWin -ListEl $msgList -WinRect $listClipRect -MinItemTop $batchMinTop -RightAligned
+      Try-DownloadMissingFileCards -HostWin $mainWin -ListEl $msgList -WinRect $listClipRect -SelectedRows $batchEntries -RightAligned
     }
-    Try-CopyVisibleMediaCards -HostWin $mainWin -ListEl $msgList -WinRect $listClipRect -MinItemTop $batchMinTop -RightAligned
-    Collect-MatchingReceivedFiles -CapturedText $joined
+    Try-CopyVisibleMediaCards -HostWin $mainWin -ListEl $msgList -WinRect $listClipRect -SelectedRows $batchEntries -RightAligned
     if ($script:SkippedLargeFiles.Count -gt 0) {
       $largeHint = "以下附件超过单文件 45 MB 上限，已跳过自动下载：$($script:SkippedLargeFiles -join '、')。"
       $result.warning = if ($result.warning) { "$($result.warning) $largeHint" } else { $largeHint }
@@ -2299,7 +2413,15 @@ try {
     }
   }
 
+  if ($result.text -match '(?m)^\s*(?:图片|\[图片\])(?:\s|$)' -and
+      -not @($capturedFiles | Where-Object { $_.kind -eq 'file' -and $_.name -match '\.(?:png|jpe?g|webp|bmp|gif|heic)$' }).Count) {
+    $result.warning = ($result.warning + ' 记录里有图片，未能提取到原图，请核对截图或单独转发原件。').Trim()
+  }
+  if ($capturedFiles.Count -gt 10) {
+    $result.warning = ($result.warning + " 附件上限为 10 件，另有 $($capturedFiles.Count - 10) 件未载入。").Trim()
+  }
   $result.files = @(Get-PrioritizedCapturedFiles -Limit 10)
+  if ($result.incomplete) { $result.ok = $false } elseif ($result.files.Count -gt 0) { $result.ok = $true }
 } finally {
   if ($null -ne $openedRecordWin -and -not $KeepRecordWindowOpen) {
     Close-WeChatPopupWindow -Win $openedRecordWin

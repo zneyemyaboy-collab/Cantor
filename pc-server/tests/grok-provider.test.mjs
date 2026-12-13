@@ -254,6 +254,11 @@ test("GrokProvider enforces auth gate, executes headless streaming turns, and su
     cwd: root,
     text: "测试中断 [SLOW]",
   });
+  const steer = { profileId: "authed", rawId: slowStart.thread.rawId, cwd: root,
+    steer: true, text: "引导", expectedTurnId: slowStart.turn.id };
+  await assert.rejects(provider.sendTurn(steer), { code: "thread_busy" });
+  await assert.rejects(provider.sendTurn({ ...steer, expectedTurnId: "old" }), { code: "turn_changed" });
+  assert.equal((await provider.getActivity("authed", slowStart.thread.rawId)).live, true);
   const intr = await provider.interrupt({ rawId: slowStart.thread.rawId });
   assert.equal(intr.ok, true);
   await new Promise((resolveWait, rejectWait) => {

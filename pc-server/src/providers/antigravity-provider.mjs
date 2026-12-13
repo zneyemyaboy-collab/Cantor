@@ -1266,7 +1266,7 @@ export class AntigravityProvider {
     permissionMode = "workspace",
     steer = false,
     expectedTurnId = "",
-    allowInterruptOnSteerFallback = true,
+    allowInterruptOnSteerFallback,
     autoCompact = null,
     autoRetryAuth401 = false,
   } = {}) {
@@ -1275,7 +1275,12 @@ export class AntigravityProvider {
     }
     const resolvedProfileId = profile.id;
     const existingActive = this.#activePrompts.get(sessionKey);
-    if (steer && expectedTurnId && existingActive?.turnId && existingActive.turnId !== expectedTurnId) {
+    // The prompt can finish while the hub prepares a steer. Never turn a
+    // stale local target into a new run, or attach to a desktop-only writer.
+    if (steer && !existingActive && allowInterruptOnSteerFallback === false && !String(expectedTurnId).startsWith("agy-turn-")) {
+      throw Object.assign(new Error("当前 Antigravity 任务不在本连接上，请排队等待"), { status: 409, code: "thread_busy" });
+    }
+    if (steer && (existingActive?.interrupted || (expectedTurnId && existingActive?.turnId !== expectedTurnId))) {
       throw Object.assign(new Error("任务已切换，请核对后再追加"), {
         status: 409,
         code: "turn_changed",
@@ -1340,7 +1345,7 @@ export class AntigravityProvider {
         };
       }
     }
-    if (steer && allowInterruptOnSteerFallback && this.#activePrompts.has(sessionKey)) {
+    if (steer && allowInterruptOnSteerFallback === true && this.#activePrompts.has(sessionKey)) {
       await this.interrupt({
         profileId: resolvedProfileId,
         rawId,

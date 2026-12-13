@@ -23,6 +23,7 @@ import { discoverGrokProfiles, readGrokPublicAccount } from "./profile-discovery
 
 export class GrokProvider {
   id = "grok";
+  supportsNativeSteer = false;
   label = "Grok";
   #env;
   #dataDir;
@@ -408,6 +409,8 @@ export class GrokProvider {
     reasoningEffort = "",
     permissionMode = "workspace",
     steer = false,
+    expectedTurnId = "",
+    allowInterruptOnSteerFallback = false,
   } = {}) {
     const profile = await this.#getProfile(profileId);
     this.#assertCanExecute(profile);
@@ -418,6 +421,12 @@ export class GrokProvider {
     }
 
     if (steer && this.#turns.hasActiveTurn(cleanId)) {
+      if (expectedTurnId && this.#turns.getActiveTurn(cleanId)?.turnId !== expectedTurnId) {
+        throw Object.assign(new Error("任务已切换，请核对后再追加"), { status: 409, code: "turn_changed" });
+      }
+      if (!allowInterruptOnSteerFallback) {
+        throw Object.assign(new Error("当前 Grok 任务只能排队追加"), { status: 409, code: "thread_busy" });
+      }
       await this.#turns.interrupt(cleanId);
       const waitDeadline = Date.now() + 5_000;
       while (this.#turns.hasActiveTurn(cleanId) && Date.now() < waitDeadline) {

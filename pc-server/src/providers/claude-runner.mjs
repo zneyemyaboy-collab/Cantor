@@ -379,6 +379,19 @@ function buildClaudePromptContent(text, images = []) {
   return blocks;
 }
 
+function userInputFrame(uuid, text, images) {
+  return JSON.stringify({
+    type: "user", uuid,
+    message: { role: "user", content: buildClaudePromptContent(text, images) },
+  }) + "\n";
+}
+
+function unconfirmedSteer() {
+  return Object.assign(new Error("无法确认 Claude 是否已收到引导，请先核对会话"), {
+    status: 504, code: "delivery_uncertain", uncertain: true,
+  });
+}
+
 export function buildClaudeCliArgs({
   rawId,
   isNewSession = false,
@@ -395,6 +408,7 @@ export function buildClaudeCliArgs({
     "stream-json",
     "--verbose",
     "--include-partial-messages",
+    "--replay-user-messages",
   ];
   if (isNewSession) {
     args.push("--session-id", rawId);
@@ -496,12 +510,51 @@ export class ClaudeTurnManager extends EventEmitter {
     return this.#activeRuns.has(rawId);
   }
 
-  getActiveTurn(rawId) {
-    return this.#activeRuns.get(rawId) || null;
+  getActiveTurn(rawId, profileId) {
+    const run = this.#activeRuns.get(rawId);
+    return run && (!profileId || run.profileId === profileId) ? run : null;
   }
 
-  respondToControlRequest(rawId, request, input = {}) {
+  async steerTurn({ rawId, profileId, expectedTurnId, text, images }) {
     const run = this.#activeRuns.get(rawId);
+    if ((run && (run.profileId !== profileId || run.interrupted || run.resultSeen))
+        || (expectedTurnId && run?.turnId !== expectedTurnId && (run || String(expectedTurnId).startsWith("claude-turn-")))) {
+      throw Object.assign(new Error("任务已切换，请核对后再追加"), { status: 409, code: "turn_changed" });
+    }
+    const input = run?.proc?.stdin;
+    if (this.#closed || !input?.writable || input.destroyed || input.writableEnded) {
+      throw Object.assign(new Error("当前 Claude 任务无法实时追加，请排队等待"), { status: 409, code: "thread_busy" });
+    }
+
+    const id = randomUUID();
+    const frame = userInputFrame(id, text, images);
+    // A successful pipe write is not a receipt. Match the CLI's input replay
+    // or a reply that explicitly references this message. Never resubmit a
+    // write with unknown delivery, even when the child exits mid-request.
+    await new Promise((resolveAck, reject) => {
+      const finish = (received) => {
+        if (!run.receipts.delete(id)) return;
+        clearTimeout(timer);
+        if (!received) return reject(unconfirmedSteer());
+        run.userText = String(text || "");
+        resolveAck();
+      };
+      const timer = setTimeout(() => finish(false), 12_000);
+      timer.unref?.();
+      run.receipts.set(id, finish);
+      run.hasSteered = true;
+      run.unanswered.add(id);
+      try {
+        input.write(frame, error => { if (error) finish(false); });
+      } catch {
+        finish(false);
+      }
+    });
+    return { steered: true, turn: { id: run.turnId, status: "inProgress", startedAt: run.startedAt } };
+  }
+
+  respondToControlRequest(rawId, request, input = {}, profileId) {
+    const run = this.getActiveTurn(rawId, profileId);
     if (!run || !run.proc?.stdin?.writable) {
       throw Object.assign(new Error("Claude 会话进程未处于等待输入状态"), { status: 409 });
     }
@@ -595,7 +648,10 @@ export class ClaudeTurnManager extends EventEmitter {
     const proc = this.#spawnImpl(prepared.command, prepared.args, prepared.options);
     proc.stdin?.on("error", () => {});
 
+    const initialId = randomUUID();
     const run = {
+      unanswered: new Set([initialId]),
+      receipts: new Map(),
       profileId,
       rawId,
       turnId,
@@ -647,6 +703,11 @@ export class ClaudeTurnManager extends EventEmitter {
       } catch {}
     };
 
+    const clearPending = () => {
+      clearTimeout(run.drainTimer);
+      for (const finish of run.receipts.values()) finish(false);
+    };
+
     const handleLine = (line) => {
       let msg;
       try {
@@ -654,7 +715,24 @@ export class ClaudeTurnManager extends EventEmitter {
       } catch {
         return;
       }
-      if (!msg || typeof msg !== "object") return;
+      if (!msg || typeof msg !== "object" || run.resultSeen) return;
+
+      // Child-tool results and unrelated sessions must neither acknowledge
+      // input nor consume a pending reply from the parent stream.
+      const rootReply = !msg.parent_tool_use_id && (!msg.session_id || msg.session_id === rawId);
+      if (msg.type === "result" && !rootReply) return;
+      if (rootReply && msg.type === "user" && msg.message?.role === "user") {
+        run.receipts.get(msg.uuid)?.(true);
+      }
+      const answered = msg.type !== "result" ? [] :
+        Array.isArray(msg.user_message_uuids) && msg.user_message_uuids.length
+          ? msg.user_message_uuids : (msg.user_message_uuid ? [msg.user_message_uuid] : []);
+      for (const id of answered) run.receipts.get(id)?.(true);
+      if (run.drainTimer && (msg.type === "assistant" || msg.type === "control_request"
+        || (msg.type === "stream_event" && msg.event?.type !== "ping"))) {
+        clearTimeout(run.drainTimer);
+        run.drainTimer = null;
+      }
 
       if (msg.type === "system" && msg.subtype === "init") {
         if (msg.model) run.model = String(msg.model);
@@ -758,13 +836,37 @@ export class ClaudeTurnManager extends EventEmitter {
       }
 
       if (msg.type === "result") {
+        // One response may cover several user messages, or the CLI may
+        // answer the follow-up separately. Keep the same turn and stdin
+        // alive until every submitted input has a result.
+        if (answered.length) {
+          for (const id of answered) run.unanswered.delete(id);
+        } else {
+          // Older CLIs may omit both UUID fields. Never infer acceptance
+          // from a result without its ID.
+          run.unanswered.delete(run.unanswered.values().next().value);
+        }
+        if (msg.is_error || msg.subtype === "error") {
+          run.resultError ??= { message: msg.error || msg.result || "Claude 执行失败" };
+        }
+        if (run.unanswered.size && !run.interrupted) {
+          run.lastText = "";
+          run.activeBlocks.clear();
+          // A hook may swallow a follow-up without a result. Drain on EOF
+          // only when no new reply has started, never during active output.
+          clearTimeout(run.drainTimer);
+          run.drainTimer = setTimeout(closeStdinSafely, 30_000);
+          run.drainTimer.unref?.();
+          return;
+        }
+        clearPending();
         run.resultSeen = true;
         if (typeof msg.result === "string" && msg.result) {
           run.lastText = msg.result;
         }
         const status = run.interrupted
           ? "interrupted"
-          : (msg.is_error || msg.subtype === "error" ? "failed" : "completed");
+          : (run.resultError ? "failed" : "completed");
         closeStdinSafely();
         if (this.#activeRuns.get(rawId) === run) {
           this.#activeRuns.delete(rawId);
@@ -775,7 +877,7 @@ export class ClaudeTurnManager extends EventEmitter {
           turnId,
           status,
           lastAgentMessage: run.lastText,
-          error: status === "failed" ? { message: msg.error || msg.result || "Claude 执行失败" } : null,
+          error: status === "failed" ? run.resultError : null,
           durationMs: msg.duration_ms || null,
           result: msg,
         });
@@ -801,6 +903,7 @@ export class ClaudeTurnManager extends EventEmitter {
     });
 
     proc.on("error", (error) => {
+      clearPending();
       if (this.#activeRuns.get(rawId) === run) {
         this.#activeRuns.delete(rawId);
       }
@@ -821,18 +924,20 @@ export class ClaudeTurnManager extends EventEmitter {
       run.resolveDone({ status: "failed", error });
     });
 
-    proc.on("exit", (code, signal) => {
+    proc.on("close", (code, signal) => {
       if (run.killTimer) clearTimeout(run.killTimer);
       if (run.sigkillTimer) clearTimeout(run.sigkillTimer);
       if (run.buffer.trim()) handleLine(run.buffer.trim());
+      clearPending();
       if (this.#activeRuns.get(rawId) === run) {
         this.#activeRuns.delete(rawId);
       }
       if (!run.resultSeen) {
         const stderrText = run.stderrTail.join("").trim().slice(-300);
-        const status = run.interrupted || signal === "SIGINT" ? "interrupted" : (code === 0 ? "completed" : "failed");
+        const incomplete = run.unanswered.size > 0 && run.hasSteered;
+        const status = run.interrupted || signal === "SIGINT" ? "interrupted" : (code === 0 && !incomplete ? "completed" : "failed");
         const error = status === "failed"
-          ? { message: stderrText || `claude 进程异常退出 (${code ?? signal})` }
+          ? { message: incomplete ? unconfirmedSteer().message : (stderrText || `claude 进程异常退出 (${code ?? signal})`) }
           : null;
         this.emit("turnCompleted", {
           profileId,
@@ -844,19 +949,13 @@ export class ClaudeTurnManager extends EventEmitter {
         });
         run.resolveDone({ status, lastAgentMessage: run.lastText, error });
       } else {
-        run.resolveDone({ status: run.interrupted ? "interrupted" : "completed", lastAgentMessage: run.lastText });
+        const status = run.interrupted ? "interrupted" : (run.resultError ? "failed" : "completed");
+        run.resolveDone({ status, lastAgentMessage: run.lastText, ...(status === "failed" ? { error: run.resultError } : {}) });
       }
     });
 
     // Send user input immediately over stream-json stdin, keeping stdin open for control_response.
-    const userPayload = {
-      type: "user",
-      message: {
-        role: "user",
-        content: buildClaudePromptContent(text, images),
-      },
-    };
-    proc.stdin.write(`${JSON.stringify(userPayload)}\n`);
+    proc.stdin.write(userInputFrame(initialId, text, images));
 
     return {
       turn: {
@@ -928,8 +1027,11 @@ export class ClaudeTurnManager extends EventEmitter {
     }
   }
 
-  async interrupt(rawId) {
-    const run = this.#activeRuns.get(rawId);
+  async interrupt(rawId, profileId, turnId) {
+    const run = this.getActiveTurn(rawId, profileId);
+    if (run && turnId && turnId !== run.turnId) {
+      throw Object.assign(new Error("任务已切换，请刷新后再停止"), { status: 409, code: "turn_changed" });
+    }
     if (!run) return { ok: true, alreadyIdle: true };
     run.interrupted = true;
     if (normalizePlatform(this.#platform) === "win32") {

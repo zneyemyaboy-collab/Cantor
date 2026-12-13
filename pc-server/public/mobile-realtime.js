@@ -232,6 +232,13 @@ export async function recoverWeChatCaptureResult({
       if (inbox && typeof inbox === "object") {
         lastInbox = inbox;
         const items = Array.isArray(inbox.items) ? inbox.items : [];
+        const receipt = inbox.captureResult;
+        if (captureRequestId && receipt?.captureRequestId === captureRequestId &&
+            receipt.pending !== true && typeof receipt.ok === "boolean") {
+          // A negative receipt is terminal as well. Never replace it with an
+          // earlier success from the same or another phone.
+          return { recovered: true, attempts: attempt, res: { ...receipt, config: inbox.config, items } };
+        }
         const top = captureRequestId
           ? items.find(item => item.captureRequestId === captureRequestId) : items[0];
         if (top && top.id) {

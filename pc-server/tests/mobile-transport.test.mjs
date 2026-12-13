@@ -87,3 +87,19 @@ test("only a committed image reference travels over the wire while the pending U
     assert.ok(preview.dataUrl);
   }
 });
+
+test("transient 502 retries only a read snapshot on the same route, bounded to two retries", async () => {
+  let n = 0;
+  const t = harness(() => ++n <= 2 ? new Response("Bad gateway", { status: 502 }) : ok({ thread: { id: "mine" } }));
+  assert.equal((await t.api.get("/api/thread?id=mine&trace=lazy")).thread.id, "mine");
+  assert.deepEqual(t.requests.map(r => r[0]), Array(3).fill("/i/line1/api/thread?id=mine&trace=lazy"));
+  for (const [path, code, status, attempts] of [
+    ["/api/threads", null, 502, 3], ["/api/thread/activity?id=a", null, 504, 3],
+    ["/api/threads", "provider_error", 502, 1], ["/api/threads", null, 401, 1],
+    ["/api/thread/file?id=a", null, 502, 1], ["/api/other", null, 503, 1],
+  ]) {
+    const other = harness(() => ok({ error: { code } }, status));
+    await assert.rejects(other.api.get(path), { status });
+    assert.equal(other.requests.length, attempts);
+  }
+});

@@ -16,6 +16,7 @@ export const QODER_MODELS = ["auto", "lite", "performance"].map((id) => ({
 
 export class QoderProvider {
   id = "qoder";
+  supportsNativeSteer = false;
   label = "Qoder";
   #env;
   #dataPath;

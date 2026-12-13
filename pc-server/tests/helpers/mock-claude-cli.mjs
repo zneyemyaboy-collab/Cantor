@@ -221,6 +221,45 @@ async function handleUserTurn(userMsg) {
   });
 }
 
+// Hold the first input until the follow-up arrives over this very pipe.
+// A second invocation cannot satisfy the pair. Exercise both stream-json
+// reply shapes and an ambiguous disconnect without using a live session.
+let pendingPair = null;
+function handleSteerInput(msg) {
+  const text = msg.message?.content;
+  if (!pendingPair && !(typeof text === "string" && text.startsWith("[STEER_PAIR:"))) return false;
+  if (!args.includes("--replay-user-messages") || !msg.uuid || pendingPair?.uuid === msg.uuid) process.exit(2);
+  writeJsonl(msg);
+  if (!pendingPair) {
+    pendingPair = msg;
+    send({ ...msg, isReplay: true, session_id: sessionId, parent_tool_use_id: null });
+    return true;
+  }
+  const mode = pendingPair.message.content;
+  const result = { type: "result", subtype: "success", session_id: sessionId, is_error: false };
+  if (mode === "[STEER_PAIR:lost]") {
+    send({ ...msg, isReplay: true, session_id: sessionId, parent_tool_use_id: "other" });
+    send({ ...msg, isReplay: true, session_id: "unrelated-session" });
+    send({ ...result, parent_tool_use_id: "other", user_message_uuid: msg.uuid });
+    send({ ...result, session_id: "unrelated-session", user_message_uuid: msg.uuid });
+    send({ ...result, result: "first", user_message_uuid: pendingPair.uuid });
+    process.exitCode = 1;
+    rl.close();
+    process.stdin.destroy();
+    return true;
+  }
+  if (mode === "[STEER_PAIR:batch]") {
+    send({ ...result, user_message_uuids: [pendingPair.uuid, msg.uuid], result: "batch accepted" });
+  } else {
+    send({ ...msg, isReplay: true, parent_tool_use_id: null, session_id: sessionId });
+    send({ ...result, user_message_uuid: pendingPair.uuid, result: "first" });
+    setTimeout(() => {
+      send({ ...result, user_message_uuid: msg.uuid, result: "follow-up accepted" });
+    }, 100);
+  }
+  return true;
+}
+
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("line", (line) => {
   if (!line.trim()) return;
@@ -240,6 +279,6 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.type === "user") {
-    void handleUserTurn(msg).then(() => process.exit(0));
+    if (!handleSteerInput(msg)) void handleUserTurn(msg).then(() => process.exit(0));
   }
 });

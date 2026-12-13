@@ -47,7 +47,9 @@ export function createMobileTransport({
       let data;
       try { data = JSON.parse(text); } catch {}
       if (!res.ok) {
-        const message = data?.error?.message || data?.message || "HTTP " + res.status;
+        const gateway = [502, 503, 504].includes(res.status);
+        const message = data?.error?.message || data?.message || (gateway
+          ? "电脑连接暂时不可用，请稍后重试（HTTP " + res.status + "）" : "HTTP " + res.status);
         throw Object.assign(new Error(message), { status: res.status, data, code: data?.error?.code });
       }
       if (!data || typeof data !== "object") {
@@ -64,11 +66,24 @@ export function createMobileTransport({
     }
   }
 
-  function get(path) {
+  async function get(path) {
     const limit = path.startsWith("/api/thread/activity?") ? 6_000
       : path.startsWith("/api/thread?") || path.startsWith("/api/thread/file?") ? 30_000
       : path.startsWith("/api/wechat/inbox") ? 5_000 : 15_000;
-    return request(path, undefined, limit);
+    // Some GET endpoints consume a token or perform a download. Retry only
+    // read-only snapshots and only after an explicit gateway failure.
+    const snapshot = /^\/api\/(?:threads(?:\/search)?|thread(?:\/(?:activity|turn))?|providers|quotas|wechat\/inbox)(?:\?|$)/.test(path);
+    const deadline = Date.now() + limit;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await request(path, undefined, Math.max(1, deadline - Date.now()));
+      } catch (err) {
+        const pause = [300, 1000][attempt];
+        if (!snapshot || ![502, 503, 504].includes(err.status) || !pause ||
+            err.code || Date.now() + pause >= deadline) throw err;
+        await wait(pause);
+      }
+    }
   }
 
   async function lookup(id) {

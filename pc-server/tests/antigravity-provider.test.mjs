@@ -3971,6 +3971,10 @@ test("AntigravityProvider supports non-interrupting concurrent session/prompt st
   const cancels = await readFile(cancelLog, "utf8").catch(() => "");
   assert.equal(cancels.trim(), "");
   assert.equal((await provider.getActivity("desktop", rawId)).live, false);
+  const followUp = { profileId: "desktop", rawId, cwd: root, text: "迟到的补充", steer: true, allowInterruptOnSteerFallback: false };
+  await assert.rejects(provider.sendTurn({ ...followUp, expectedTurnId: first.turn.id }), { code: "turn_changed" });
+  await assert.rejects(provider.sendTurn({ ...followUp, expectedTurnId: "external-history-id" }), { code: "thread_busy" });
+  assert.equal((await provider.getActivity("desktop", rawId)).live, false);
 });
 
 test("ProviderHub routes mobile steer and queued steer for Antigravity natively without thread_busy", async (t) => {
