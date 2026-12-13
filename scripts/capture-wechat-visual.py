@@ -89,13 +89,18 @@ MOUSEEVENTF_RIGHTUP = 0x0010
 MOUSEEVENTF_WHEEL = 0x0800
 KEYEVENTF_KEYUP = 0x0002
 
-MAX_SINGLE_FILE_MB = 45.0
+# PC-local WeChat files stay on local disk (never HTTP-uploaded from phone),
+# so never reject or skip a file solely because of file size.
+FAST_HASH_THRESHOLD_BYTES = 32 * 1024 * 1024
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
 FILE_EXT_RE = re.compile(
-    r"([^\s\\/:*?\"<>|]{1,120}\.(?:pptx?|docx?|xlsx?|pdf|zip|rar|7z|txt|md|csv|mp4|mov|png|jpe?g|webp|gif|psd|ai|fig|json|py|js|ts|html|css))",
+    r"([^\r\n\\/:*?\"<>|\[\]]{1,140}\.(?:pptx?|docx?|xlsx?|pdf|zip|rar|7z|tar|gz|txt|md|csv|mp4|mov|mkv|avi|webm|m4v|mp3|m4a|wav|aac|flac|ogg|png|jpe?g|webp|gif|psd|ai|fig|json|py|js|ts|html?|css))",
     re.IGNORECASE,
 )
-SIZE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([KMG])B?", re.IGNORECASE)
+SIZE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:([KMG])B?|(B))(?![A-Za-z])", re.IGNORECASE)
+TIME_DIVIDER_RE = re.compile(
+    r"^(?:昨天|前天|今天|星期[一二三四五六日天]|周[一二三四五六日天]|\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|\d{1,2}\s*月\s*\d{1,2}\s*日)?\s*\d{1,2}:\d{2}(?::\d{2})?$"
+)
 TIMESTAMP_RE = re.compile(
     r"(?:\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|\d{1,2}\s*月\s*\d{1,2}\s*日|昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天])?\s*\d{1,2}:\d{2}"
 )
@@ -103,9 +108,42 @@ MERGED_TITLE_RE = re.compile(r"(?:聊天记录|Chat\s*History)", re.IGNORECASE)
 TRANSFER_TITLE_RE = re.compile(r"文件传输助手|File\s*Transfer", re.IGNORECASE)
 
 
-def emit_progress(pct: int, label: str) -> None:
-    payload = json.dumps({"pct": int(pct), "label": str(label)}, ensure_ascii=False)
+def emit_progress(pct: int, label: str, extra: dict = None) -> None:
+    data = {"pct": max(0, min(100, int(pct))), "label": str(label)}
+    if isinstance(extra, dict):
+        for k, v in extra.items():
+            if v is not None:
+                data[k] = v
+    payload = json.dumps(data, ensure_ascii=False)
     print(f"@@PROGRESS@@ {payload}", flush=True)
+
+
+def format_mb_human(num_bytes: float) -> str:
+    if num_bytes < 1024 * 1024:
+        return f"{max(0.0, num_bytes / 1024.0):.0f} KB"
+    if num_bytes >= 1024 * 1024 * 1024:
+        return f"{num_bytes / (1024.0 * 1024.0 * 1024.0):.2f} GB"
+    return f"{num_bytes / (1024.0 * 1024.0):.1f} MB"
+
+
+def compute_fast_file_fingerprint(path: Path, size: int) -> str:
+    """Full SHA-256 for files <= 32MB; 3-point sampled 1MB SHA-256 + size for huge files (<2ms even for multi-GB)."""
+    h = hashlib.sha256()
+    if size <= FAST_HASH_THRESHOLD_BYTES:
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(1048576), b""):
+                h.update(chunk)
+        return f"full:{h.hexdigest()}"
+    h.update(f"sampled:{size}:".encode("ascii"))
+    sample_len = 1048576
+    with path.open("rb") as f:
+        h.update(f.read(sample_len))
+        mid = max(0, (size // 2) - (sample_len // 2))
+        f.seek(mid)
+        h.update(f.read(sample_len))
+        f.seek(max(0, size - sample_len))
+        h.update(f.read(sample_len))
+    return f"sampled:{size}:{h.hexdigest()}"
 
 
 def send_click(x: int, y: int, right: bool = False, double: bool = False) -> None:
@@ -395,7 +433,7 @@ def read_clipboard_media():
 
 
 # ── Local WeChat file discovery ───────────────────────────────────────────────
-def get_wechat_file_dirs():
+def get_wechat_account_dirs():
     roots = []
     ini_dir = Path(os.environ.get("APPDATA", "")) / "Tencent" / "xwechat" / "config"
     if ini_dir.is_dir():
@@ -415,46 +453,181 @@ def get_wechat_file_dirs():
     ):
         if fb.is_dir() and fb not in roots:
             roots.append(fb)
-    dirs = []
+    wx_dirs = []
     for r in roots:
-        wx_dirs = sorted(
+        found = sorted(
             [d for d in r.glob("wxid_*") if d.is_dir()],
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )[:2]
-        for wd in wx_dirs:
-            for rel in ("msg/file", "msg/video", "FileStorage/File", "FileStorage/Video"):
-                full = wd / rel
-                if full.is_dir():
-                    dirs.append(full)
+        for wd in found:
+            if wd not in wx_dirs:
+                wx_dirs.append(wd)
+    return wx_dirs
+
+
+def get_wechat_file_dirs():
+    dirs = []
+    for wd in get_wechat_account_dirs():
+        for rel in ("msg/file", "msg/video", "FileStorage/File", "FileStorage/Video"):
+            full = wd / rel
+            if full.is_dir():
+                dirs.append(full)
     return dirs
+
+
+def iter_wechat_record_attach_files():
+    """Fast targeted scan of Weixin 4.x merged-record file folders: msg/attach/<chat>/<YYYY-MM>/Rec/<rec>/F/<slot>/*."""
+    for wd in get_wechat_account_dirs():
+        attach_root = wd / "msg" / "attach"
+        if not attach_root.is_dir():
+            continue
+        try:
+            for chat_dir in attach_root.iterdir():
+                if not chat_dir.is_dir():
+                    continue
+                try:
+                    for month_dir in chat_dir.iterdir():
+                        rec_dir = month_dir / "Rec"
+                        if not rec_dir.is_dir():
+                            continue
+                        try:
+                            for rec_item in rec_dir.iterdir():
+                                f_dir = rec_item / "F"
+                                if not f_dir.is_dir():
+                                    continue
+                                for root, _, files in os.walk(f_dir):
+                                    for fn in files:
+                                        yield Path(root) / fn
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+
+def snapshot_active_temp_files() -> dict:
+    """Returns {lower_path: size_bytes} for Weixin 4.x RecTmp/Temp and msg/file temp files."""
+    snap = {}
+    for wd in get_wechat_account_dirs():
+        cache_root = wd / "cache"
+        if cache_root.is_dir():
+            try:
+                for month_dir in sorted(cache_root.iterdir(), key=lambda p: p.name, reverse=True)[:2]:
+                    msg_dir = month_dir / "Message"
+                    if not msg_dir.is_dir():
+                        continue
+                    for chat_dir in msg_dir.iterdir():
+                        rectmp = chat_dir / "RecTmp"
+                        if not rectmp.is_dir():
+                            continue
+                        try:
+                            for sub in rectmp.iterdir():
+                                tdir = sub / "Temp"
+                                if not tdir.is_dir():
+                                    continue
+                                for f in tdir.iterdir():
+                                    try:
+                                        if f.is_file():
+                                            snap[str(f).lower()] = f.stat().st_size
+                                    except Exception:
+                                        pass
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+        for rel in ("msg/file", "msg/video"):
+            d = wd / rel
+            if not d.is_dir():
+                continue
+            try:
+                for mdir in sorted(d.iterdir(), key=lambda p: p.name, reverse=True)[:2]:
+                    if not mdir.is_dir():
+                        continue
+                    for f in mdir.iterdir():
+                        try:
+                            if f.is_file() and re.search(r"\.(?:tmp|part|crdownload|downloading)$", f.name, re.IGNORECASE):
+                                snap[str(f).lower()] = f.stat().st_size
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+    return snap
+
+
+def compute_temp_download_delta(before_snap: dict) -> int:
+    """Computes total bytes written into new or growing WeChat temp download files since before_snap."""
+    cur = snapshot_active_temp_files()
+    delta = 0
+    for k, sz in cur.items():
+        prev = before_snap.get(k, 0)
+        if sz > prev:
+            delta += (sz - prev)
+    return delta
+
+
+def _file_name_matches(actual_name: str, target_name: str) -> bool:
+    al = actual_name.strip().lower()
+    tl = target_name.strip().lower()
+    if al == tl:
+        return True
+    # Match WeChat duplicate numbering like "答辩ppt (1).pptx" / "答辩ppt(1).pptx"
+    stripped = re.sub(r"\s*\(\d+\)(?=\.[^.]+$)", "", al)
+    return stripped == tl
+
+
+def _size_matches(actual_bytes: int, expected_mb: float) -> bool:
+    if actual_bytes <= 0:
+        return False
+    if expected_mb <= 0:
+        return True
+    expected_bytes = expected_mb * 1024.0 * 1024.0
+    tol = max(64 * 1024.0, expected_bytes * 0.03 + 160 * 1024.0)
+    return abs(actual_bytes - expected_bytes) <= tol
+
+
+def find_all_local_wechat_files(file_name: str, expected_mb: float = -1.0):
+    """Returns list of (mtime, size, Path) matching file_name across msg/file, msg/video, and msg/attach/.../Rec/*/F."""
+    if not file_name:
+        return []
+    matches = []
+    seen = set()
+
+    def check_fp(fp: Path):
+        fn = fp.name
+        if re.search(r"\.(?:tmp|part|crdownload|downloading|dat|db|db-wal|db-shm|bak|ini|lnk)$", fn, re.IGNORECASE):
+            return
+        if not _file_name_matches(fn, file_name):
+            return
+        try:
+            key = str(fp).lower()
+            if key in seen:
+                return
+            st = fp.stat()
+            if _size_matches(st.st_size, expected_mb):
+                seen.add(key)
+                matches.append((max(st.st_mtime, st.st_ctime), st.st_size, fp))
+        except Exception:
+            pass
+
+    for d in get_wechat_file_dirs():
+        for root, _, files in os.walk(d):
+            for fn in files:
+                check_fp(Path(root) / fn)
+    for fp in iter_wechat_record_attach_files():
+        check_fp(fp)
+    matches.sort(key=lambda x: x[0], reverse=True)
+    return matches
 
 
 def find_local_wechat_file(file_name: str, expected_mb: float = -1.0):
     if not file_name or expected_mb <= 0:
         return None
-    target_lower = file_name.strip().lower()
-    expected_bytes = expected_mb * 1024 * 1024
-    tol = max(64 * 1024, expected_bytes * 0.12)
-    matches = []
-    for d in get_wechat_file_dirs():
-        for root, _, files in os.walk(d):
-            for fn in files:
-                if fn.lower() == target_lower:
-                    fp = Path(root) / fn
-                    try:
-                        st = fp.stat()
-                        if st.st_size > 0 and abs(st.st_size - expected_bytes) <= tol:
-                            matches.append((st.st_mtime, fp))
-                    except Exception:
-                        pass
-    if len(matches) == 1:
-        return matches[0][1]
-    if len(matches) > 1:
-        matches.sort(reverse=True)
-        # Only pick unambiguously if the newest is clearly distinct or identical content
-        return matches[0][1]
-    return None
+    matches = find_all_local_wechat_files(file_name, expected_mb)
+    if not matches:
+        return None
+    return matches[0][2]
 
 
 def parse_size_mb(text: str) -> float:
@@ -462,7 +635,9 @@ def parse_size_mb(text: str) -> float:
     if not m:
         return -1.0
     val = float(m.group(1))
-    unit = m.group(2).upper()
+    unit = (m.group(2) or m.group(3) or "").upper()
+    if unit == "B":
+        return val / (1024.0 * 1024.0)
     if unit == "K":
         return val / 1024.0
     if unit == "M":
@@ -491,8 +666,10 @@ class VisualWeChatCapturer:
         self.captured_files = []
         self.seen_hashes = set()
         self.copied_names = set()
+        self.handled_file_keys = set()
         self.skipped_large_files = []
         self.pending_downloads = []
+        self.expired_files = []
         self.shot_count = 0
         self.nested_opened = 0
         self.max_pct = 0
@@ -516,9 +693,13 @@ class VisualWeChatCapturer:
     def elapsed(self) -> float:
         return time.monotonic() - self.start_time
 
-    def report_progress(self, pct: int, label: str) -> None:
-        self.max_pct = max(self.max_pct, int(pct))
-        emit_progress(self.max_pct, label)
+    def report_progress(self, pct: int, label: str, extra: dict = None, allow_reset: bool = False) -> None:
+        val = max(0, min(100, int(pct)))
+        if allow_reset:
+            self.max_pct = val
+        else:
+            self.max_pct = max(self.max_pct, val)
+        emit_progress(self.max_pct, label, extra=extra)
 
     def set_incomplete(self, msg: str) -> None:
         self.result["incomplete"] = True
@@ -571,13 +752,9 @@ class VisualWeChatCapturer:
         if not self.inbox_dir or not path or not path.is_file():
             return False
         st = path.stat()
-        if st.st_size <= 0 or st.st_size > int(MAX_SINGLE_FILE_MB * 1024 * 1024):
+        if st.st_size <= 0:
             return False
-        h = hashlib.sha256()
-        with path.open("rb") as f:
-            for chunk in iter(lambda: f.read(262144), b""):
-                h.update(chunk)
-        digest = h.hexdigest()
+        digest = compute_fast_file_fingerprint(path, st.st_size)
         if digest in self.seen_hashes:
             return False
         self.seen_hashes.add(digest)
@@ -585,7 +762,10 @@ class VisualWeChatCapturer:
         dest = path
         if path.parent.resolve() != self.inbox_dir.resolve():
             dest = self.safe_inbox_path(preferred_name or path.name)
-            shutil.copy2(path, dest)
+            try:
+                os.link(path, dest)
+            except OSError:
+                shutil.copy2(path, dest)
         self.captured_files.append({
             "path": str(dest),
             "name": dest.name,
@@ -762,18 +942,30 @@ class VisualWeChatCapturer:
         h, w = img.shape[:2]
         pane_top = 82
         pane_right = w - 18
-        # Detect the horizontal divider separating message list from bottom composer box
-        pane_bottom = int(h * 0.75)
+        # Detect the thin horizontal divider separating message list from bottom composer toolbar
+        pane_bottom = int(h * 0.78)
         try:
-            col_slice = img[int(h * 0.50):h - 40, pane_left + 40:w - 40]
-            # Look for "发送" button near bottom-right; divider is typically ~125px above it
+            send_y = None
             br_items = self.ocr_crop(img[int(h * 0.72):h, int(w * 0.78):w], x0=int(w * 0.78), y0=int(h * 0.72))
             for it in br_items:
                 if it["text"] in ("发送", "Send"):
-                    # Scan upwards from send_btn - 70 to find thin horizontal border line
                     send_y = int(it["y1"])
-                    pane_bottom = max(int(h * 0.55), send_y - 122)
                     break
+            search_lo = max(int(h * 0.50), (send_y - 160) if send_y else int(h * 0.60))
+            search_hi = min(h - 40, (send_y - 68) if send_y else int(h * 0.88))
+            found_div = None
+            if search_hi - search_lo >= 16 and (w - 80) > (pane_left + 80):
+                band = img[search_lo:search_hi, pane_left + 50:w - 80].mean(axis=2)
+                row_std = band.std(axis=1)
+                row_mean = band.mean(axis=1)
+                for dy in range(len(row_mean) - 2, 0, -1):
+                    if row_std[dy] < 3.5 and abs(row_mean[dy] - row_mean[dy - 1]) > 4.5:
+                        found_div = search_lo + dy
+                        break
+            if found_div is not None:
+                pane_bottom = found_div - 1
+            elif send_y is not None:
+                pane_bottom = max(int(h * 0.55), send_y - 102)
         except Exception:
             pass
         return pane_left, pane_top, pane_right, pane_bottom
@@ -805,26 +997,37 @@ class VisualWeChatCapturer:
         return prev
 
     def extract_transfer_blocks(self, items, pane_box):
-        """Groups OCR lines in File Transfer right pane into message blocks and identifies merged cards."""
+        """Groups OCR lines in File Transfer right pane into time-grouped message blocks."""
         x0, y0, x1, y1 = pane_box
-        # Filter out centered time dividers (e.g. "18:38", "19:38", "昨天 12:00")
         center_x = (x0 + x1) / 2.0
+        dividers = []
         msg_lines = []
         for it in items:
-            if abs(it["cx"] - center_x) < 70 and re.fullmatch(
-                r"(?:昨天|前天|星期[一二三四五六日天]|\d{4}年\d{1,2}月\d{1,2}日|\d{1,2}月\d{1,2}日)?\s*\d{1,2}:\d{2}",
-                it["text"],
-            ):
+            if abs(it["cx"] - center_x) < 95 and TIME_DIVIDER_RE.fullmatch(it["text"].strip()):
+                dividers.append(it["cy"])
                 continue
             msg_lines.append(it)
+        dividers.sort()
+
+        def group_for_y(y_val: float) -> int:
+            g = 0
+            for dy in dividers:
+                if y_val > dy:
+                    g += 1
+            return g
 
         msg_lines.sort(key=lambda it: (it["y1"], it["x1"]))
-        # Cluster lines into vertical message bubbles (gap > 28px starts a new bubble)
+        # Cluster lines into vertical message bubbles (gap > 28px OR crossing a time divider starts a new bubble;
+        # allow up to 52px before a left-aligned '聊天记录' card footer inside the same time group)
         blocks = []
         for it in msg_lines:
-            if not blocks or (it["y1"] - blocks[-1]["y2"]) > 28:
+            grp = group_for_y(it["cy"])
+            is_card_footer = bool(re.fullmatch(r"聊天记录|Chat\s*History", it["text"].strip(), re.IGNORECASE))
+            max_gap = 52 if (is_card_footer and blocks and abs(it["x1"] - blocks[-1]["x1"]) <= 24) else 28
+            if not blocks or blocks[-1]["group_id"] != grp or (it["y1"] - blocks[-1]["y2"]) > max_gap:
                 blocks.append({
                     "x1": it["x1"], "y1": it["y1"], "x2": it["x2"], "y2": it["y2"],
+                    "group_id": grp,
                     "lines": [it],
                 })
             else:
@@ -846,10 +1049,91 @@ class VisualWeChatCapturer:
                 (has_title and (has_footer or len(b["lines"]) >= 2))
                 or (has_footer and len(b["lines"]) >= 2)
             )
-            # Click target: upper-middle of card (safely inside visible card even if footer is clipped)
+            fcs = self.detect_file_cards_in_page(b["lines"], body_bottom=y1) if not b["is_merged"] else []
+            b["file_card"] = fcs[0] if fcs else None
+            b["kind"] = "merged" if b["is_merged"] else ("file" if b["file_card"] else "text")
             b["click_x"] = int((b["x1"] + b["x2"]) / 2.0)
             b["click_y"] = int((b["y1"] + b["y2"]) / 2.0)
         return blocks
+
+    def extract_transfer_timeline(self, img: np.ndarray, items, pane_box):
+        """Builds a unified vertical timeline of OCR messages + standalone visual images with strict time-group IDs."""
+        x0, y0, x1, y1 = pane_box
+        center_x = (x0 + x1) / 2.0
+        dividers = sorted(
+            it["cy"] for it in items
+            if abs(it["cx"] - center_x) < 95 and TIME_DIVIDER_RE.fullmatch(it["text"].strip())
+        )
+
+        def group_for_y(y_val: float) -> int:
+            g = 0
+            for dy in dividers:
+                if y_val > dy:
+                    g += 1
+            return g
+
+        blocks = self.extract_transfer_blocks(items, pane_box)
+        entries = list(blocks)
+
+        if img is not None:
+            img_bubbles = self.detect_visual_image_bubbles(img, pane_box, items, is_transfer_pane=True)
+            for ib in img_bubbles:
+                # Skip contours overlapping an existing OCR block (e.g. text bubble / merged card / file card)
+                overlaps_block = False
+                for b in blocks:
+                    ox = min(ib["x2"], b["x2"] + 16) - max(ib["x1"], b["x1"] - 16)
+                    oy = min(ib["y2"], b["y2"] + 14) - max(ib["y1"], b["y1"] - 14)
+                    if ox > 12 and oy > 12:
+                        overlaps_block = True
+                        break
+                if overlaps_block:
+                    continue
+                entries.append({
+                    "kind": "image",
+                    "is_merged": False,
+                    "group_id": group_for_y(ib["cy"]),
+                    "x1": ib["x1"], "y1": ib["y1"], "x2": ib["x2"], "y2": ib["y2"],
+                    "cx": ib["cx"], "cy": ib["cy"],
+                    "click_x": int(ib["cx"]), "click_y": int(ib["cy"]),
+                    "w": ib["w"], "h": ib["h"],
+                    "text": "",
+                    "lines": [],
+                    "file_card": None,
+                })
+
+        entries.sort(key=lambda e: (e["y1"], e["y2"]))
+        return entries
+
+    @staticmethod
+    def select_transfer_entries(entries, selection: str, target_keyword: str = "", recent_count: int = 6):
+        """Selects target message(s) from File Transfer timeline without ever leaking earlier groups."""
+        if not entries:
+            return []
+        kw = (target_keyword or "").strip().lower()
+        if selection == "record":
+            cands = [e for e in entries if e.get("is_merged")]
+            if kw:
+                cands = [e for e in cands if kw in (e.get("text") or "").lower()]
+            return [cands[-1]] if cands else []
+        if kw:
+            cands = [e for e in entries if kw in (e.get("text") or "").lower()]
+            return [cands[-1]] if cands else []
+        if selection == "latest":
+            return [entries[-1]]
+        # selection == "auto": only the bottom-most time group (or sole newest merged card)
+        newest = entries[-1]
+        if newest.get("is_merged"):
+            return [newest]
+        limit = max(1, min(int(recent_count or 6), len(entries)))
+        chosen = []
+        target_group = newest.get("group_id")
+        for e in reversed(entries):
+            if len(chosen) >= limit:
+                break
+            if e.get("is_merged") or e.get("group_id") != target_group:
+                break
+            chosen.insert(0, e)
+        return chosen
 
     def try_right_click_copy_text(self, host_hwnd: int, screen_x: int, screen_y: int) -> str:
         """Right-clicks a text message and uses WeChat's native '复制' for 100% lossless text."""
@@ -904,10 +1188,12 @@ class VisualWeChatCapturer:
             except Exception:
                 pass
 
-    def detect_visual_image_bubbles(self, img: np.ndarray, region_box, ocr_items):
+    def detect_visual_image_bubbles(self, img: np.ndarray, region_box, ocr_items, is_transfer_pane: bool = False):
         """Finds embedded image thumbnails (including light/white-background slides)."""
         x0, y0, x1, y1 = region_box
-        crop = img[y0:y1, x0:x1]
+        # In the main File Transfer pane, exclude rightmost 66px avatar column so avatars never merge with bubbles
+        eff_x1 = max(x0 + 40, x1 - 66) if is_transfer_pane else x1
+        crop = img[y0:y1, x0:eff_x1]
         if crop.size == 0:
             return []
         bg = np.median(crop.reshape(-1, 3), axis=0)
@@ -944,29 +1230,28 @@ class VisualWeChatCapturer:
                 "w": bw, "h": bh,
             })
 
-        # Also detect vertical gaps (>= 75px) right below a sender+timestamp row where an
-        # image thumbnail sits with zero OCR lines (even if its border blends with background).
-        ts_rows = sorted(
-            [it for it in ocr_items if TIMESTAMP_RE.search(it["text"]) and it["x1"] > x0 + (x1 - x0) * 0.45],
-            key=lambda it: it["y1"],
-        )
-        for idx, tsr in enumerate(ts_rows):
-            gap_top = int(tsr["y2"]) + 8
-            next_ys = [it["y1"] for it in ocr_items if it["y1"] > tsr["y2"] + 4]
-            gap_bot = int(min(next_ys)) - 6 if next_ys else y1 - 8
-            if gap_bot - gap_top < 75:
-                continue
-            # Check if gap already covered by a detected bubble
-            if any(not (b["y2"] < gap_top or b["y1"] > gap_bot) for b in bubbles):
-                continue
-            # Check if the left-aligned message area in this vertical gap has non-background content
-            g_crop = img[max(y0, gap_top):min(y1, gap_bot), x0 + 10:min(x1, x0 + 340)]
-            if g_crop.size > 0 and float(np.std(g_crop)) >= 8.0:
-                bubbles.append({
-                    "x1": x0 + 16, "y1": gap_top, "x2": min(x1, x0 + 220), "y2": gap_bot,
-                    "cx": x0 + 100.0, "cy": (gap_top + gap_bot) / 2.0,
-                    "w": 180, "h": gap_bot - gap_top,
-                })
+        # In merged-record popups, also detect vertical gaps (>= 75px) right below a sender+timestamp
+        # row where an image thumbnail sits with zero OCR lines (even if its border blends with background).
+        if not is_transfer_pane:
+            ts_rows = sorted(
+                [it for it in ocr_items if TIMESTAMP_RE.search(it["text"]) and it["x1"] > x0 + (x1 - x0) * 0.45],
+                key=lambda it: it["y1"],
+            )
+            for idx, tsr in enumerate(ts_rows):
+                gap_top = int(tsr["y2"]) + 8
+                next_ys = [it["y1"] for it in ocr_items if it["y1"] > tsr["y2"] + 4]
+                gap_bot = int(min(next_ys)) - 6 if next_ys else y1 - 8
+                if gap_bot - gap_top < 75:
+                    continue
+                if any(not (b["y2"] < gap_top or b["y1"] > gap_bot) for b in bubbles):
+                    continue
+                g_crop = img[max(y0, gap_top):min(y1, gap_bot), x0 + 10:min(x1, x0 + 340)]
+                if g_crop.size > 0 and float(np.std(g_crop)) >= 8.0:
+                    bubbles.append({
+                        "x1": x0 + 16, "y1": gap_top, "x2": min(x1, x0 + 220), "y2": gap_bot,
+                        "cx": x0 + 100.0, "cy": (gap_top + gap_bot) / 2.0,
+                        "w": 180, "h": gap_bot - gap_top,
+                    })
 
         bubbles.sort(key=lambda b: b["y1"])
         return bubbles
@@ -1146,86 +1431,427 @@ class VisualWeChatCapturer:
             })
         return cards
 
-    def detect_file_cards_in_page(self, page_items):
-        """Detects file attachment cards (filename + size line) on a popup page."""
+    def detect_file_cards_in_page(self, page_items, body_bottom: int = 99999):
+        """Detects file attachment cards (filename + size/status line) on a popup or chat page."""
         found = []
         for it in page_items:
-            m = FILE_EXT_RE.search(it["text"])
+            raw_txt = it["text"].strip()
+            if not raw_txt or "[文件]" in raw_txt or raw_txt.startswith(("|", "｜")):
+                continue
+            m = FILE_EXT_RE.search(raw_txt)
             if not m:
                 continue
-            fname = m.group(1)
-            # Check if this is just a preview line inside a nested merged card (prefixed with '姓名：[文件]')
-            if "[文件]" in it["text"] or "：" in it["text"][:it["text"].find(fname)]:
+            fname = m.group(1).strip()
+            prefix = raw_txt[:m.start()]
+            # Skip quoted preview lines like '静静：答辩ppt.pptx' or '静静: 答辩ppt.pptx'
+            if "：" in prefix or ":" in prefix:
                 continue
-            # Look directly below (10..55px) for size / download status
+            # Handle 2-line wrapped filenames inside the file card (line directly above with tight gap and no timestamp)
+            above_cands = [
+                a for a in page_items
+                if a is not it
+                and (it["y1"] - 30) <= a["y2"] <= (it["y1"] + 4)
+                and (it["y1"] - a["y2"]) <= 10
+                and abs(a["x1"] - it["x1"]) <= 12
+                and not TIMESTAMP_RE.search(a["text"])
+                and "：" not in a["text"]
+                and not any(
+                    TIMESTAMP_RE.search(ts["text"]) and abs(ts["cy"] - a["cy"]) <= 12 and ts["x1"] > a["x2"] + 40
+                    for ts in page_items
+                )
+            ]
+            if above_cands:
+                prev_line = max(above_cands, key=lambda x: x["y2"])
+                combined = (prev_line["text"].strip() + fname).strip()
+                if len(combined) <= 150 and not re.search(r'[\\/:*?"<>|]', combined):
+                    fname = combined
+
+            # Look directly below (0..62px) for size / download status / WeChat PC badge
             below = [
                 b for b in page_items
-                if (it["y2"] - 4) <= b["y1"] <= (it["y2"] + 46)
-                and abs(b["x1"] - it["x1"]) < 60
+                if (it["y2"] - 4) <= b["y1"] <= (it["y2"] + 62)
+                and abs(b["x1"] - it["x1"]) < 70
             ]
-            size_text = " ".join(b["text"] for b in below)
+            size_text = " ".join(b["text"] for b in below).strip()
             size_mb = parse_size_mb(size_text)
-            not_downloaded = "未下载" in size_text or "Not downloaded" in size_text
+            not_downloaded = bool(re.search(r"未下载|Not\s*downloaded|未接收", size_text, re.IGNORECASE))
+            has_card_signal = bool(
+                size_mb > 0
+                or not_downloaded
+                or re.search(r"下载中|接收中|已接收|已下载|微信电脑版|WeChat|已过期|已清理", size_text, re.IGNORECASE)
+            )
+            clipped_bottom = (it["y2"] >= body_bottom - 62) and not has_card_signal
+            if not has_card_signal and not clipped_bottom:
+                continue
             found.append({
                 "name": fname,
                 "size_mb": size_mb,
-                "size_label": size_text.strip(),
+                "size_label": size_text,
                 "not_downloaded": not_downloaded,
+                "clipped_bottom": clipped_bottom,
+                "x1": it["x1"],
+                "y1": it["y1"],
+                "y2": it["y2"],
                 "cx": int(it["cx"]),
                 "cy": int(it["cy"]),
-                "y1": it["y1"],
             })
         return found
+
+    def _trigger_file_card_download(self, host_hwnd: int, rect, fc: dict):
+        """Clicks an undownloaded file card and confirms Weixin 4.2's '接收文件' modal dialog."""
+        pl, pt, _, _ = rect
+        gkey = (fc["name"].lower(), round(fc["size_mb"], 1) if fc["size_mb"] > 0 else -1.0)
+        before_wins = {w["hwnd"] for w in enum_wechat_windows()}
+        force_foreground(host_hwnd)
+        send_click(pl + fc["cx"], pt + fc["cy"], right=False)
+
+        dlg_win = None
+        for _ in range(15):
+            time.sleep(0.14)
+            for w in enum_wechat_windows():
+                if (
+                    w["hwnd"] not in before_wins
+                    and "ToolSaveBits" not in w["cls"]
+                    and 160 <= w["w"] <= 560
+                    and 110 <= w["h"] <= 460
+                ):
+                    dlg_win = w
+                    break
+            if dlg_win:
+                break
+
+        if dlg_win:
+            dr, dimg = grab_window_painted(dlg_win["hwnd"], retries=6, delay=0.08)
+            ditems = self.ocr_crop(dimg) if dimg is not None else []
+            joined_dlg = " ".join(x["text"] for x in ditems)
+            if re.search(r"已过期|已被清理|文件已失效|无法下载|expired", joined_dlg, re.IGNORECASE):
+                try:
+                    wg.PostMessage(dlg_win["hwnd"], win32con.WM_CLOSE, 0, 0)
+                except Exception:
+                    pass
+                self.handled_file_keys.add(gkey)
+                if fc["name"] not in self.expired_files:
+                    self.expired_files.append(fc["name"])
+                force_foreground(host_hwnd)
+                return "expired", None
+            recv_btn = None
+            for it in ditems:
+                if re.search(r"接收文件|接收|下载文件|下载|Download|Receive", it["text"], re.IGNORECASE):
+                    recv_btn = it
+                    break
+            if recv_btn and dr:
+                force_foreground(dlg_win["hwnd"])
+                send_click(int(dr[0] + recv_btn["cx"]), int(dr[1] + recv_btn["cy"]), right=False)
+                time.sleep(0.25)
+                force_foreground(host_hwnd)
+                return "started", dlg_win
+            try:
+                wg.PostMessage(dlg_win["hwnd"], win32con.WM_CLOSE, 0, 0)
+            except Exception:
+                pass
+            force_foreground(host_hwnd)
+            return "started", None
+        return "started", None
+
+    def download_and_capture_file_cards_batch(self, host_hwnd: int, rect, cards: list, body_box) -> None:
+        """Handles any number of file cards (no size limit): triggers all undownloaded cards in parallel and streams live MB/%/speed progress."""
+        if not cards:
+            return
+        pl, pt, pr, pb = rect
+        pw, ph = pr - pl, pb - pt
+
+        pending_jobs = []
+        for fc in cards:
+            gkey = (fc["name"].lower(), round(fc["size_mb"], 1) if fc["size_mb"] > 0 else -1.0)
+            if gkey in self.handled_file_keys:
+                continue
+            if not fc["not_downloaded"]:
+                copied = self.try_right_click_copy(host_hwnd, pl + fc["cx"], pt + fc["cy"], prefix="wechat-file")
+                if copied:
+                    self.handled_file_keys.add(gkey)
+                    continue
+                loc = find_local_wechat_file(fc["name"], fc["size_mb"])
+                if loc and self.add_captured_file(loc, kind="file", preferred_name=fc["name"]):
+                    self.handled_file_keys.add(gkey)
+                continue
+            before_paths = {str(p).lower() for _, _, p in find_all_local_wechat_files(fc["name"], fc["size_mb"])}
+            pending_jobs.append({
+                "fc": fc,
+                "gkey": gkey,
+                "before_paths": before_paths,
+                "expected_bytes": int(fc["size_mb"] * 1024 * 1024) if fc["size_mb"] > 0 else 0,
+                "cand_sizes": {},
+                "done": False,
+                "done_bytes": 0,
+                "dlg_win": None,
+                "card_pct": None,
+            })
+
+        if not pending_jobs:
+            return
+
+        before_tmp_snap = snapshot_active_temp_files()
+        total_jobs = len(pending_jobs)
+        total_expected_bytes = sum(j["expected_bytes"] for j in pending_jobs)
+        active_jobs = []
+
+        # Trigger ALL undownloaded cards on this page first so WeChat downloads them concurrently!
+        for idx, job in enumerate(pending_jobs, start=1):
+            fc = job["fc"]
+            size_hint = f"（{format_mb_human(job['expected_bytes'])}）" if job["expected_bytes"] > 0 else ""
+            self.report_progress(
+                0,
+                f"触发下载({idx}/{total_jobs}) {fc['name']}{size_hint}…",
+                extra={
+                    "stage": "downloading",
+                    "fileName": fc["name"],
+                    "fileIndex": idx,
+                    "fileTotal": total_jobs,
+                    "downloadedBytes": 0,
+                    "totalBytes": total_expected_bytes or job["expected_bytes"],
+                    "filePct": 0,
+                },
+                allow_reset=True,
+            )
+            status, dlg = self._trigger_file_card_download(host_hwnd, rect, fc)
+            job["dlg_win"] = dlg
+            if status != "expired":
+                active_jobs.append(job)
+
+        if not active_jobs:
+            return
+
+        total_jobs = len(active_jobs)
+        total_expected_bytes = sum(j["expected_bytes"] for j in active_jobs)
+        dl_start = time.monotonic()
+        last_activity = dl_start
+        last_prog_at = 0.0
+        last_tmp_delta = 0
+        speed_window = [(dl_start, 0)]
+        poll_idx = 0
+        base_bar_pct = min(65, max(self.max_pct, 55))
+
+        try:
+            while (self.elapsed() < 560.0):
+                remaining = [j for j in active_jobs if not j["done"]]
+                if not remaining:
+                    break
+                time.sleep(0.55)
+                poll_idx += 1
+                now_mono = time.monotonic()
+
+                # Signal 1: check newly materialized files on disk for every pending job
+                for job in remaining:
+                    fc = job["fc"]
+                    after_matches = find_all_local_wechat_files(fc["name"], fc["size_mb"])
+                    new_paths = [(sz, p) for _, sz, p in after_matches if str(p).lower() not in job["before_paths"]]
+                    if not new_paths:
+                        continue
+                    last_activity = now_mono
+                    for sz, p in new_paths:
+                        pkey = str(p).lower()
+                        prev_sz, hits = job["cand_sizes"].get(pkey, (-1, 0))
+                        hits = (hits + 1) if (sz > 0 and sz == prev_sz) else 1
+                        job["cand_sizes"][pkey] = (sz, hits)
+                        if hits >= 2 or (fc["size_mb"] > 0 and _size_matches(sz, fc["size_mb"]) and (now_mono - dl_start) >= 1.1):
+                            if self.add_captured_file(p, kind="file", preferred_name=fc["name"]):
+                                self.handled_file_keys.add(job["gkey"])
+                                job["done"] = True
+                                job["done_bytes"] = sz
+                                break
+
+                remaining = [j for j in active_jobs if not j["done"]]
+
+                # Signal 2: check live temp download byte growth (RecTmp/Temp + msg/file/*.tmp)
+                cur_tmp_delta = compute_temp_download_delta(before_tmp_snap)
+                done_bytes_sum = sum(j["done_bytes"] for j in active_jobs if j["done"])
+                est_downloaded_bytes = done_bytes_sum + cur_tmp_delta
+                if total_expected_bytes > 0:
+                    est_downloaded_bytes = min(total_expected_bytes, est_downloaded_bytes)
+                if cur_tmp_delta > last_tmp_delta:
+                    last_tmp_delta = cur_tmp_delta
+                    last_activity = now_mono
+
+                # Signal 3: inspect card OCR every 3rd poll on remaining cards (ignoring blank frames)
+                if remaining and poll_idx % 3 == 0 and wg.IsWindow(host_hwnd):
+                    _, cur_img = grab_window_painted(host_hwnd, body_box=body_box, retries=4, delay=0.08)
+                    if cur_img is not None:
+                        for job in remaining:
+                            fc = job["fc"]
+                            cy0 = max(body_box[1], int(fc["y1"] - 8))
+                            cy1 = min(body_box[3], int(fc["y1"] + 84))
+                            cx0 = max(body_box[0], int(fc["x1"] - 12))
+                            cx1 = min(pw - 10, int(fc["x1"] + 300))
+                            if cy1 <= cy0 + 16 or cx1 <= cx0 + 40:
+                                continue
+                            c_items = self.ocr_crop(cur_img[cy0:cy1, cx0:cx1], x0=cx0, y0=cy0)
+                            c_txt = " ".join(x["text"] for x in c_items)
+                            stem_hint = Path(fc["name"]).stem[:4].lower()
+                            if not c_items or (stem_hint not in c_txt.lower() and not SIZE_RE.search(c_txt)):
+                                continue
+                            pm = re.search(r"(\d{1,3})\s*%", c_txt)
+                            if pm:
+                                pct_num = min(99, max(0, int(pm.group(1))))
+                                if job["card_pct"] != pct_num:
+                                    last_activity = now_mono
+                                job["card_pct"] = pct_num
+                            elif re.search(r"下载中|接收中|正在下载|正在接收", c_txt):
+                                last_activity = now_mono
+                            elif not re.search(r"未下载|Not\s*downloaded|未接收|等待", c_txt, re.IGNORECASE):
+                                # Card finished! Extract immediately.
+                                time.sleep(0.3)
+                                after2 = find_all_local_wechat_files(fc["name"], fc["size_mb"])
+                                new2 = [(sz, p) for _, sz, p in after2 if str(p).lower() not in job["before_paths"]]
+                                captured_now = False
+                                if new2 and self.add_captured_file(new2[0][1], kind="file", preferred_name=fc["name"]):
+                                    job["done_bytes"] = new2[0][0]
+                                    captured_now = True
+                                elif self.try_right_click_copy(host_hwnd, pl + fc["cx"], pt + fc["cy"], prefix="wechat-file"):
+                                    job["done_bytes"] = job["expected_bytes"]
+                                    captured_now = True
+                                else:
+                                    loc2 = find_local_wechat_file(fc["name"], fc["size_mb"])
+                                    if loc2 and self.add_captured_file(loc2, kind="file", preferred_name=fc["name"]):
+                                        job["done_bytes"] = loc2.stat().st_size
+                                        captured_now = True
+                                if captured_now:
+                                    self.handled_file_keys.add(job["gkey"])
+                                    job["done"] = True
+                                    last_activity = now_mono
+
+                remaining = [j for j in active_jobs if not j["done"]]
+                done_count = total_jobs - len(remaining)
+                done_bytes_sum = sum(j["done_bytes"] for j in active_jobs if j["done"])
+                est_downloaded_bytes = done_bytes_sum + (cur_tmp_delta if remaining else 0)
+                if total_expected_bytes > 0:
+                    est_downloaded_bytes = min(total_expected_bytes, est_downloaded_bytes)
+
+                # Rolling 4-second speed window
+                speed_window.append((now_mono, est_downloaded_bytes))
+                while len(speed_window) > 2 and (now_mono - speed_window[0][0]) > 4.5:
+                    speed_window.pop(0)
+                dt_win = max(0.2, now_mono - speed_window[0][0])
+                speed_bps = max(0.0, (est_downloaded_bytes - speed_window[0][1]) / dt_win)
+
+                # Compute real ratio (0.0..1.0)
+                if not remaining:
+                    ratio = 1.0
+                elif total_expected_bytes > 0 and est_downloaded_bytes > 0:
+                    ratio = min(0.99, est_downloaded_bytes / float(total_expected_bytes))
+                else:
+                    pct_parts = [
+                        1.0 if j["done"] else ((j["card_pct"] / 100.0) if j["card_pct"] is not None else 0.05)
+                        for j in active_jobs
+                    ]
+                    ratio = min(0.99, sum(pct_parts) / max(1, total_jobs))
+
+                file_pct = min(100, int(round(ratio * 100)))
+
+                if (not remaining) or (now_mono - last_prog_at) >= 0.85:
+                    last_prog_at = now_mono
+                    if not remaining:
+                        names_joined = "、".join(j["fc"]["name"] for j in active_jobs)
+                        self.report_progress(
+                            94,
+                            f"已下载并提取附件({total_jobs}/{total_jobs})：{names_joined}",
+                            extra={
+                                "stage": "downloaded",
+                                "fileName": names_joined,
+                                "fileIndex": total_jobs,
+                                "fileTotal": total_jobs,
+                                "downloadedBytes": total_expected_bytes or done_bytes_sum,
+                                "totalBytes": total_expected_bytes or done_bytes_sum,
+                                "filePct": 100,
+                                "speedBps": 0,
+                            },
+                            allow_reset=True,
+                        )
+                    else:
+                        cur_name = remaining[0]["fc"]["name"] if len(remaining) == 1 else f"{remaining[0]['fc']['name']} 等{len(remaining)}件"
+                        bits = []
+                        if total_expected_bytes > 0:
+                            bits.append(f"{format_mb_human(est_downloaded_bytes)}/{format_mb_human(total_expected_bytes)}")
+                        elif remaining[0]["card_pct"] is not None:
+                            bits.append(f"{remaining[0]['card_pct']}%")
+                        else:
+                            bits.append(f"已等{int(now_mono - dl_start)}s")
+                        if speed_bps >= 50 * 1024:
+                            bits.append(f"{speed_bps / (1024 * 1024):.1f}MB/s")
+                        label = f"下载({done_count}/{total_jobs}) {cur_name} · {' · '.join(bits)}"
+                        self.report_progress(
+                            max(1, min(99, file_pct)),
+                            label,
+                            extra={
+                                "stage": "downloading",
+                                "fileName": cur_name,
+                                "fileIndex": min(total_jobs, done_count + 1),
+                                "fileTotal": total_jobs,
+                                "downloadedBytes": int(est_downloaded_bytes),
+                                "totalBytes": int(total_expected_bytes),
+                                "filePct": file_pct,
+                                "speedBps": int(speed_bps),
+                            },
+                            allow_reset=True,
+                        )
+
+                if not remaining:
+                    break
+                if (now_mono - last_activity) >= 35.0:
+                    break
+        finally:
+            for job in active_jobs:
+                dw = job.get("dlg_win")
+                if dw and wg.IsWindow(dw["hwnd"]) and wg.IsWindowVisible(dw["hwnd"]):
+                    try:
+                        wg.PostMessage(dw["hwnd"], win32con.WM_CLOSE, 0, 0)
+                        time.sleep(0.1)
+                    except Exception:
+                        pass
+            force_foreground(host_hwnd)
+
+        for job in active_jobs:
+            if not job["done"] and job["fc"]["name"] not in self.pending_downloads:
+                self.pending_downloads.append(job["fc"]["name"])
+
+    def download_and_capture_file_card(self, host_hwnd: int, rect, fc: dict, body_box) -> bool:
+        """Single-card wrapper around download_and_capture_file_cards_batch."""
+        before_cnt = len(self.captured_files)
+        self.download_and_capture_file_cards_batch(host_hwnd, rect, [fc], body_box)
+        return len(self.captured_files) > before_cnt
 
     def handle_page_media_and_files(self, popup_hwnd: int, rect, img: np.ndarray, page_items, page_offset: float, seen_media_keys: set):
         pl, pt, pr, pb = rect
         pw, ph = pr - pl, pb - pt
         body_box = (60, 74, pw - 20, ph - 14)
 
-        # 1. File cards
-        for fc in self.detect_file_cards_in_page(page_items):
+        # 1. File cards (trigger all visible undownloaded cards on this page concurrently with live progress)
+        page_file_cards = []
+        for fc in self.detect_file_cards_in_page(page_items, body_bottom=ph - 14):
+            if fc.get("clipped_bottom"):
+                # Wait until next scroll reveals the size/status line below the filename
+                continue
             fkey = f"file:{fc['name'].lower()}:{int(round((fc['y1'] + page_offset) / 30.0))}"
             if fkey in seen_media_keys:
                 continue
             seen_media_keys.add(fkey)
-            if fc["size_mb"] > MAX_SINGLE_FILE_MB:
-                label = f"{fc['name']}（{fc['size_mb']:.1f}MB）"
-                if label not in self.skipped_large_files:
-                    self.skipped_large_files.append(label)
-                continue
-            # Try exact local file match first if already downloaded
-            if not fc["not_downloaded"]:
-                copied = self.try_right_click_copy(popup_hwnd, pl + fc["cx"], pt + fc["cy"], prefix="wechat-file")
-                if not copied:
-                    loc = find_local_wechat_file(fc["name"], fc["size_mb"])
-                    if loc:
-                        self.add_captured_file(loc, kind="file", preferred_name=fc["name"])
-            else:
-                # <= 45MB undownloaded: click to trigger WeChat download, then check local dir briefly
-                if fc["size_mb"] > 0 and fc["size_mb"] <= MAX_SINGLE_FILE_MB:
-                    send_click(pl + fc["cx"], pt + fc["cy"])
-                    downloaded = None
-                    for _ in range(8):
-                        time.sleep(0.45)
-                        downloaded = find_local_wechat_file(fc["name"], fc["size_mb"])
-                        if downloaded:
-                            break
-                    if downloaded:
-                        self.add_captured_file(downloaded, kind="file", preferred_name=fc["name"])
-                    elif fc["name"] not in self.pending_downloads:
-                        self.pending_downloads.append(fc["name"])
+            page_file_cards.append(fc)
+        if page_file_cards:
+            self.download_and_capture_file_cards_batch(popup_hwnd, rect, page_file_cards, body_box)
 
         # 2. Embedded image bubbles -> right-click "复制" to grab original image
-        img_bubbles = self.detect_visual_image_bubbles(img, body_box, page_items)
+        img_bubbles = self.detect_visual_image_bubbles(img, body_box, page_items, is_transfer_pane=False)
         extracted_imgs = []
         for ib in img_bubbles:
             ikey = f"img:{int(round((ib['y1'] + page_offset) / 40.0))}:{int(round(ib['w'] / 25.0))}"
             if ikey in seen_media_keys:
                 continue
-            seen_media_keys.add(ikey)
             extracted_imgs.append(ib)
             if len(self.captured_files) < 10:
-                self.try_right_click_copy(popup_hwnd, int(pl + ib["cx"]), int(pt + ib["cy"]), prefix="wechat-img")
+                copied_img = self.try_right_click_copy(popup_hwnd, int(pl + ib["cx"]), int(pt + ib["cy"]), prefix="wechat-img")
+                if copied_img:
+                    seen_media_keys.add(ikey)
+            else:
+                seen_media_keys.add(ikey)
         return img_bubbles
 
     def capture_record_popup(self, popup_hwnd: int, depth: int = 1):
@@ -1266,7 +1892,7 @@ class VisualWeChatCapturer:
         shot_ts = time.strftime("%H%M%S")
 
         for page in range(1, self.args.max_pages + 1):
-            if self.elapsed() > 92:
+            if self.elapsed() > 560:
                 self.set_incomplete("本次读取超时，请分批转发较长的记录。")
                 break
             if not wg.IsWindow(popup_hwnd):
@@ -1493,43 +2119,25 @@ class VisualWeChatCapturer:
             selection = self.args.selection
             kw = self.target_keyword
             chosen_card = None
-            chosen_blocks = []
+            chosen_entries = []
 
-            # Scan bottom screen (and if looking for a merged record or keyword, scroll up to 4 screens)
+            # Scan bottom screen (only scroll up when searching for an older merged record or explicit keyword)
             max_scans = 5 if (selection == "record" or kw) else 1
             for scan_idx in range(max_scans):
                 pane_items = self.ocr_crop(img[py0:py1, px0:px1], x0=px0, y0=py0)
-                blocks = self.extract_transfer_blocks(pane_items, pane_box)
-
-                if selection == "record":
-                    cands = [bk for bk in blocks if bk["is_merged"]]
-                    if kw:
-                        cands = [bk for bk in cands if kw.lower() in bk["text"].lower()]
-                    if cands:
-                        chosen_card = cands[-1]
-                        break
-                elif kw:
-                    cands = [bk for bk in blocks if kw.lower() in bk["text"].lower()]
-                    if cands:
-                        chosen_blocks = [cands[-1]]
-                        if cands[-1]["is_merged"]:
-                            chosen_card = cands[-1]
-                        break
-                else:
-                    if blocks:
-                        if selection == "latest":
-                            chosen_blocks = [blocks[-1]]
-                        else:
-                            chosen_blocks = blocks[-max(1, min(self.args.recent_count, len(blocks))):]
-                        if chosen_blocks[-1]["is_merged"]:
-                            chosen_card = chosen_blocks[-1]
-                        break
+                timeline = self.extract_transfer_timeline(img, pane_items, pane_box)
+                picked = self.select_transfer_entries(timeline, selection, kw, self.args.recent_count)
+                if picked:
+                    chosen_entries = picked
+                    if picked[-1].get("is_merged"):
+                        chosen_card = picked[-1]
+                    break
 
                 if scan_idx + 1 < max_scans:
                     # Scroll UP one screen to look for earlier merged record or keyword match
                     send_wheel(l + int((px0 + px1) / 2), t + int((py0 + py1) / 2), 360, steps=4, step_delay=0.03)
                     time.sleep(0.22)
-                    _, next_img = grab_window(main_h)
+                    _, next_img = grab_window_painted(main_h, body_box=pane_box)
                     if next_img is None:
                         break
                     diff = float(np.mean(np.abs(next_img[py0:py1, px0:px1].astype(np.float32) - img[py0:py1, px0:px1].astype(np.float32))))
@@ -1572,32 +2180,46 @@ class VisualWeChatCapturer:
                     "最近的可见消息中没有合并聊天记录。请先从手机微信合并转发到文件传输助手后再试。"
                 )
             else:
-                # Plain transfer messages / images in File Transfer Assistant
-                pane_items = self.ocr_crop(img[py0:py1, px0:px1], x0=px0, y0=py0)
-                img_bubbles = self.detect_visual_image_bubbles(img, pane_box, pane_items)
-                if kw and not chosen_blocks:
+                # Strictly extract ONLY the selected transfer message(s) — never leak older messages or images above!
+                if kw and not chosen_entries:
                     self.result["warning"] = "最近的可见消息中没有匹配该关键词的内容。"
-                elif not chosen_blocks and not img_bubbles:
+                elif not chosen_entries:
                     self.result["warning"] = "文件传输助手当前没有可读取的消息。"
                 else:
                     if kw:
                         self.result["targetMatched"] = True
-                    parts = [bk["text"] for bk in chosen_blocks if bk["text"]]
-                    if img_bubbles:
-                        for ib in img_bubbles[-3:]:
-                            self.try_right_click_copy(main_h, int(l + ib["cx"]), int(t + ib["cy"]), prefix="wechat-transfer-img")
-                        if not parts:
+                    parts = []
+                    has_selected_image = False
+                    for entry in chosen_entries:
+                        ekind = entry.get("kind")
+                        if ekind == "image":
+                            has_selected_image = True
+                            self.try_right_click_copy(main_h, int(l + entry["cx"]), int(t + entry["cy"]), prefix="wechat-transfer-img")
                             parts.append("[图片]")
-                        if self.args.capture_screenshots:
-                            self.save_window_screenshot(img[py0:py1, px0:px1], f"wechat-transfer-{time.strftime('%H%M%S')}.png")
+                        elif ekind == "file" and entry.get("file_card"):
+                            fc = entry["file_card"]
+                            self.download_and_capture_file_card(main_h, rect, fc, pane_box)
+                            if entry.get("text"):
+                                parts.append(entry["text"])
+                        else:
+                            copied_txt = self.try_right_click_copy_text(main_h, int(l + entry["click_x"]), int(t + entry["click_y"]))
+                            txt = copied_txt or (entry.get("text") or "").strip()
+                            if txt:
+                                parts.append(txt)
+                    # Only attach a tightly cropped screenshot of the selected message(s) if an image was selected
+                    if has_selected_image and self.args.capture_screenshots:
+                        sy0 = max(py0, int(min(e["y1"] for e in chosen_entries)) - 12)
+                        sy1 = min(py1, int(max(e["y2"] for e in chosen_entries)) + 12)
+                        if sy1 - sy0 >= 40:
+                            self.save_window_screenshot(img[sy0:sy1, px0:px1], f"wechat-transfer-{time.strftime('%H%M%S')}.png")
                     self.result["sourceWindow"] = "文件传输助手"
-                    self.result["text"] = "\n\n".join(parts).strip()
+                    self.result["text"] = "\n\n".join(p for p in parts if p).strip()
                     self.result["ok"] = bool(self.result["text"] or self.captured_files)
 
-            # Attach clear warnings for skipped >45MB files or pending downloads
+            # Attach clear warnings for expired files or pending downloads
             warns = [self.result["warning"]] if self.result["warning"] else []
-            if self.skipped_large_files:
-                warns.append(f"以下附件超过单文件 45 MB 上限，已跳过自动下载：{'、'.join(self.skipped_large_files)}。")
+            if self.expired_files:
+                warns.append(f"以下附件在微信中已过期或被清理，无法下载：{'、'.join(self.expired_files)}。")
             still_pending = [n for n in self.pending_downloads if n not in self.copied_names]
             if still_pending:
                 warns.append(f"已触发电脑微信下载，但以下文件暂未落盘，请稍等几秒后重试：{'、'.join(still_pending)}。")

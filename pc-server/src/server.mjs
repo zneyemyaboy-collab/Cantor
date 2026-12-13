@@ -3450,9 +3450,11 @@ export async function createAgentControlServer({
 
       if (pathname === "/api/wechat/inbox" && request.method === "GET") {
         const captureId = url.searchParams.get("captureRequestId");
+        const activeProgress = wechatImportService.getActiveProgress();
         sendJson(response, 200, {
           capabilities: { targetSelection: true },
           ...(captureId ? { captureResult: wechatImportService.getCaptureResult(captureId) } : {}),
+          ...(activeProgress ? { activeProgress } : {}),
           ok: true,
           config: wechatImportService.getPublicConfig(),
           items: wechatImportService.listItems(),

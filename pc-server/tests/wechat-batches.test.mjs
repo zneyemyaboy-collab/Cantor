@@ -276,3 +276,60 @@ test("Windows capture bridge uses the script selection and keeps Unicode keyword
   const latest = await service.captureFromDesktop({ captureRequestId: other, selection: "latest" });
   assert.equal(latest.text, "合成文本 latest 6");
 });
+
+test("WeChat capture relays structured download progress via getActiveProgress and accepts files larger than 45 MB", async t => {
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const { service, dataDir, progress } = await fixture(t, async ({ onProgress }) => {
+    onProgress({
+      active: true,
+      pct: 71,
+      label: "下载(0/2) 素材.pptx · 118.4 MB/222.0 MB · 18.5MB/s",
+      stage: "downloading",
+      fileName: "素材.pptx",
+      downloadedBytes: 124_151_398,
+      totalBytes: 232_783_872,
+      filePct: 53,
+      speedBps: 19_398_656,
+      fileIndex: 1,
+      fileTotal: 2,
+    });
+    started.resolve();
+    await gate.promise;
+    const bigPath = join(dataDir, "答辩ppt.pptx");
+    // Create a 60 MB sparse/zero-filled file in milliseconds to verify no 45 MB limit exists
+    const { open } = await import("node:fs/promises");
+    const fh = await open(bigPath, "w");
+    try {
+      await fh.truncate(60 * 1024 * 1024);
+    } finally {
+      await fh.close();
+    }
+    return {
+      ok: true,
+      selection: "latest",
+      isMergedRecord: true,
+      text: "大文件测试",
+      files: [{ path: bigPath, name: "答辩ppt.pptx", kind: "file" }],
+    };
+  });
+  const pending = service.captureFromDesktop({ captureRequestId: id, selection: "latest" });
+  await started.promise;
+  const active = service.getActiveProgress();
+  assert.equal(active.active, true);
+  assert.equal(active.captureRequestId, id);
+  assert.equal(active.stage, "downloading");
+  assert.equal(active.fileName, "素材.pptx");
+  assert.equal(active.filePct, 53);
+  assert.equal(active.downloadedBytes, 124_151_398);
+  assert.equal(active.totalBytes, 232_783_872);
+  gate.resolve();
+  const result = await pending;
+  assert.equal(result.ok, true);
+  assert.equal(result.files.length, 1);
+  assert.equal(result.files[0].name, "答辩ppt.pptx");
+  assert.equal(result.files[0].size, 60 * 1024 * 1024);
+  assert.equal(result.files[0].sizeLabel, "60.0 MB");
+  assert.equal(service.getActiveProgress(), null);
+  assert.ok(progress.some(p => p.stage === "downloading" && p.filePct === 53));
+});

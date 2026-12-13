@@ -94,7 +94,7 @@ export function createMobileTransport({
 
   async function post(path, body = {}) {
     if (!deliveryRoutes.has(path)) {
-      const timeout = path === "/api/thread/upload" ? 120_000 : path === "/api/wechat/capture" ? 75_000 : 30_000;
+      const timeout = path === "/api/thread/upload" ? 120_000 : path === "/api/wechat/capture" ? 600_000 : 30_000;
       return request(path, body, timeout);
     }
     const id = makeId();

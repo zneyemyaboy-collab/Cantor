@@ -209,11 +209,11 @@ $script:RunTimer = [System.Diagnostics.Stopwatch]::StartNew()
 $script:TotalShotCount = 0
 $script:NestedOpenedCount = 0
 $script:AutoDownloadCount = 0
-$script:MaxAutoDownloads = 3
-$script:AutoDownloadDeadlineSec = 42
+$script:MaxAutoDownloads = 10
+$script:AutoDownloadDeadlineSec = 480
 $script:CopyMediaCount = 0
 $script:MaxCopiedMedia = 12
-$script:CopyMediaDeadlineSec = 46
+$script:CopyMediaDeadlineSec = 520
 $script:CopiedImgSeq = 0
 $script:AttemptedDownloadKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 $script:CopiedCardKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
@@ -298,7 +298,7 @@ function Add-CapturedFile {
   if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
   if (-not $seenPaths.Add($Path)) { return }
   $info = Get-Item -LiteralPath $Path
-  if ($info.Length -le 0 -or $info.Length -gt 47185920) { return }
+  if ($info.Length -le 0) { return }
   if ($Kind -ne 'screenshot') {
     $h = if ($ContentHash) { $ContentHash } else { Get-FileSha256 -Path $info.FullName }
     if ($h -and -not $script:SeenContentHashes.Add($h)) { return }
@@ -855,6 +855,20 @@ function Get-WeChatReceivedFileDirs {
         $full = Join-Path $wd.FullName $rel
         if (Test-Path -LiteralPath $full) { $dirs.Add($full) | Out-Null }
       }
+      $attachRoot = Join-Path $wd.FullName 'msg\attach'
+      if (Test-Path -LiteralPath $attachRoot) {
+        Get-ChildItem -LiteralPath $attachRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+          Get-ChildItem -LiteralPath $_.FullName -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            $recDir = Join-Path $_.FullName 'Rec'
+            if (Test-Path -LiteralPath $recDir) {
+              Get-ChildItem -LiteralPath $recDir -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                $fDir = Join-Path $_.FullName 'F'
+                if (Test-Path -LiteralPath $fDir) { $dirs.Add($fDir) | Out-Null }
+              }
+            }
+          }
+        }
+      }
     }
   }
   return $dirs.ToArray()
@@ -1346,15 +1360,6 @@ function Try-CopyCardViaClipboard {
             if ($MediaType -eq 'image' -and $fi.Name -notmatch '\.(png|jpe?g|webp|gif|bmp|heic)$') { continue }
             if ($MediaType -eq 'video' -and $fi.Name -notmatch '\.(mp4|mov|mkv|avi|webm|m4v)$') { continue }
             if ($fi.Name -match '\.(?:tmp|part|crdownload|downloading|lnk|db|db-wal|db-shm|ini)$') { continue }
-            if ($fi.Length -gt 47185920) {
-              $mbStr = "$([Math]::Round($fi.Length / 1048576.0, 1))MB"
-              $tag = if ($MediaType -eq 'video' -and $LabelHint) { "视频($LabelHint, $mbStr)" } else { "$($fi.Name) ($mbStr)" }
-              if (-not $script:SkippedLargeFiles.Contains($tag)) {
-                $script:SkippedLargeFiles.Add($tag) | Out-Null
-              }
-              $sawLarge = $true
-              continue
-            }
             $hash = Get-FileSha256 -Path $fi.FullName
             if ($hash -and $script:SeenContentHashes.Contains($hash)) {
               $sawDup = $true
@@ -1486,12 +1491,6 @@ function Try-CopyVisibleMediaCards {
       }
       $baseKey = if ($hasUniqueRt) { "file|rt|$($vi.RuntimeKey)" } else { "file|name|$fileName|$sizeLabel" }
       if ($script:CopiedCardKeys.Contains($baseKey)) { continue }
-      if ($expectedMb -gt 45.0) {
-        [void]$script:CopiedCardKeys.Add($baseKey)
-        $tag = "$fileName ($sizeLabel)"
-        if (-not $script:SkippedLargeFiles.Contains($tag)) { $script:SkippedLargeFiles.Add($tag) | Out-Null }
-        continue
-      }
       $shortName = if ($fileName.Length -gt 24) { "$($fileName.Substring(0, 24))…" } else { $fileName }
       $fileTargets.Add([pscustomobject]@{ Item = $vi; MediaType = 'file'; Key = $baseKey; Label = "附件：$shortName"; Hint = $fileName; ExpectedMb = $expectedMb }) | Out-Null
       continue
@@ -1654,12 +1653,7 @@ function Try-DownloadMissingFileCards {
 
       if ($null -ne $downloadedVid) {
         if ($vi.RuntimeKey) { [void]$script:CopiedCardKeys.Add("video|rt|$($vi.RuntimeKey)") }
-        if ($downloadedVid.Length -gt 47185920) {
-          $mbStr = "$([Math]::Round($downloadedVid.Length / 1048576.0, 1))MB"
-          $script:SkippedLargeFiles.Add("视频($durLabel, $mbStr)") | Out-Null
-        } else {
-          Add-CapturedFile -Path $downloadedVid.FullName -Kind 'file'
-        }
+        Add-CapturedFile -Path $downloadedVid.FullName -Kind 'file'
       } else {
         $copiedOk = $false
         if ($script:RunTimer.Elapsed.TotalSeconds -lt $script:CopyMediaDeadlineSec) {
@@ -1703,11 +1697,6 @@ function Try-DownloadMissingFileCards {
 
     $dedupeKey = "$fileName|$sizeLabel"
     if (-not $script:AttemptedDownloadKeys.Add($dedupeKey)) { continue }
-
-    if ($expectedMb -gt 45.0) {
-      $script:SkippedLargeFiles.Add("$fileName ($sizeLabel)") | Out-Null
-      continue
-    }
 
     # 卡片明确标为未下载，不能把同名历史文件当作本次附件。
     $vr = $vi.Rect
@@ -2199,6 +2188,7 @@ function Invoke-WeChatVisualFallback {
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = $pyCmd.Source
   $argList = New-Object System.Collections.Generic.List[string]
+  $argList.Add('-u')
   $argList.Add('-X')
   $argList.Add('utf8')
   $argList.Add('"' + $visualScript.Replace('"', '\"') + '"')
@@ -2240,7 +2230,8 @@ function Invoke-WeChatVisualFallback {
     while ($null -ne ($line = $proc.StandardOutput.ReadLine())) {
       $trim = $line.Trim()
       if ($trim.StartsWith('@@PROGRESS@@ ')) {
-        Write-Output $trim
+        [Console]::Out.WriteLine($trim)
+        [Console]::Out.Flush()
       } elseif ($trim.StartsWith('{') -and $trim.EndsWith('}')) {
         $lastJson = $trim
       }

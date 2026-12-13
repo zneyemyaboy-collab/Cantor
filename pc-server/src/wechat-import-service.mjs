@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
-import { copyFile, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, link, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -10,9 +10,8 @@ const REPO_ROOT = resolve(MODULE_DIR, "..", "..");
 const DEFAULT_SCRIPT_PATH = resolve(REPO_ROOT, "scripts", "capture-wechat-record.ps1");
 
 const MAX_CAPTURED_FILES = 10;
-const MAX_SINGLE_FILE_BYTES = 45 * 1024 * 1024;
 const MAX_INBOX_ITEMS = 20;
-const CAPTURE_TIMEOUT_MS = 105_000;
+const CAPTURE_TIMEOUT_MS = 600_000;
 const PROGRESS_LINE_PREFIX = "@@PROGRESS@@ ";
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp)$/i;
 const BATCH_ID_RE = /^[0-9a-zA-Z_-]{10,48}$/;
@@ -88,6 +87,7 @@ export function formatByteSize(bytes) {
   if (!Number.isFinite(n) || n <= 0) return "0 B";
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KB`;
+  if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
@@ -293,6 +293,14 @@ function runPowerShellCapture({
               active: true,
               pct: Math.max(0, Math.min(100, Math.round(Number(prog.pct || 0)))),
               label: String(prog.label || "").trim(),
+              ...(prog.stage ? { stage: String(prog.stage) } : {}),
+              ...(prog.fileName ? { fileName: String(prog.fileName) } : {}),
+              ...(Number.isFinite(Number(prog.downloadedBytes)) ? { downloadedBytes: Number(prog.downloadedBytes) } : {}),
+              ...(Number.isFinite(Number(prog.totalBytes)) ? { totalBytes: Number(prog.totalBytes) } : {}),
+              ...(Number.isFinite(Number(prog.filePct)) ? { filePct: Number(prog.filePct) } : {}),
+              ...(Number.isFinite(Number(prog.speedBps)) ? { speedBps: Number(prog.speedBps) } : {}),
+              ...(Number.isFinite(Number(prog.fileIndex)) ? { fileIndex: Number(prog.fileIndex) } : {}),
+              ...(Number.isFinite(Number(prog.fileTotal)) ? { fileTotal: Number(prog.fileTotal) } : {}),
             });
           }
         } catch {}
@@ -358,6 +366,7 @@ export class WeChatImportService {
   #inFlight = null;
   #inFlightId = "";
   #inFlightKey = "";
+  #inFlightProgress = null;
   #receipts = new Map();
   #saveTail = Promise.resolve();
 
@@ -441,6 +450,11 @@ export class WeChatImportService {
 
   listItems() {
     return this.#items.slice(0, MAX_INBOX_ITEMS);
+  }
+
+  getActiveProgress() {
+    if (!this.#inFlight || !this.#inFlightProgress || !this.#inFlightProgress.active) return null;
+    return { ...this.#inFlightProgress };
   }
 
   // Only the matching manual request can be recovered. Do not substitute the
@@ -623,6 +637,7 @@ export class WeChatImportService {
         this.#inFlight = null;
         this.#inFlightId = "";
         this.#inFlightKey = "";
+        this.#inFlightProgress = null;
       }
     }
   }
@@ -634,7 +649,9 @@ export class WeChatImportService {
     }
     const emitProg = (prog) => {
       if (fromWatcher) return;
-      try { this.#onProgress({ ...prog, captureRequestId, mode: "transfer", at: Date.now() }); } catch {}
+      const payload = { ...prog, captureRequestId, mode: "transfer", at: Date.now() };
+      this.#inFlightProgress = payload.active ? payload : null;
+      try { this.#onProgress(payload); } catch {}
     };
     const root = this.getInboxRoot();
     if (!BATCH_ID_RE.test(batchId) || dirname(batchDir) !== root || basename(batchDir) !== batchId) {
@@ -733,14 +750,12 @@ export class WeChatImportService {
     const stagedFiles = [];
     const usedNames = new Set();
     let unavailable = 0;
-    let oversized = 0;
     let excess = 0;
     for (const item of rawFiles) {
       if (stagedFiles.length >= MAX_CAPTURED_FILES) { excess++; continue; }
       const srcPath = typeof item === "string" ? item : String(item?.path || "").trim();
       const st = srcPath && await stat(srcPath).catch(() => null);
       if (!st || !st.isFile() || st.size <= 0) { unavailable++; continue; }
-      if (st.size > MAX_SINGLE_FILE_BYTES) { oversized++; continue; }
 
       const preferred = sanitizeFileName(item?.name || basename(srcPath), `file-${stagedFiles.length + 1}`);
       const ext = extname(preferred);
@@ -755,10 +770,16 @@ export class WeChatImportService {
         if (dirname(finalPath) !== batchDir) throw new Error("无效的附件名称");
         if (resolve(srcPath) === finalPath) break;
         try {
-          await copyFile(srcPath, finalPath, constants.COPYFILE_EXCL);
+          await link(srcPath, finalPath);
           break;
-        } catch (err) {
-          if (err.code !== "EEXIST") throw err;
+        } catch (linkErr) {
+          if (linkErr?.code === "EEXIST") continue;
+          try {
+            await copyFile(srcPath, finalPath, constants.COPYFILE_EXCL);
+            break;
+          } catch (err) {
+            if (err.code !== "EEXIST") throw err;
+          }
         }
       }
       usedNames.add(fileName.toLowerCase());
@@ -777,7 +798,6 @@ export class WeChatImportService {
     }
 
     if (unavailable) warnings.push(`${unavailable} 个附件未找到或为空。`);
-    if (oversized) warnings.push(`${oversized} 个附件超过单文件 45 MB 上限。`);
     if (excess) warnings.push(`${excess} 个附件超出本次 ${MAX_CAPTURED_FILES} 个附件上限。`);
     if (!rawText && !stagedFiles.length) return failed(warnings.join(" ") || "文件传输助手暂无可读取的内容。");
     const recordTitle = String(raw.recordTitle || "").trim();

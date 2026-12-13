@@ -253,7 +253,7 @@ const state = {
   wxAttachments: [],
   wxCapturedFiles: [],
   wxInboxItems: [],
-  wxSelection: "record",
+  wxSelection: "latest",
   wxPendingAckId: "",
   wxTargetSelection: false,
   wxConfig: {
@@ -7659,6 +7659,9 @@ async function syncWeChatInboxFromServer() {
     state.wxTargetSelection = res?.capabilities?.targetSelection === true;
     if (res?.config) state.wxConfig = { ...state.wxConfig, ...res.config };
     if (Array.isArray(res?.items)) state.wxInboxItems = res.items;
+    if (res?.activeProgress?.active && (!wxCaptureRequestId || res.activeProgress.captureRequestId === wxCaptureRequestId)) {
+      applyServerWxProgress(res.activeProgress);
+    }
     renderWxConfigUi();
     renderWxInboxList();
   } catch {}
@@ -7848,6 +7851,8 @@ async function handleWxAddLocalFiles(fileList) {
 let wxProgressCreepTimer = null;
 let wxProgressHideTimer = null;
 let wxCurrentProgressPct = 0;
+let wxHasRealServerProgress = false;
+let wxLastServerProgressAt = 0;
 
 function stopWxProgressTimers() {
   clearInterval(wxProgressCreepTimer);
@@ -7873,19 +7878,46 @@ function renderWxProgressBar(pct, label = "", { error = false, monotonic = false
   if (label) lblEl.textContent = label;
 }
 
+function applyServerWxProgress(prog) {
+  if (!prog || !prog.active) return;
+  wxHasRealServerProgress = true;
+  wxLastServerProgressAt = Date.now();
+  if (wxProgressCreepTimer) {
+    clearInterval(wxProgressCreepTimer);
+    wxProgressCreepTimer = null;
+  }
+  const allowDown = prog.stage === "downloading";
+  renderWxProgressBar(prog.pct, prog.label || "正在抓取…", { error: false, monotonic: !allowDown });
+  const btn = $("wxCaptureTransferBtn");
+  if (btn && wxCaptureRequestId) {
+    if (prog.stage === "downloading" && Number.isFinite(Number(prog.filePct))) {
+      btn.textContent = `正在下载附件 ${Math.round(Number(prog.filePct))}%…`;
+    } else if (prog.pct >= 40) {
+      btn.textContent = `正在抓取 ${Math.round(Number(prog.pct))}%…`;
+    }
+  }
+}
+
 function startWxProgressBar(initialLabel = "正在启动「文件传输助手」采集…") {
   stopWxProgressTimers();
   wxCurrentProgressPct = 0;
-  renderWxProgressBar(8, initialLabel, { error: false, monotonic: false });
+  wxHasRealServerProgress = false;
+  wxLastServerProgressAt = 0;
+  renderWxProgressBar(6, initialLabel, { error: false, monotonic: false });
+  // Only creep gently up to 20% before real PC progress arrives; never hijack real download %!
   wxProgressCreepTimer = setInterval(() => {
-    if (wxCurrentProgressPct >= 90) return;
-    const step = wxCurrentProgressPct < 45 ? 4 : (wxCurrentProgressPct < 75 ? 2 : 1);
-    renderWxProgressBar(Math.min(90, wxCurrentProgressPct + step), "", { monotonic: true });
-  }, 650);
+    if (wxHasRealServerProgress || wxCurrentProgressPct >= 20) {
+      clearInterval(wxProgressCreepTimer);
+      wxProgressCreepTimer = null;
+      return;
+    }
+    renderWxProgressBar(Math.min(20, wxCurrentProgressPct + 2), "", { monotonic: true });
+  }, 750);
 }
 
 function finishWxProgressBar({ ok = true, label = "" } = {}) {
   stopWxProgressTimers();
+  wxHasRealServerProgress = false;
   renderWxProgressBar(ok ? 100 : Math.max(12, wxCurrentProgressPct), label || (ok ? "抓取完成" : "抓取未完成"), { error: !ok, monotonic: false });
   wxProgressHideTimer = setTimeout(() => {
     const wrap = $("wxProgressWrap");
@@ -7913,7 +7945,7 @@ function renderCaptureOptions() {
   }
   const keyword = Boolean(input?.value.trim());
   const label = choice === "record" ? (keyword ? "抓取匹配的合并记录" : "一键抓取最新合并记录")
-    : keyword ? "抓取最近匹配的一条" : choice === "latest" ? "抓取最新一条" : "抓取最近一组消息";
+    : keyword ? "抓取最近匹配的一条" : choice === "latest" ? "一键抓取最新一条消息" : "抓取最近一组消息";
   const button = $("wxCaptureTransferBtn");
   if (button) button.textContent = busy ? "正在抓取…" : label;
   for (const id of ["wxCaptureTransferBtn", "wxShotToggleChip", "wxSubmitBtn", "wxFillDraftBtn", "wxClearInboxBtn"]) {
@@ -8017,15 +8049,21 @@ async function triggerPcWeChatCapture() {
       // A broken response does not tell us whether desktop capture started.
       // Never activate the desktop twice. Look up only this exact request.
       if (!res) {
-        renderWxProgressBar(Math.max(wxCurrentProgressPct, 58), "公网抖动，正在自动回查电脑抓取结果…", { monotonic: true });
-        setWxCaptureStatus("连接中断，正在核对本次抓取结果…", "warn");
+        const recentReal = (Date.now() - wxLastServerProgressAt) < 6_000;
+        if (!recentReal) {
+          renderWxProgressBar(Math.max(wxCurrentProgressPct, 48), "电脑端仍在处理大文件或公网切换，正在同步实时进度…", { monotonic: true });
+        }
+        setWxCaptureStatus("电脑端仍在采集/下载附件，正在持续同步进度…", "warn");
         const recovered = await recoverWeChatCaptureResult({
           captureRequestId: payload.captureRequestId,
           fetchInbox: () => apiGet("/api/wechat/inbox?captureRequestId=" + encodeURIComponent(payload.captureRequestId)),
-          maxWaitMs: 95_000,
-          intervalMs: 2_000,
+          maxWaitMs: 580_000,
+          intervalMs: 1_500,
+          onProgress: (prog) => applyServerWxProgress(prog),
           onPoll: (attempt) => {
-            renderWxProgressBar(Math.min(94, 60 + attempt * 2), `公网抖动，正在回查电脑抓取结果（第 ${attempt} 次）…`, { monotonic: true });
+            if ((Date.now() - wxLastServerProgressAt) >= 6_000) {
+              renderWxProgressBar(Math.min(94, Math.max(wxCurrentProgressPct, 50)), `正在同步电脑抓取与下载进度（第 ${attempt} 次）…`, { monotonic: true });
+            }
           },
         });
         if (recovered.recovered && recovered.res) {
@@ -8410,8 +8448,10 @@ function bindSseEvents(listen) {
   listen("wechat_capture_progress", (ev) => {
     try {
       const prog = JSON.parse(ev.data || "{}");
-      if (wxCaptureRequestId && prog.captureRequestId === wxCaptureRequestId && prog.active) {
-        renderWxProgressBar(prog.pct, prog.label || "正在抓取…", { error: false, monotonic: true });
+      if (prog.active && (!wxCaptureRequestId || prog.captureRequestId === wxCaptureRequestId)) {
+        applyServerWxProgress(prog);
+      } else if (prog.active === false && !wxCaptureRequestId && wxCurrentProgressPct > 0) {
+        finishWxProgressBar({ ok: !prog.error, label: prog.label || "" });
       }
     } catch {}
   });

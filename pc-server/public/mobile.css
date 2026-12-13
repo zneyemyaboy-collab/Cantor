@@ -4425,7 +4425,7 @@ button, input, textarea, select {
 
 .wx-progress-head {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
   font-size: 11.5px;
@@ -4434,9 +4434,9 @@ button, input, textarea, select {
 
 .wx-progress-label {
   min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  line-height: 1.38;
+  word-break: break-word;
 }
 
 .wx-progress-pct {

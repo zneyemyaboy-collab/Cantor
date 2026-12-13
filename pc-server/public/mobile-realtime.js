@@ -220,6 +220,7 @@ export async function recoverWeChatCaptureResult({
   now = Date.now,
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
   onPoll = null,
+  onProgress = null,
 } = {}) {
   const deadline = now() + Math.max(0, Number(maxWaitMs) || 0);
   let attempt = 0;
@@ -231,6 +232,9 @@ export async function recoverWeChatCaptureResult({
       const inbox = await fetchInbox();
       if (inbox && typeof inbox === "object") {
         lastInbox = inbox;
+        if (inbox.activeProgress?.active && (!captureRequestId || inbox.activeProgress.captureRequestId === captureRequestId)) {
+          onProgress?.(inbox.activeProgress);
+        }
         const items = Array.isArray(inbox.items) ? inbox.items : [];
         const receipt = inbox.captureResult;
         if (captureRequestId && receipt?.captureRequestId === captureRequestId &&

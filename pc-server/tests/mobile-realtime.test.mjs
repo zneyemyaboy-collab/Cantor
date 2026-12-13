@@ -313,3 +313,40 @@ test("exact WeChat receipt takes precedence over history, including explicit fai
     assert.equal(outcome.res.warning, mine.warning);
   }
 });
+
+test("recoverWeChatCaptureResult forwards live activeProgress snapshots during long downloads", async () => {
+  let n = 0;
+  const seen = [];
+  const outcome = await recoverWeChatCaptureResult({
+    captureRequestId: "mine",
+    now: () => n,
+    sleep: async () => {},
+    maxWaitMs: 5,
+    onProgress: (p) => seen.push(p),
+    fetchInbox: async () => {
+      n += 1;
+      if (n === 1) {
+        return {
+          items: [],
+          captureResult: { captureRequestId: "mine", pending: true },
+          activeProgress: { active: true, captureRequestId: "mine", pct: 68, stage: "downloading", filePct: 42, label: "下载 素材.pptx · 42%" },
+        };
+      }
+      if (n === 2) {
+        return {
+          items: [],
+          captureResult: { captureRequestId: "mine", pending: true },
+          activeProgress: { active: true, captureRequestId: "other", pct: 90, label: "ignore other request" },
+        };
+      }
+      return {
+        items: [{ id: "wx_1", captureRequestId: "mine", text: "完成", ok: true }],
+        captureResult: { id: "wx_1", captureRequestId: "mine", text: "完成", ok: true },
+      };
+    },
+  });
+  assert.equal(outcome.recovered, true);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].filePct, 42);
+  assert.equal(seen[0].stage, "downloading");
+});
