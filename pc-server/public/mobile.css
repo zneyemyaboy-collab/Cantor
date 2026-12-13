@@ -1795,7 +1795,7 @@ button, input, textarea, select {
   width: auto;
   max-width: 100%;
   height: auto;
-  border: 1px solid var(--border);
+  border: none;
   border-radius: 12px;
   background: transparent;
 }
@@ -3806,46 +3806,96 @@ button, input, textarea, select {
 .gallery-rail::-webkit-scrollbar { display: none; }
 
 .gallery-page {
+  /* The page snaps at full width. The photos inside it keep their natural
+     aspect ratios and pack towards the leading edge, without a matte. */
+  --page-limit: clamp(196px, 67vw, 284px);
+  --tile-width: calc((100cqw - 6px) / 2);
+  --tile-height: calc((var(--page-limit) - 6px) / 2);
+  container-type: inline-size;
   display: grid;
   flex: 0 0 100%;
   min-width: 0;
-  height: clamp(196px, 67vw, 284px);
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  grid-auto-rows: minmax(0, 1fr);
-  gap: 8px;
+  height: var(--page-limit);
+  grid-template-columns: max-content max-content;
+  grid-auto-rows: max-content;
+  place-items: start;
+  place-content: start;
+  gap: 6px;
   scroll-snap-align: start;
   scroll-snap-stop: always;
 }
 
-.gallery-page[data-size="2"]:only-child { height: clamp(108px, 35vw, 154px); }
-.gallery-page[data-size="1"] { grid-template-columns: 1fr; }
-.gallery-page[data-size="3"]:not(.wide-first) > :first-child { grid-row: 1 / 3; }
-.gallery-page.wide-first > :first-child { grid-column: 1 / 3; }
-.gallery:not(.is-trace-surface, .is-trace-inline) .gallery-page { height: clamp(294px, 90vw, 376px); }
-.gallery:not(.is-trace-surface, .is-trace-inline) .gallery-page[data-size="2"]:only-child { height: clamp(154px, 46vw, 188px); }
+.gallery-page:only-child { height: auto; }
+.gallery-page[data-size="2"] { --tile-height: var(--page-limit); }
+.gallery-page[data-size="2"]:only-child { --tile-height: clamp(120px, 44vw, 190px); }
+.gallery-page[data-size="1"] { --tile-width: 100cqw; --tile-height: var(--page-limit); }
+.gallery-page[data-size="3"]:not(.wide-first) > :first-child {
+  grid-row: 1 / 3;
+  --tile-height: var(--page-limit);
+}
+.gallery-page.wide-first > :first-child {
+  grid-column: 1 / 3;
+  --tile-width: 100cqw;
+  --tile-height: calc(var(--page-limit) * 2 / 3);
+}
+.gallery-page.wide-first > :not(:first-child) {
+  --tile-height: calc(var(--page-limit) / 3 - 6px);
+}
+
+@supports not (width: 1cqw) {
+  .gallery-page { --tile-width: min(42vw, 132px); }
+  .gallery-page[data-size="1"], .gallery-page.wide-first > :first-child { --tile-width: min(84vw, 264px); }
+}
+
+.gallery:not(.is-trace-surface, .is-trace-inline) .gallery-page:not(:only-child) {
+  height: calc(var(--page-limit) + 82px);
+}
 
 .gallery-page .media-card {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
+  border: none;
+  background: transparent;
   min-width: 0;
 }
 
+.media-stack:not(.is-grid) .media-card:not(.is-trace-card):has(.media-img-btn) {
+  width: fit-content;
+  max-width: 100%;
+  align-self: flex-start;
+  background: transparent;
+  border: 0;
+}
+
+.media-stack:not(.is-grid) .media-card:not(.is-trace-card) .media-img-btn,
+.media-stack:not(.is-grid) .media-card:not(.is-trace-card) .media-img {
+  width: auto;
+  max-width: 100%;
+  border-radius: 12px;
+  background: transparent;
+}
+
+.media-stack:not(.is-grid) .media-card:has(.media-img-btn) .media-footer,
+.gallery-page .media-footer {
+  width: 0;
+  min-width: 100%;
+  padding-inline: 0;
+  border: 0;
+}
+
 .gallery-page .media-img-btn {
-  flex: 1;
-  min-height: 0;
+  background: transparent;
   position: relative;
   cursor: zoom-in;
 }
 
-.media-stack.gallery .gallery-page .media-card.is-compact .media-img,
-.lightbox-grid img {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  max-height: none;
+.media-stack.gallery .gallery-page .media-card.is-compact .media-img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: var(--tile-width);
+  max-height: var(--tile-height);
   object-fit: contain;
+  object-position: left top;
+  background: transparent;
   user-select: none;
   -webkit-user-drag: none;
 }
@@ -3908,18 +3958,30 @@ button, input, textarea, select {
 .lightbox-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
+  place-items: start;
+  align-content: start;
+  gap: 6px;
   padding: 10px 16px calc(18px + var(--safe-bottom));
   overflow-y: auto;
   overscroll-behavior: contain;
 }
 
+.lightbox-grid img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 55vh;
+  object-fit: contain;
+}
+
 .lightbox-grid button {
   position: relative;
-  aspect-ratio: 4 / 3;
+  max-width: 100%;
   border-radius: 12px;
   border: 0;
-  background: #232220;
+  padding: 0;
+  background: transparent;
   overflow: hidden;
   cursor: zoom-in;
 }

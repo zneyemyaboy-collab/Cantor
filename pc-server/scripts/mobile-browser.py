@@ -177,7 +177,7 @@ def check_gallery(page, prefix, provider, width, errors):
     name="Antigravity" if provider=="antigravity" else "Codex"
     def shot(kind):
         if args.screens:
-            page.screenshot(path=str(args.screens / f"Cantor_会话对照_{name}_{width}_{kind}_v4.png"))
+            page.screenshot(path=str(args.screens / f"Cantor_会话对照_{name}_{width}_{kind}_v5.png"))
     ev("""provider => {
         const f=fixture, a=provider==='antigravity';
         const image=i=>({kind:"image",path:"C:/workspace/valley-study-"+i+".png"});
@@ -300,6 +300,18 @@ def check_gallery(page, prefix, provider, width, errors):
             page.wait_for_timeout(400)
         finally:
             session.detach()
+    # No matte or border even if the source proportions differ from a tile.
+    wait('Array.from(document.querySelectorAll("#chatStream .gallery-page:first-child img")).every(i=>i.naturalWidth>0)')
+    assert gallery.locator(".gallery-page:first-child").evaluate("""p=>{
+      const cards=[...p.children], [a,b]=cards.map(el=>el.getBoundingClientRect());
+      return Math.abs(a.x-p.getBoundingClientRect().x)<1 && Math.abs(b.left-a.right-6)<1
+        && cards.every(card=>{
+          const img=card.querySelector("img");
+          return getComputedStyle(img).objectFit==="contain" && getComputedStyle(card).borderWidth==="0px"
+            && img.clientWidth===card.clientWidth && img.clientHeight===card.clientHeight
+            && Math.abs(img.clientWidth-img.clientHeight*img.naturalWidth/img.naturalHeight)<1.5;
+        });
+    }""")
     shot("首屏")
     swipe(rail)
     at("5–8 / 10")
@@ -314,6 +326,7 @@ def check_gallery(page, prefix, provider, width, errors):
     at("5–8 / 10")
     gallery.locator(".media-img-btn").nth(7).click()
     assert page.locator("#lightboxCounter").inner_text()=="8 / 10"
+    assert page.locator("#lightboxImg").evaluate("i=>getComputedStyle(i).objectFit")=="contain"
     swipe(page.locator("#lightboxStage"))
     assert page.locator("#lightboxCounter").inner_text()=="9 / 10"
     assert "series-9.png" in page.locator("#lightboxImg").get_attribute("src")
@@ -332,6 +345,7 @@ def check_gallery(page, prefix, provider, width, errors):
     assert rail.bounding_box()["height"]==height
     gallery.locator("[data-gallery-all]").click()
     assert page.locator("#lightboxGrid button").count()==13
+    assert page.locator("#lightboxGrid img").first.evaluate("i=>getComputedStyle(i).objectFit")=="contain"
     page.locator("#lightboxGrid button").last.click()
     assert page.locator("#lightboxCounter").inner_text()=="13 / 13"
     page.locator("#lightboxCloseBtn").click()

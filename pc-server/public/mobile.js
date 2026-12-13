@@ -9217,11 +9217,11 @@ function bindEvents() {
       }
     }
   };
-  // A single portrait can grow as it decodes. Follow only at the live
+  // Natural-size images can grow as they decode. Follow only at the live
   // edge, never while reading history or after switching conversations.
   let pendingMediaFrame = 0;
   $("chatScroll")?.addEventListener("load", (e) => {
-    if (!state.autoScroll || e.target.tagName !== "IMG" || !e.target.closest(".is-trace-surface:not(.is-grid)")) return;
+    if (!state.autoScroll || e.target.tagName !== "IMG" || !e.target.closest(".media-stack:not(.is-grid), .gallery-page:only-child")) return;
     if (pendingMediaFrame) return;
     const view = viewVersion;
     pendingMediaFrame = requestAnimationFrame(() => {
