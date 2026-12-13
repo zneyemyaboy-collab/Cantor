@@ -8,6 +8,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.SurfaceTexture
 import android.graphics.Typeface
@@ -75,7 +76,10 @@ class LoomaJsBridge(
     private val onDownload: (String, String) -> Unit,
     private val onRequestNotificationPermission: () -> Unit,
     private val onGetNotificationPermission: () -> String,
-    private val onShowNotification: (String) -> Unit
+    private val onShowNotification: (String) -> Unit,
+    private val onConsumeShare: () -> String,
+    private val onReadShareChunk: (String, Double, Double) -> String,
+    private val onReleaseShareFiles: (String) -> Unit
 ) {
     @JavascriptInterface
     fun openScanner() = onScan()
@@ -103,6 +107,16 @@ class LoomaJsBridge(
 
     @JavascriptInterface
     fun showNotification(payloadJson: String) = onShowNotification(payloadJson)
+
+    @JavascriptInterface
+    fun consumePendingShare(): String = onConsumeShare()
+
+    @JavascriptInterface
+    fun readSharedFileChunk(token: String, offset: Double, length: Double): String =
+        onReadShareChunk(token, offset, length)
+
+    @JavascriptInterface
+    fun releaseSharedFiles(tokensJson: String) = onReleaseShareFiles(tokensJson)
 }
 
 class MainActivity : AppCompatActivity() {
@@ -114,6 +128,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var welcomeOverlay: LinearLayout
     private lateinit var offlineOverlay: LinearLayout
     private lateinit var offlineMsgView: TextView
+    private lateinit var offlineAltBtn: Button
     private lateinit var splashOverlay: FrameLayout
     private lateinit var splashTextureView: TextureView
     private lateinit var splashEndPosterView: ImageView
@@ -126,16 +141,26 @@ class MainActivity : AppCompatActivity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var profiles: MutableList<ConnectionProfile> = mutableListOf()
+    @Volatile
     private var activeProfile: ConnectionProfile? = null
     private var triedAutoReauthProfileId: String = ""
     private val lineProbeExecutor = Executors.newFixedThreadPool(4)
+    private val shareExecutor = Executors.newSingleThreadExecutor()
+    private val shareLock = Any()
+    private var pendingSharePayload: StagedSharePayload? = null
+    @Volatile
+    private var pageGeneration = 0
+    @Volatile
+    private var isPageLoading = false
+    @Volatile
+    private var currentPageUrl: String = ""
     private var lineCheckEpoch = 0
     private var lineCheckTask: Runnable? = null
     private var lineMonitoring = false
     private var lineFailures = 0
     private var lineLatencyMs = -1L
     private var lineNavigationFailed = false
-    private var lineRecoveryAttempted = false
+    private var lineRecoveryDelayMs = 1_000L
     private var isDarkTheme: Boolean = false
     private var lastBackAt: Long = 0L
     private var lastTopSafeTapAt: Long = 0L
@@ -147,6 +172,7 @@ class MainActivity : AppCompatActivity() {
     private var nextNotificationId: Int = 2000
 
     private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingFileGeneration: Int = 0
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -158,9 +184,10 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         val cb = pendingFileCallback ?: return@registerForActivityResult
+        val generation = pendingFileGeneration
         pendingFileCallback = null
         val data = result.data
-        if (result.resultCode != RESULT_OK || data == null) {
+        if (generation != pageGeneration || result.resultCode != RESULT_OK || data == null) {
             cb.onReceiveValue(null)
             return@registerForActivityResult
         }
@@ -208,6 +235,9 @@ class MainActivity : AppCompatActivity() {
         } else {
             showWelcomeState()
         }
+        if (isShareIntent(intent)) {
+            enqueueShareIntent(intent)
+        }
 
         startLaunchSplash()
     }
@@ -223,6 +253,9 @@ class MainActivity : AppCompatActivity() {
         val incomingUrl = extractPairUrl(intent)
         if (incomingUrl.isNotEmpty()) {
             handleIncomingEndpoint(incomingUrl)
+        }
+        if (isShareIntent(intent)) {
+            enqueueShareIntent(intent)
         }
     }
 
@@ -245,6 +278,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         lineProbeExecutor.shutdownNow()
+        shareExecutor.shutdownNow()
         mainHandler.removeCallbacksAndMessages(null)
         releaseSplashPlayer()
         webView.destroy()
@@ -342,7 +376,7 @@ class MainActivity : AppCompatActivity() {
         settings.allowFileAccess = false
         settings.allowContentAccess = true
         settings.mediaPlaybackRequiresUserGesture = false
-        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         settings.loadWithOverviewMode = true
         settings.useWideViewPort = true
         settings.setSupportZoom(false)
@@ -371,7 +405,14 @@ class MainActivity : AppCompatActivity() {
             onDownload = { url, fileName -> mainHandler.post { startNativeDownload(url, fileName) } },
             onRequestNotificationPermission = { mainHandler.post { requestNativeNotificationPermission() } },
             onGetNotificationPermission = { getNativeNotificationPermission() },
-            onShowNotification = { payloadJson -> mainHandler.post { showNativeNotification(payloadJson) } }
+            onShowNotification = { payloadJson -> mainHandler.post { showNativeNotification(payloadJson) } },
+            onConsumeShare = { consumePendingSharePayload() },
+            onReadShareChunk = { token, offset, length ->
+                readSharedFileChunk(ensureSharedInboxDir(applicationContext), token, offset, length)
+            },
+            onReleaseShareFiles = { tokensJson ->
+                releaseSharedFiles(ensureSharedInboxDir(applicationContext), tokensJson)
+            }
         )
         // Expose both HarmonyBridge (shared with /m mobile.js) and LoomaBridge
         wv.addJavascriptInterface(bridge, "HarmonyBridge")
@@ -379,27 +420,47 @@ class MainActivity : AppCompatActivity() {
 
         wv.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                val target = request?.url ?: return false
-                val scheme = target.scheme?.lowercase() ?: ""
-                if (scheme == "http" || scheme == "https") {
-                    val activeHost = activeProfile?.let { Uri.parse(it.origin).host }
-                    if (activeHost != null && target.host.equals(activeHost, ignoreCase = true)) {
-                        return false
-                    }
-                    // Open external docs/links in system browser
-                    runCatching { startActivity(Intent(Intent.ACTION_VIEW, target)) }
-                    return true
+                if (request?.isForMainFrame != true) return false
+                val target = request.url ?: return false
+                val urlStr = target.toString()
+                val profile = activeProfile
+                if (urlStr == "about:blank" || (profile != null && matchesProfile(profile, urlStr))) {
+                    return false
                 }
-                return false
+                // Do not replace the paired app with another site or a late
+                // redirect from a previously selected computer.
+                val scheme = target.scheme?.lowercase().orEmpty()
+                if (request.hasGesture() && !request.isRedirect && (scheme == "http" || scheme == "https")) {
+                    runCatching { startActivity(Intent(Intent.ACTION_VIEW, target)) }
+                }
+                return true
+            }
+
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                val profile = activeProfile
+                if (!url.isNullOrEmpty() && url != "about:blank" && profile != null && !matchesProfile(profile, url)) {
+                    return
+                }
+                pageGeneration += 1
+                isPageLoading = true
+                if (!url.isNullOrEmpty()) currentPageUrl = url
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                val profile = activeProfile
+                if (!url.isNullOrEmpty() && url != "about:blank" && profile != null && !matchesProfile(profile, url)) {
+                    return
+                }
+                isPageLoading = false
+                if (!url.isNullOrEmpty()) currentPageUrl = url
                 runCatching { CookieManager.getInstance().flush() }
                 if (!url.isNullOrEmpty() && url != "about:blank") {
                     splashPageReady = true
                     tryDismissSplash()
                     deliverPendingThreadToWeb()
+                    notifyWebPendingShare()
                 }
             }
 
@@ -410,10 +471,16 @@ class MainActivity : AppCompatActivity() {
             ) {
                 super.onReceivedError(view, request, error)
                 if (request?.isForMainFrame == true) {
+                    val reqUrl = request.url?.toString().orEmpty()
+                    val profile = activeProfile
+                    if (profile != null && reqUrl.isNotEmpty() && !matchesProfile(profile, reqUrl)) {
+                        return
+                    }
                     val code = error?.errorCode ?: -1
-                    lineNavigationFailed = true
-                    offlineMsgView.text = "暂时无法连接电脑 ($code)"
-                    offlineOverlay.visibility = View.VISIBLE
+                    if (code == -3) return
+                    isPageLoading = false
+                    noteNavigationFailure()
+                    showOfflineOverlay("暂时无法连接电脑 ($code)")
                     splashPageReady = true
                     tryDismissSplash()
                 }
@@ -428,8 +495,11 @@ class MainActivity : AppCompatActivity() {
                 if (request?.isForMainFrame == true) {
                     val status = errorResponse?.statusCode ?: 0
                     val reqUrl = request.url?.toString().orEmpty()
+                    val profile = activeProfile
+                    if (profile != null && reqUrl.isNotEmpty() && !matchesProfile(profile, reqUrl)) {
+                        return
+                    }
                     if (status == 401 || status == 403) {
-                        val profile = activeProfile
                         if (
                             profile != null
                             && profile.connectUrl.contains("/connect/")
@@ -440,16 +510,16 @@ class MainActivity : AppCompatActivity() {
                             loadIntoWeb(profile.connectUrl)
                             return
                         }
-                        offlineMsgView.text = formatHttpErrorMessage(status)
-                        offlineOverlay.visibility = View.VISIBLE
+                        isPageLoading = false
+                        showOfflineOverlay(formatHttpErrorMessage(status))
                         splashPageReady = true
                         tryDismissSplash()
                         return
                     }
                     if (status >= 500) {
-                        lineNavigationFailed = true
-                        offlineMsgView.text = formatHttpErrorMessage(status)
-                        offlineOverlay.visibility = View.VISIBLE
+                        isPageLoading = false
+                        noteNavigationFailure()
+                        showOfflineOverlay(formatHttpErrorMessage(status))
                         splashPageReady = true
                         tryDismissSplash()
                     }
@@ -462,9 +532,9 @@ class MainActivity : AppCompatActivity() {
                 super.onReceivedTitle(view, title)
                 val clean = title?.trim().orEmpty()
                 if (isDeadTunnelTitle(clean)) {
-                    lineNavigationFailed = true
-                    offlineMsgView.text = "公网隧道或服务端已断开 ($clean)\n请切换备用线路或重新扫码"
-                    offlineOverlay.visibility = View.VISIBLE
+                    isPageLoading = false
+                    noteNavigationFailure()
+                    showOfflineOverlay("公网隧道或服务端已断开 ($clean)\n请切换备用线路或重新扫码")
                     splashPageReady = true
                     tryDismissSplash()
                 }
@@ -477,6 +547,7 @@ class MainActivity : AppCompatActivity() {
             ): Boolean {
                 pendingFileCallback?.onReceiveValue(null)
                 pendingFileCallback = filePathCallback
+                pendingFileGeneration = pageGeneration
                 val acceptTypes = fileChooserParams?.acceptTypes
                     ?.map { it.trim() }
                     ?.filter { it.isNotEmpty() }
@@ -485,7 +556,7 @@ class MainActivity : AppCompatActivity() {
                 val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = if (isImageOnly) "image/*" else "*/*"
-                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, !isImageOnly)
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                 }
                 return try {
                     fileChooserLauncher.launch(Intent.createChooser(intent, if (isImageOnly) "选择图片" else "选择附件"))
@@ -602,6 +673,21 @@ class MainActivity : AppCompatActivity() {
                     bottomMargin = dp(10)
                 }
             })
+
+            offlineAltBtn = pillButton("切换备用线路", primary = false) {
+                val alt = findAlternateProfile()
+                if (alt != null) {
+                    store.setActiveProfile(alt.id)
+                    profiles = store.loadProfiles()
+                    connectToProfile(alt, forcePairUrl = false)
+                }
+            }.apply {
+                visibility = View.GONE
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46)).apply {
+                    bottomMargin = dp(10)
+                }
+            }
+            addView(offlineAltBtn)
 
             addView(pillButton("直接扫码配对", primary = false) { launchQrScanner() }.apply {
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46)).apply {
@@ -895,11 +981,76 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(this, "已连接：${profile.label}", Toast.LENGTH_SHORT).show()
     }
 
+    private fun findAlternateProfile(): ConnectionProfile? {
+        val current = activeProfile ?: return null
+        return profiles.firstOrNull { it.id != current.id }
+    }
+
+    private fun showOfflineOverlay(message: String) {
+        offlineMsgView.text = message
+        if (::offlineAltBtn.isInitialized) {
+            offlineAltBtn.visibility = if (findAlternateProfile() != null) View.VISIBLE else View.GONE
+        }
+        offlineOverlay.visibility = View.VISIBLE
+    }
+
+    private fun enqueueShareIntent(rawIntent: Intent?) {
+        if (rawIntent == null) return
+        val copy = Intent(rawIntent)
+        val appCtx = applicationContext
+        shareExecutor.execute {
+            val inboxDir = ensureSharedInboxDir(appCtx)
+            val incoming = try {
+                extractShareFromIntent(appCtx, copy, inboxDir)
+            } catch (_: Exception) {
+                StagedSharePayload(title = "", text = "", files = emptyList(), skipped = 1)
+            }
+            val droppedTokens = mutableListOf<String>()
+            synchronized(shareLock) {
+                val prev = pendingSharePayload
+                val combined = if (prev != null) mergeShares(prev, incoming) else incoming
+                val keptTokens = combined.files.map { it.token }.toHashSet()
+                for (f in incoming.files) {
+                    if (f.token !in keptTokens) droppedTokens.add(f.token)
+                }
+                pendingSharePayload = combined
+            }
+            for (token in droppedTokens) {
+                runCatching { File(inboxDir, "$token.bin").delete() }
+            }
+            mainHandler.post { notifyWebPendingShare() }
+        }
+    }
+
+    private fun notifyWebPendingShare() {
+        val hasShare = synchronized(shareLock) { pendingSharePayload != null }
+        if (!hasShare || !::webView.isInitialized) return
+        val url = currentPageUrl
+        if (url.isEmpty() || url == "about:blank") return
+        webView.evaluateJavascript(
+            "window.LoomaImportPendingShare && window.LoomaImportPendingShare();",
+            null
+        )
+    }
+
+    private fun consumePendingSharePayload(): String {
+        val profile = activeProfile ?: return ""
+        val pageUrl = currentPageUrl
+        if (isPageLoading || !matchesProfile(profile, pageUrl)) return ""
+        val payload = synchronized(shareLock) {
+            val cur = pendingSharePayload ?: return ""
+            pendingSharePayload = null
+            cur
+        }
+        return payload.toJson()
+    }
+
     private fun connectToProfile(profile: ConnectionProfile, forcePairUrl: Boolean) {
+        pageGeneration += 1
         activeProfile = profile
         lineLatencyMs = -1
         lineNavigationFailed = false
-        lineRecoveryAttempted = false
+        lineRecoveryDelayMs = 1_000L
         lineFailures = 0
         scheduleLineCheck(0)
         triedAutoReauthProfileId = ""
@@ -909,8 +1060,9 @@ class MainActivity : AppCompatActivity() {
         val target = if (forcePairUrl || profile.connectUrl.contains("/connect/")) {
             profile.connectUrl
         } else {
-            "${profile.origin}/m"
+            "${profileBase(profile)}/m"
         }
+        currentPageUrl = target
         loadIntoWeb(target)
     }
 
@@ -921,6 +1073,13 @@ class MainActivity : AppCompatActivity() {
         if (!lineMonitoring) return
         lineCheckTask = Runnable { checkActiveLine(profile, epoch) }.also {
             mainHandler.postDelayed(it, delay)
+        }
+    }
+
+    private fun noteNavigationFailure() {
+        if (!lineNavigationFailed) {
+            lineNavigationFailed = true
+            scheduleLineCheck(lineRecoveryDelayMs)
         }
     }
 
@@ -935,46 +1094,59 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyLineCheck(profile: ConnectionProfile, knownLineId: String, current: LineHealth?, epoch: Int) {
-        if (current != null && (knownLineId.isEmpty() || current.lineId == knownLineId || current.lineId.isEmpty())) {
+        if (current != null && (knownLineId.isEmpty() || current.lineId == knownLineId)) {
             lineFailures = 0
             lineLatencyMs = current.latencyMs
             if (current.lineId.isNotEmpty()) store.rememberLineId(profile.id, current.lineId)
-            if (lineNavigationFailed && !lineRecoveryAttempted) {
+            if (lineNavigationFailed && !isPageLoading) {
+                lineNavigationFailed = false
+                lineRecoveryDelayMs = minOf(lineRecoveryDelayMs * 2L, 15_000L)
                 reloadCurrentPage()
-                lineRecoveryAttempted = true
-            } else {
-                scheduleLineCheck(15_000)
+                scheduleLineCheck(lineRecoveryDelayMs)
+                return
             }
+            if (!isPageLoading && !lineNavigationFailed) {
+                lineRecoveryDelayMs = 1_000L
+            }
+            scheduleLineCheck(15_000L)
             return
         }
         lineLatencyMs = -1
         lineFailures++
-        lineRecoveryAttempted = false
+        lineRecoveryDelayMs = 1_000L
         if (lineFailures < 2 || knownLineId.isEmpty()) {
-            scheduleLineCheck(if (lineFailures == 1) 4_000 else 15_000)
+            scheduleLineCheck(if (lineFailures == 1) 4_000L else 15_000L)
             return
         }
 
         val candidates = profiles.filter { it.id != profile.id }
+        if (candidates.isEmpty()) {
+            scheduleLineCheck(15_000L)
+            return
+        }
         val checks = candidates.map { candidate ->
-            CompletableFuture.supplyAsync({ candidate to probeLine(candidate) }, lineProbeExecutor)
+            CompletableFuture.supplyAsync({ probeLine(candidate) }, lineProbeExecutor)
         }
         CompletableFuture.allOf(*checks.toTypedArray()).thenRun {
             val best = checks.mapNotNull { check ->
-                val (candidate, health) = check.join()
-                health?.takeIf { it.lineId == knownLineId && (!it.authRequired || candidate.connectUrl.contains("/connect/")) }
-                    ?.let { candidate to it }
-            }.minWithOrNull(compareBy({ linePriority(it.first) }, { it.second.latencyMs }))
+                check.join()?.takeIf { isEligibleAlternate(it, knownLineId) }
+            }.minWithOrNull(compareBy({ linePriority(it.profile) }, { it.latencyMs }))
             mainHandler.post {
                 if (epoch != lineCheckEpoch) return@post
                 if (best == null) {
-                    scheduleLineCheck(15_000)
+                    scheduleLineCheck(15_000L)
                 } else {
-                    val (alternate, health) = best
+                    val alternate = best.profile
                     store.rememberLineId(alternate.id, knownLineId)
+                    store.setActiveProfile(alternate.id)
+                    profiles = store.loadProfiles()
                     connectToProfile(alternate, forcePairUrl = false)
-                    lineLatencyMs = health.latencyMs
-                    Toast.makeText(this, "已切换至" + lineKind(alternate) + " · " + lineLatencyMs + " ms", Toast.LENGTH_SHORT).show()
+                    lineLatencyMs = best.latencyMs
+                    Toast.makeText(
+                        this,
+                        "已切换至" + lineKind(alternate) + " · " + lineLatencyMs + " ms",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
             }
         }
@@ -990,8 +1162,23 @@ class MainActivity : AppCompatActivity() {
 
     private fun reloadCurrentPage() {
         val profile = activeProfile ?: return
+        val recover = offlineOverlay.visibility == View.VISIBLE
         offlineOverlay.visibility = View.GONE
-        connectToProfile(profile, forcePairUrl = false)
+        if (recover) {
+            // Reloading an internal WebView error URL can leave a blank page.
+            val target = if (profile.connectUrl.contains("/connect/")) {
+                profile.connectUrl
+            } else {
+                "${profileBase(profile)}/m"
+            }
+            loadIntoWeb(target)
+            return
+        }
+        try {
+            webView.reload()
+        } catch (_: Exception) {
+            connectToProfile(profile, forcePairUrl = false)
+        }
     }
 
     private fun launchQrScanner() {
@@ -1117,6 +1304,8 @@ class MainActivity : AppCompatActivity() {
                     ).apply { bottomMargin = dp(8) }
                     setOnClickListener {
                         dialog.dismiss()
+                        store.setActiveProfile(p.id)
+                        profiles = store.loadProfiles()
                         connectToProfile(p, forcePairUrl = false)
                     }
                 }
@@ -1133,7 +1322,7 @@ class MainActivity : AppCompatActivity() {
                     isSingleLine = true
                 })
                 info.addView(TextView(this).apply {
-                    text = "$kindTag · " + (if (isCurrent && lineLatencyMs >= 0) "$lineLatencyMs ms · " else "") + p.origin
+                    text = "$kindTag · " + (if (isCurrent && lineLatencyMs >= 0) "$lineLatencyMs ms · " else "") + profileBase(p)
                     setTextColor(textMuted)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                     isSingleLine = true
@@ -1274,15 +1463,21 @@ class MainActivity : AppCompatActivity() {
     private fun startNativeDownload(rawUrl: String, suggestedName: String) {
         val trimmed = rawUrl.trim()
         if (trimmed.isEmpty()) return
-        val fullUrl = if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+        val profile = activeProfile
+        val fullUrl = if (trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
+        ) {
             trimmed
         } else {
-            val base = activeProfile?.origin ?: return
+            val base = profile?.let { profileBase(it) } ?: return
             if (trimmed.startsWith("/")) "$base$trimmed" else "$base/$trimmed"
         }
-        val cleanName = suggestedName.trim()
-            .replace(Regex("[<>:\"/\\\\|?*]"), "_")
-            .ifEmpty { "cantor_${System.currentTimeMillis()}" }
+        if (!fullUrl.startsWith("http://", ignoreCase = true) &&
+            !fullUrl.startsWith("https://", ignoreCase = true)
+        ) {
+            return
+        }
+        val cleanName = sanitizeSharedName(suggestedName, "cantor_${System.currentTimeMillis()}")
             .takeLast(72)
 
         try {
@@ -1293,8 +1488,10 @@ class MainActivity : AppCompatActivity() {
                 setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                 addRequestHeader("User-Agent", USER_AGENT)
                 addRequestHeader("X-Pinggy-No-Screen", "1")
-                val cookie = CookieManager.getInstance().getCookie(fullUrl)
-                if (!cookie.isNullOrEmpty()) addRequestHeader("Cookie", cookie)
+                if (profile != null && matchesProfile(profile, fullUrl)) {
+                    val cookie = CookieManager.getInstance().getCookie(fullUrl)
+                    if (!cookie.isNullOrEmpty()) addRequestHeader("Cookie", cookie)
+                }
                 setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "Cantor${File.separator}$cleanName")
             }
             dm.enqueue(req)

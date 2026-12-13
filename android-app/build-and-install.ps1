@@ -1,14 +1,16 @@
 ﻿param(
   [switch]$BuildOnly,
   [switch]$InstallOnly,
+  [string]$DeviceId = '',
   [string]$PairUrl = ''
 )
 
 $ErrorActionPreference = 'Stop'
+if ($BuildOnly -and $InstallOnly) { throw '编译和安装模式不能同时指定。' }
 $AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RootDir = Split-Path -Parent $AppDir
 $DistDir = Join-Path $RootDir 'dist'
-$OutApk = Join-Path $DistDir 'Cantor-android-v1.0.0.apk'
+$OutApk = Join-Path $DistDir 'Cantor-android-v1.0.2.apk'
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 # 自动探测 Android Studio 自带 JBR / SDK
@@ -63,15 +65,22 @@ if (-not $BuildOnly) {
     Write-Host '[提示] 未检测到 USB 连接的安卓手机。开启「USB 调试」连线后可运行：.\android-app\build-and-install.ps1 -InstallOnly' -ForegroundColor Yellow
     exit 0
   }
-  $devId = ($devLines[0] -split '\s+')[0]
+  $devIds = @($devLines | ForEach-Object { ($_ -split '\s+')[0] })
+  if ($DeviceId) {
+    if ($DeviceId -notin $devIds) { throw "指定的设备 ($DeviceId) 没有连接。" }
+    $devId = $DeviceId
+  } elseif ($devIds.Count -eq 1) {
+    $devId = $devIds[0]
+  } else {
+    throw "检测到多台设备 ($($devIds -join ', '))，请用 -DeviceId 指定要安装的设备。"
+  }
   Write-Host "正在通过 adb 安装到安卓手机 ($devId)..." -ForegroundColor Green
   & $Adb -s $devId install -r $OutApk
-  if ($LASTEXITCODE -eq 0) {
-    if ($PairUrl) {
-      & $Adb -s $devId shell am start -n com.looma.remote/.MainActivity --es pairUrl "$PairUrl"
-    } else {
-      & $Adb -s $devId shell am start -n com.looma.remote/.MainActivity
-    }
-    Write-Host '[完成] Cantor 已安装并启动！' -ForegroundColor Green
+  if ($LASTEXITCODE -ne 0) { throw "adb 安装失败 (ExitCode=$LASTEXITCODE)" }
+  if ($PairUrl) {
+    & $Adb -s $devId shell am start -n com.looma.remote/.MainActivity --es pairUrl "$PairUrl"
+  } else {
+    & $Adb -s $devId shell am start -n com.looma.remote/.MainActivity
   }
+  Write-Host '[完成] Cantor 已安装并启动！' -ForegroundColor Green
 }

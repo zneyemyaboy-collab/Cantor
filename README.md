@@ -155,7 +155,7 @@
 
 ## Android 手机原生 App 安装
 
-原生 Android 客户端提供 **3D 魔方开机动画、本地离线 ZXing 扫码（不依赖 Google 服务，华为/小米/OPPO/vivo/三星通用）、多线路自动切换与断线恢复页**。
+原生 Android 客户端（`v1.0.2`）与纯血鸿蒙端功能同步，提供 **60fps 丝带指挥棒启动动画、本地离线 ZXing 扫码（不依赖 Google 服务，华为/小米/OPPO/vivo/三星通用）、微信/系统文件一键分享接收、同中继多电脑线路隔离、自动身份校验切换与断线恢复页**。
 
 > 注：如果 [GitHub Releases](https://github.com/zneyemyaboy-collab/Looma/releases) 页面当前尚未上传预编译好的 `Cantor-android-*.apk`，请直接选 **方式 A** 或 **方式 B**（不需要本地配 Android Studio！）：
 
@@ -229,7 +229,7 @@
 - **三引擎统一极简操控**：聚焦 `Codex`、`Antigravity`、`DeepSeek Harness`（含严格只读多帧 `zstd` 历史解析与余额快照展示），支持模型、思考深度（`reasoning effort`）、权限模式（`safe / workspace / plan / full / turbo`）随时切换与在线新建工作区。
 - **Claude 1:1 时间线与实时任务清单**：单行可折叠「思考 + 工具调用」时间线（`✓ 完成` 尾节点 + 分类细线图标），输入框上方实时展示折叠任务清单（`#taskPlanDock`），支持实时引导（Steer）与排队追问。
 - **三套独立 60fps 数学动效**（暖陶橙 `#D97757` + 浅暖宣纸丝绒底 `#FAF7F2`）：
-  - **原生冷启动动画**：27 颗 3D 橙色粒子黄金角螺旋聚合 → 顶层 90° 魔方扭转 → 暖金扫光定格成桌面图标姿态 + `C a n t o r` 错峰字标（鸿蒙 ArkTS `Canvas` & 安卓 Kotlin 原生 `View` 双端同步）。
+  - **原生冷启动动画**：Cantor V4.2 品牌徽标与 60fps 指挥棒丝带开机动画 + 格言收束（Android & HarmonyOS 双端同步）。
   - **会话加载动画**：3D **多面体粒子蜕变**（点魔方 → 斐波那契球 → 环面 → 正八面体 6 秒循环）。
   - **AI 实时处理动画**：Grok 风格 3×3×3 27 点旋转扭转点魔方。
   - 内置 **9 款 3D 点阵动效实时展厅**（访问 `/loaders-showcase.html` 可 60fps 同屏对比）。
@@ -257,7 +257,7 @@
 ```text
 Cantor/
 ├── pc-server/                  # PC 端本地控制中枢（基于 guuguo/remodeck MIT 深度定制）
-├── android-app/                # Android 8.0–15 原生 Kotlin 客户端（含离线 ZXing 扫码 & 3D 启动页）
+├── android-app/                # Android 8.0–15 原生 Kotlin 客户端（v1.0.2：离线扫码、系统分享、中继多机隔离、60fps 启动页）
 ├── harmony-app/                # HarmonyOS 7.0 (Stage / ArkTS) 原生客户端
 ├── scripts/
 │   ├── print-pairing.mjs       # 终端局域网 + 公网双二维码打印脚本

@@ -4,20 +4,27 @@ set -euo pipefail
 APP_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$APP_DIR/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
-OUT_APK="$DIST_DIR/Cantor-android-v1.0.0.apk"
+OUT_APK="$DIST_DIR/Cantor-android-v1.0.2.apk"
 
 BUILD_ONLY=0
 INSTALL_ONLY=0
+DEVICE_ID=""
 PAIR_URL=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --build-only) BUILD_ONLY=1; shift ;;
     --install-only) INSTALL_ONLY=1; shift ;;
+    --device) DEVICE_ID="${2:-}"; shift 2 ;;
     --pair-url) PAIR_URL="${2:-}"; shift 2 ;;
     *) shift ;;
   esac
 done
+
+if [[ "$BUILD_ONLY" -eq 1 && "$INSTALL_ONLY" -eq 1 ]]; then
+  echo "[ERROR] --build-only and --install-only cannot be combined." >&2
+  exit 1
+fi
 
 mkdir -p "$DIST_DIR"
 
@@ -41,7 +48,7 @@ if [[ "$BUILD_ONLY" -eq 0 ]]; then
     echo "[INFO] adb not found; transfer $OUT_APK to your Android phone and tap to install."
     exit 0
   fi
-  DEVICE="$(adb devices | awk 'NR>1 && $2=="device"{print $1; exit}')"
+  DEVICE="${DEVICE_ID:-$(adb devices | awk 'NR>1 && $2=="device"{print $1; exit}')}"
   if [[ -z "$DEVICE" ]]; then
     echo "[INFO] No USB Android device detected. Enable USB Debugging and run: ./android-app/build-and-install.sh --install-only"
     exit 0
