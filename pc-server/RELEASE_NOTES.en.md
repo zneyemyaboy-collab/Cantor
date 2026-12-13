@@ -6,7 +6,7 @@
 
 ### Added
 
-- Swipe through batches of more than four images or open the full grid. New images are flagged without moving the current page. Thumbnails keep their original proportions without borders or cropping.
+- Swipe through batches of more than four images or open the full grid. New images are flagged without moving the current page. Page numbers sit closer to wide images. Three portrait images now appear side by side without cropping. Tap an image to download the original.
 - HarmonyOS keeps separate connections for computers sharing a relay. Automatic failover checks the computer identity.
 - Check whether a request arrived after losing a response. Uncertain queued requests wait for your review before retrying.
 - Load earlier messages from the top of a chat and expand steps on demand without losing your reading position.

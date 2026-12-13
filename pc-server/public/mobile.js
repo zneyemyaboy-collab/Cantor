@@ -1671,7 +1671,7 @@ function renderVisualStacks(items, variant, batchId = "") {
       const name = escapeHtml(item.name || (video ? "video" : "image"));
       const src = escapeHtml(item.previewUrl || "");
       const dl = escapeHtml(item.downloadUrl || item.previewUrl || "");
-      const footer = trace ? "" : `<div class="media-footer">
+      const footer = trace || grid ? "" : `<div class="media-footer">
         <span class="media-name">${title}</span>
         <button type="button" class="media-dl-btn" data-dl-url="${dl}" data-dl-name="${name}">${video ? "下载视频" : "下载"}</button>
       </div>`;
@@ -1751,10 +1751,17 @@ function hydrateGallery(gallery) {
     const page = Math.max(0, Math.min(rail.children.length - 1, Math.round(rail.scrollLeft / rail.clientWidth)));
     if (page !== position.page) showGalleryPage(gallery, page);
   }, { passive: true });
-  for (const first of rail.querySelectorAll('.gallery-page[data-size="3"] .media-card:first-child img')) {
-    first.addEventListener("load", () => {
-      first.closest(".gallery-page").classList.toggle("wide-first", first.naturalWidth > first.naturalHeight);
-    }, { once: true });
+  // A large tile plus two half-height tiles makes portrait screenshots
+  // unreadable. Decide from the actual three images, including partial pages.
+  for (const page of rail.querySelectorAll('.gallery-page[data-size="3"]')) {
+    const images = Array.from(page.querySelectorAll("img"));
+    const arrange = () => {
+      const first = images[0];
+      page.classList.toggle("wide-first", first.naturalWidth > first.naturalHeight);
+      page.classList.toggle("portrait-row", images.every(img =>
+        img.naturalWidth > 0 && img.naturalWidth < img.naturalHeight));
+    };
+    for (const img of images) img.addEventListener("load", arrange, { once: true });
   }
   showGalleryPage(gallery, position.page);
   if (position.page) rail.scrollLeft = position.page * rail.clientWidth;
@@ -9221,7 +9228,7 @@ function bindEvents() {
   // edge, never while reading history or after switching conversations.
   let pendingMediaFrame = 0;
   $("chatScroll")?.addEventListener("load", (e) => {
-    if (!state.autoScroll || e.target.tagName !== "IMG" || !e.target.closest(".media-stack:not(.is-grid), .gallery-page:only-child")) return;
+    if (!state.autoScroll || e.target.tagName !== "IMG" || !e.target.closest(".media-stack")) return;
     if (pendingMediaFrame) return;
     const view = viewVersion;
     pendingMediaFrame = requestAnimationFrame(() => {

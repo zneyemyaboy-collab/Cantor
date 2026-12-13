@@ -172,6 +172,45 @@ def gallery_sample(cool, frame=0):
     <path fill="none" stroke="#fff3d0" stroke-width="3" d="M150 212h81m-112 11h104m-81 9h47"/>
     </svg>"""
 
+def check_portrait_reply(page, provider, width):
+    # Final answers have a different DOM path than tool output. Reproduce
+    # three phone screenshots delivered as Markdown file links.
+    page.evaluate("""() => {
+        const t=fixture.threads[0];
+        t.name="手机页面预览";
+        const links=["三张图片布局","四张图片布局","左滑后的效果"].map((label,i)=>
+            "["+label+"](file:///C:/workspace/phone-preview-"+(i+1)+".png)");
+        t.turns=[{id:"portrait",status:"completed",items:[
+            {type:"userMessage",id:"request",content:[{type:"text",text:"给我看看手机上的效果。"}]},
+            {type:"agentMessage",id:"reply",phase:"final_answer",text:"**新版实际页面预览**\\n\\n"+links.join(" · ")}
+        ]}];
+    }""")
+    page.locator(f'[data-open-thread="{provider}:a:sample"]').first.click()
+    album=page.locator("#chatStream .msg-agent .gallery")
+    page.wait_for_function("""() => {
+        const images=[...document.querySelectorAll("#chatStream .msg-agent .gallery img")];
+        return images.length===3 && images.every(img=>img.naturalHeight>0);
+    }""")
+    page.wait_for_timeout(160)
+    metrics=album.evaluate("""el=>[...el.querySelectorAll(".media-card")].map(card=>{
+        const img=card.querySelector("img"), r=img.getBoundingClientRect();
+        return {x:r.x,y:r.y,w:r.width,h:r.height,ratio:img.naturalWidth/img.naturalHeight,
+            clipped:card.scrollWidth>card.clientWidth+1};
+    })""")
+    if args.screens:
+        page.screenshot(path=str(args.screens/f"Cantor_竖屏成组预览_{provider}_{width}_v6.png"))
+    assert all(not m["clipped"] and abs(m["w"]-m["h"]*m["ratio"])<1.5 for m in metrics),metrics
+    assert all(abs(m["y"]-metrics[0]["y"])<1 and m["w"]>width*.24 for m in metrics),metrics
+    assert all(abs(b["x"]-a["x"]-a["w"]-6)<1 for a,b in zip(metrics,metrics[1:])),metrics
+    assert not album.locator(".media-footer").count()
+    page.evaluate("window.HarmonyBridge={downloadFile:(url,name)=>fixture.saved={url,name}}")
+    album.locator(".media-img-btn").nth(2).click()
+    assert page.locator("#lightboxCounter").inner_text()=="3 / 3"
+    page.locator("#lightboxDownloadBtn").click()
+    assert page.evaluate('fixture.saved.name==="phone-preview-3.png" && fixture.saved.url.endsWith("download=1")')
+    page.locator("#lightboxCloseBtn").click()
+    print(json.dumps(dict(provider=provider,portrait=metrics,width=width)),flush=True)
+
 def check_gallery(page, prefix, provider, width, errors):
     ev,wait=page.evaluate,page.wait_for_function
     name="Antigravity" if provider=="antigravity" else "Codex"
@@ -320,7 +359,7 @@ def check_gallery(page, prefix, provider, width, errors):
     swipe(rail)
     at("9–10 / 10")
     assert not gallery.locator("[data-gallery-new]").is_visible()
-    assert rail.bounding_box()["height"]==height
+    assert abs(rail.bounding_box()["height"]-height)<1
     shot("尾页")
     swipe(rail,False)
     at("5–8 / 10")
@@ -342,7 +381,7 @@ def check_gallery(page, prefix, provider, width, errors):
     assert gallery.locator("[data-gallery-new]").is_visible()
     gallery.locator("[data-gallery-new]").click()
     at("13 / 13")
-    assert rail.bounding_box()["height"]==height
+    assert abs(rail.bounding_box()["height"]-height)<1
     gallery.locator("[data-gallery-all]").click()
     assert page.locator("#lightboxGrid button").count()==13
     assert page.locator("#lightboxGrid img").first.evaluate("i=>getComputedStyle(i).objectFit")=="contain"
@@ -365,6 +404,28 @@ def check_gallery(page, prefix, provider, width, errors):
     at("13 / 13")
     ev('document.querySelector("#chatScroll").style.paddingBottom=""')
     assert not errors,errors[:2]
+    # The pager follows 16:9 slide thumbnails, including on the third page.
+    ev("fixture.grow(12)")
+    at("9–12 / 12")
+    gallery.locator("[data-gallery-page='0']").click()
+    at("1–4 / 12")
+    rail.scroll_into_view_if_needed()
+    gaps=[]
+    for n in range(3):
+        if n:
+            swipe(rail)
+            at(f"{n*4+1}–{n*4+4} / 12")
+        wait("""n=>[...document.querySelectorAll("#chatStream .gallery-page")[n].querySelectorAll("img")]
+            .every(img=>img.naturalWidth>0)""",arg=n)
+        gap=gallery.evaluate("""(g,n)=>{
+            const bottom=Math.max(...[...g.querySelectorAll(".gallery-page")[n].querySelectorAll("img")]
+                .map(img=>img.getBoundingClientRect().bottom));
+            return g.querySelector(".gallery-range").getBoundingClientRect().top-bottom;
+        }""",n)
+        assert 0<=gap<=13,gap
+        gaps.append(round(gap,1))
+        if not n: shot("页码间距")
+    print("pager gaps",width,gaps,flush=True)
     # Long timelines must not build hidden rows or re-open other steps
     # with the same title. Exercise paging and a second result boundary.
     page.locator("#backBtn").click()
@@ -437,8 +498,13 @@ def check(browser, prefix, width, dark, provider=None):
             return route.abort()
         name = unquote(url.path[len(prefix)+1:])
         if provider and name=="api/thread/image":
+            if "phone-preview-" in url.query:
+                return route.fulfill(status=200,body=gallery_sample(True).replace('width="360" height="288"', 'width="390" height="855"'),content_type="image/svg+xml")
             frame=next((n for n in range(1,14) if f"series-{n}.png" in url.query),0)
-            return route.fulfill(status=200,body=gallery_sample("study-1" in url.query,frame),content_type="image/svg+xml")
+            body=gallery_sample("study-1" in url.query,frame)
+            if frame:
+                body=body.replace('viewBox="0 0 360 288" width="360" height="288"', 'viewBox="0 30 360 202.5" width="640" height="360"')
+            return route.fulfill(status=200,body=body,content_type="image/svg+xml")
         if name == "m":
             name = "mobile.html"
         path = (assets/name).resolve()
@@ -477,7 +543,13 @@ def check(browser, prefix, width, dark, provider=None):
     try:
         page.goto("https://cantor.invalid"+prefix+"/m")
         if provider:
-            return check_gallery(page,prefix,provider,width,errors)
+            check_gallery(page,prefix,provider,width,errors)
+            page.locator("#backBtn").click()
+            page.locator("#homeView").wait_for(state="visible")
+            page.goto("https://cantor.invalid"+prefix+"/m")
+            check_portrait_reply(page,provider,width)
+            assert not errors,errors[:2]
+            return
         open_chat()
         click("#chatQuotaBtn")
         page.wait_for_selector("#quotaCardsRoot .quota-card")

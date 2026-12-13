@@ -3788,7 +3788,7 @@ button, input, textarea, select {
   border-radius: 8px;
 }
 
-/* 同一批图片保持固定高度，横向翻页不挤动下方的对话。 */
+/* 同一批图片共用最高一页的实际高度，宽图不再占满高度上限。 */
 .media-stack.is-grid.gallery {
   display: block;
   min-width: 0;
@@ -3815,7 +3815,6 @@ button, input, textarea, select {
   display: grid;
   flex: 0 0 100%;
   min-width: 0;
-  height: var(--page-limit);
   grid-template-columns: max-content max-content;
   grid-auto-rows: max-content;
   place-items: start;
@@ -3825,11 +3824,10 @@ button, input, textarea, select {
   scroll-snap-stop: always;
 }
 
-.gallery-page:only-child { height: auto; }
 .gallery-page[data-size="2"] { --tile-height: var(--page-limit); }
 .gallery-page[data-size="2"]:only-child { --tile-height: clamp(120px, 44vw, 190px); }
 .gallery-page[data-size="1"] { --tile-width: 100cqw; --tile-height: var(--page-limit); }
-.gallery-page[data-size="3"]:not(.wide-first) > :first-child {
+.gallery-page[data-size="3"]:not(.wide-first, .portrait-row) > :first-child {
   grid-row: 1 / 3;
   --tile-height: var(--page-limit);
 }
@@ -3842,13 +3840,16 @@ button, input, textarea, select {
   --tile-height: calc(var(--page-limit) / 3 - 6px);
 }
 
-@supports not (width: 1cqw) {
-  .gallery-page { --tile-width: min(42vw, 132px); }
-  .gallery-page[data-size="1"], .gallery-page.wide-first > :first-child { --tile-width: min(84vw, 264px); }
+.gallery-page.portrait-row {
+  grid-template-columns: repeat(3, max-content);
+  --tile-width: calc((100cqw - 12px) / 3);
+  --tile-height: var(--page-limit);
 }
 
-.gallery:not(.is-trace-surface, .is-trace-inline) .gallery-page:not(:only-child) {
-  height: calc(var(--page-limit) + 82px);
+@supports not (width: 1cqw) {
+  .gallery-page.portrait-row { --tile-width: min(27vw, 86px); }
+  .gallery-page { --tile-width: min(42vw, 132px); }
+  .gallery-page[data-size="1"], .gallery-page.wide-first > :first-child { --tile-width: min(84vw, 264px); }
 }
 
 .gallery-page .media-card {
@@ -3873,8 +3874,7 @@ button, input, textarea, select {
   background: transparent;
 }
 
-.media-stack:not(.is-grid) .media-card:has(.media-img-btn) .media-footer,
-.gallery-page .media-footer {
+.media-stack:not(.is-grid) .media-card:has(.media-img-btn) .media-footer {
   width: 0;
   min-width: 100%;
   padding-inline: 0;
@@ -3919,7 +3919,7 @@ button, input, textarea, select {
   color: var(--text-secondary);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
-  margin: 4px 0 -5px;
+  margin: 0 0 -5px;
 }
 
 .gallery-tools button {
