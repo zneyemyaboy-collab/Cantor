@@ -22,6 +22,8 @@ def item(x1, y1, x2, y2, text):
 class FakeCap:
     extract_transfer_blocks = cwv.VisualWeChatCapturer.extract_transfer_blocks
     detect_file_cards_in_page = cwv.VisualWeChatCapturer.detect_file_cards_in_page
+    _detect_popup_image_bubbles = cwv.VisualWeChatCapturer._detect_popup_image_bubbles
+    detect_visual_image_bubbles = cwv.VisualWeChatCapturer.detect_visual_image_bubbles
 
 cap = FakeCap()
 pane = (303, 82, 1372, 650)
@@ -104,6 +106,67 @@ with tempfile.TemporaryDirectory() as td:
         f.truncate(40 * 1024 * 1024)
     sig = cwv.compute_fast_file_fingerprint(fp, fp.stat().st_size)
     assert sig.startswith("sampled:41943040:"), sig
+
+# 6. Slot-isolated popup image detection: must detect text-heavy white-bg chat screenshots
+#    right below a merged-record card AND pale placeholders, while never false-firing on
+#    avatars, merged cards, file cards, or plain text messages.
+import cv2, numpy as np
+canvas = np.full((728, 576, 3), 250, dtype=np.uint8)
+# Left avatars at x=34..69 (must be excluded cleanly)
+for ay in (204, 421, 490):
+    cv2.rectangle(canvas, (34, ay), (69, ay + 35), (80, 90, 100), -1)
+# Horizontal message dividers at y=84, 189, 406, 475
+for dy in (84, 189, 406, 475):
+    cv2.line(canvas, (80, dy), (544, dy), (240, 240, 240), 1)
+# Slot 0 (y=85..188): merged record card (gray box)
+cv2.rectangle(canvas, (80, 86), (326, 178), (242, 242, 242), -1)
+# Slot 1 (y=190..405): white-bg chat screenshot with 4 text bubbles & 1px gray border
+cv2.rectangle(canvas, (80, 227), (239, 390), (252, 247, 248), -1)
+cv2.rectangle(canvas, (80, 227), (239, 390), (236, 233, 234), 1)
+for by in (244, 282, 320, 358):
+    cv2.rectangle(canvas, (88, by), (228, by + 22), (232, 232, 232), -1)
+# Slot 2 (y=407..474): plain text only (no border)
+cv2.rectangle(canvas, (80, 443), (124, 460), (40, 40, 40), -1)
+# Slot 3 (y=476..710): second white-bg screenshot with 1px border
+cv2.rectangle(canvas, (80, 513), (326, 643), (252, 247, 248), -1)
+cv2.rectangle(canvas, (80, 513), (326, 643), (236, 233, 234), 1)
+cv2.rectangle(canvas, (250, 520), (318, 540), (240, 210, 180), -1)
+cv2.rectangle(canvas, (88, 560), (220, 610), (232, 232, 232), -1)
+
+popup_ocr = [
+    item(91, 90, 283, 110, "Chat History for Group Chat"),
+    item(92, 112, 274, 133, "静静：[文件]答辩ppt.pptx"),
+    item(91, 155, 144, 172, "聊天记录"),
+    item(80, 204, 260, 221, "PPT用心做"),
+    item(412, 204, 543, 221, "2026年12月12日01:46"),
+    item(91, 248, 238, 264, "主要是不是很想要那种套模板的"),
+    item(91, 285, 217, 302, "但这些的就是很普通不咋样"),
+    item(91, 323, 218, 339, "就是让人眼前一亮那种感觉"),
+    item(91, 360, 177, 377, "想要那种很独特的"),
+    item(80, 421, 142, 438, "章鱼小丸子"),
+    item(412, 421, 542, 437, "2026年12月12日01:47"),
+    item(78, 441, 125, 462, "蓝色系"),
+    item(79, 490, 260, 507, "PPT用心做"),
+    item(412, 490, 542, 507, "2026年12月12日01:57"),
+]
+detected = cap.detect_visual_image_bubbles(canvas, (60, 74, 556, 714), popup_ocr, is_transfer_pane=False)
+assert len(detected) == 2, detected
+assert 224 <= detected[0]["y1"] <= 230 and 387 <= detected[0]["y2"] <= 394, detected[0]
+assert 510 <= detected[1]["y1"] <= 516 and 640 <= detected[1]["y2"] <= 647, detected[1]
+
+# Pale 100x100 loading placeholder must also be detected
+canvas2 = np.full((728, 576, 3), 250, dtype=np.uint8)
+cv2.rectangle(canvas2, (80, 160), (180, 260), (248, 248, 248), -1)
+cv2.rectangle(canvas2, (80, 160), (180, 260), (235, 235, 235), 1)
+cv2.rectangle(canvas2, (120, 200), (140, 220), (220, 220, 220), -1)
+ocr2 = [item(80, 120, 140, 138, "用户A"), item(412, 120, 542, 138, "2026年12月12日01:46")]
+det2 = cap.detect_visual_image_bubbles(canvas2, (60, 74, 556, 714), ocr2, is_transfer_pane=False)
+assert len(det2) == 1 and 95 <= det2[0]["w"] <= 106 and 95 <= det2[0]["h"] <= 106, det2
+
+# Cross-page vertical range deduplication (even when top edge is clipped after scroll)
+seen_ranges = [(491.0, 665.0, 311.0)]
+assert cwv.VisualWeChatCapturer._is_seen_image_range(590.0, 665.0, 311.0, seen_ranges) is True
+assert cwv.VisualWeChatCapturer._is_seen_image_range(818.0, 992.0, 311.0, seen_ranges) is False
 
 print("VISUAL_UNIT_PASS")
 `;

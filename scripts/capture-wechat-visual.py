@@ -1188,11 +1188,228 @@ class VisualWeChatCapturer:
             except Exception:
                 pass
 
+    def _detect_popup_image_bubbles(self, img: np.ndarray, region_box, ocr_items):
+        """
+        Slot-isolated image detector for Weixin merged-record popups.
+        1. Dynamically excludes the left avatar column so avatars never bridge messages.
+        2. Splits the page by horizontal message dividers & timestamp header rows so
+           adjacent merged-record cards / text messages never fuse with image bubbles.
+        3. Detects crisp bordered image thumbnails (including white-background chat
+           screenshots, slides, documents, and pale loading placeholders) without
+           rejecting text-heavy screenshots.
+        """
+        x0, y0, x1, y1 = region_box
+        h, w = img.shape[:2]
+        if x1 - x0 < 60 or y1 - y0 < 48:
+            return []
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        bg_x0 = min(x1 - 10, max(x0, int(w * 0.13)))
+        bg_sample = img[y0:y1, bg_x0:x1]
+        if bg_sample.size == 0:
+            return []
+        bg = np.median(bg_sample.reshape(-1, 3), axis=0)
+        bg_g = float(np.median(gray[y0:y1, bg_x0:x1]))
+
+        # Find the vertical blank gutter right after the left avatar column (never past OCR/content start)
+        avatar_scan_x1 = min(x1 - 40, max(x0 + 28, int(w * 0.17)))
+        col_diff = np.mean(np.abs(gray[y0:y1, :avatar_scan_x1].astype(np.float32) - bg_g) > 10.0, axis=0)
+        left_ocr_xs = [it["x1"] for it in ocr_items if 60 <= it["x1"] <= w * 0.35]
+        ocr_cap_x = int(min(left_ocr_xs)) - 3 if left_ocr_xs else avatar_scan_x1
+        content_x0 = x0
+        # Locate avatar column (typically x=24..72 @100% DPI or x=30..88 @125% DPI) then stop at first content col
+        in_avatar = False
+        gutter_start = -1
+        gutter_end = -1
+        for cx in range(max(20, int(w * 0.04)), min(avatar_scan_x1, ocr_cap_x + 1)):
+            if col_diff[cx] >= 0.025:
+                if gutter_start >= 0 and (cx - gutter_start) >= 4:
+                    gutter_end = cx - 1
+                    break
+                in_avatar = True
+                gutter_start = -1
+            elif in_avatar:
+                if gutter_start < 0:
+                    gutter_start = cx
+                gutter_end = cx
+        if gutter_end >= x0 and (gutter_end - gutter_start + 1) >= 4:
+            content_x0 = max(x0, min(gutter_end, ocr_cap_x))
+        elif left_ocr_xs:
+            content_x0 = max(x0, min(int(min(left_ocr_xs)) - 4, int(w * 0.16)))
+
+        # Detect thin horizontal dividers separating individual messages
+        div_x0 = min(x1 - 20, content_x0 + 6)
+        div_x1 = max(div_x0 + 40, x1 - 24)
+        raw_divs = []
+        for y in range(y0, y1):
+            row = gray[y, div_x0:div_x1]
+            if row.size < 40:
+                continue
+            diff = np.abs(bg_g - row.astype(np.float32))
+            if float(np.mean((diff >= 4.0) & (diff <= 42.0))) > 0.72 and float(np.std(row)) < 7.5:
+                raw_divs.append(y)
+        dividers = []
+        for y in raw_divs:
+            if not dividers or y - dividers[-1] > 4:
+                dividers.append(y)
+            else:
+                dividers[-1] = y
+
+        # Build isolated message slots; split further if multiple timestamp headers sit in one slot
+        ts_rows = sorted(
+            [it for it in ocr_items if TIMESTAMP_RE.search(it["text"]) and it["x1"] > content_x0 + (x1 - content_x0) * 0.42],
+            key=lambda it: it["y1"],
+        )
+        cuts = [y0] + [d for d in dividers if y0 + 8 < d < y1 - 8] + [y1]
+        final_slots = []
+        for sy0, sy1 in zip(cuts[:-1], cuts[1:]):
+            slot_ts = [t for t in ts_rows if sy0 - 4 <= t["cy"] <= sy1 + 4]
+            if len(slot_ts) <= 1:
+                final_slots.append((sy0, sy1))
+            else:
+                sub_cuts = [sy0] + [max(sy0 + 4, int(t["y1"]) - 6) for t in slot_ts[1:]] + [sy1]
+                for a, b in zip(sub_cuts[:-1], sub_cuts[1:]):
+                    if b - a >= 24:
+                        final_slots.append((a, b))
+
+        file_cards = self.detect_file_cards_in_page(ocr_items, body_bottom=y1)
+        bubbles = []
+
+        for sy0, sy1 in final_slots:
+            if sy1 - sy0 < 48:
+                continue
+            slot_ocr = [it for it in ocr_items if sy0 - 4 <= it["cy"] <= sy1 + 4 and it["x2"] >= content_x0 - 4]
+            slot_ts = [t for t in ts_rows if sy0 - 4 <= t["cy"] <= sy1 + 4]
+            if slot_ts:
+                hdr_y = slot_ts[0]["cy"]
+                hdr_items = [it for it in slot_ocr if abs(it["cy"] - hdr_y) <= 13]
+                body_y0 = int(max(it["y2"] for it in hdr_items)) + 3
+            else:
+                body_y0 = sy0 + 2
+            body_y1 = sy1 - 2
+            if body_y1 - body_y0 < 44:
+                continue
+
+            body_ocr = [it for it in slot_ocr if body_y0 - 2 <= it["cy"] <= body_y1 + 2]
+            joined_body = " ".join(it["text"] for it in body_ocr)
+
+            # Skip merged-record cards & file attachment cards inside this slot
+            if MERGED_TITLE_RE.search(joined_body) or any(
+                re.fullmatch(r"聊天记录|Chat\s*History", it["text"].strip(), re.IGNORECASE) for it in body_ocr
+            ):
+                continue
+            if any(body_y0 - 12 <= fc["cy"] <= body_y1 + 12 for fc in file_cards):
+                continue
+            if FILE_EXT_RE.search(joined_body) and (
+                SIZE_RE.search(joined_body) or "未下载" in joined_body or "微信电脑版" in joined_body
+            ):
+                continue
+            if (body_y1 - body_y0) <= 135 and len(body_ocr) <= 4 and (
+                ("微信电脑版" in joined_body and (SIZE_RE.search(joined_body) or "未下载" in joined_body or "已过期" in joined_body))
+                or ("未下载" in joined_body and SIZE_RE.search(joined_body))
+            ):
+                continue
+
+            slot_crop = img[body_y0:body_y1, content_x0:x1]
+            if slot_crop.size == 0:
+                continue
+            dist = np.linalg.norm(slot_crop.astype(np.float32) - bg.astype(np.float32), axis=2)
+
+            # Path A: bordered rectangular image thumbnails (handles text-heavy chat screenshots & placeholders)
+            border_mask = (dist > 9.0).astype(np.uint8) * 255
+            border_closed = cv2.morphologyEx(border_mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)))
+            b_contours, _ = cv2.findContours(border_closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            found_in_slot = []
+            for cnt in b_contours:
+                bx, by, bw, bh = cv2.boundingRect(cnt)
+                if bw < 56 or bh < 56:
+                    continue
+                gx1, gy1, gx2, gy2 = content_x0 + bx, body_y0 + by, content_x0 + bx + bw, body_y0 + by + bh
+                inset_x = min(10, max(4, bw // 8))
+                inset_y = min(10, max(4, bh // 8))
+                d_box = dist[by:by + bh, bx:bx + bw]
+                top_cov = float(np.mean(np.max(d_box[:3, inset_x:bw - inset_x], axis=0) > 7.5)) if bw > 2 * inset_x else 0.0
+                bot_cov = float(np.mean(np.max(d_box[-3:, inset_x:bw - inset_x], axis=0) > 7.5)) if bw > 2 * inset_x else 0.0
+                left_cov = float(np.mean(np.max(d_box[inset_y:bh - inset_y, :3], axis=1) > 7.5)) if bh > 2 * inset_y else 0.0
+                right_cov = float(np.mean(np.max(d_box[inset_y:bh - inset_y, -3:], axis=1) > 7.5)) if bh > 2 * inset_y else 0.0
+                clipped_top = gy1 <= y0 + 6
+                clipped_bot = gy2 >= y1 - 6
+                edge_checks = [left_cov >= 0.72, right_cov >= 0.72]
+                if not clipped_top:
+                    edge_checks.append(top_cov >= 0.72)
+                if not clipped_bot:
+                    edge_checks.append(bot_cov >= 0.72)
+                has_rect_frame = all(edge_checks) and len(edge_checks) >= 3
+                if not has_rect_frame:
+                    continue
+                sub = slot_crop[by:by + bh, bx:bx + bw]
+                sub_std = float(np.std(sub))
+                p90_dist = float(np.percentile(d_box, 90))
+                if sub_std < 2.5 and p90_dist < 8.0:
+                    continue
+                inside_ocr = [it for it in body_ocr if gx1 - 6 <= it["cx"] <= gx2 + 6 and gy1 - 6 <= it["cy"] <= gy2 + 6]
+                inner_roi = d_box[4:-4, 4:-4] if bw > 12 and bh > 12 else d_box
+                border_band = np.concatenate([
+                    d_box[:2, :].ravel(), d_box[-2:, :].ravel(), d_box[:, :2].ravel(), d_box[:, -2:].ravel(),
+                ])
+                is_flat_quote = (
+                    sub_std < 14.0
+                    and len(inside_ocr) >= 1
+                    and float(np.median(border_band)) <= float(np.median(inner_roi)) + 2.0
+                    and any(("：" in it["text"] or ":" in it["text"] or it["text"].startswith(("|", "｜"))) for it in inside_ocr[:2])
+                )
+                if not is_flat_quote:
+                    found_in_slot.append({
+                        "x1": gx1, "y1": gy1, "x2": gx2, "y2": gy2,
+                        "cx": (gx1 + gx2) / 2.0, "cy": (gy1 + gy2) / 2.0,
+                        "w": bw, "h": bh,
+                    })
+
+            # Path B: borderless photos / transparent stickers inside this isolated slot
+            if not found_in_slot:
+                mask = (dist > 8.0).astype(np.uint8) * 255
+                closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15)))
+                opened = cv2.morphologyEx(closed, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9)))
+                contours, _ = cv2.findContours(opened, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                for cnt in contours:
+                    bx, by, bw, bh = cv2.boundingRect(cnt)
+                    if bw < 56 or bh < 56:
+                        continue
+                    gx1, gy1, gx2, gy2 = content_x0 + bx, body_y0 + by, content_x0 + bx + bw, body_y0 + by + bh
+                    sub = slot_crop[by:by + bh, bx:bx + bw]
+                    if float(np.std(sub)) < 12.0:
+                        continue
+                    inside_ocr = [it for it in body_ocr if gx1 - 6 <= it["cx"] <= gx2 + 6 and gy1 - 6 <= it["cy"] <= gy2 + 6]
+                    ocr_area = sum(it["w"] * it["h"] for it in inside_ocr)
+                    if ocr_area > 0.30 * (bw * bh) and len(inside_ocr) >= 1:
+                        continue
+                    found_in_slot.append({
+                        "x1": gx1, "y1": gy1, "x2": gx2, "y2": gy2,
+                        "cx": (gx1 + gx2) / 2.0, "cy": (gy1 + gy2) / 2.0,
+                        "w": bw, "h": bh,
+                    })
+
+            # Path C: empty-OCR tall visual gap inside this isolated slot (loading / ultra-light image)
+            if not found_in_slot and not body_ocr and (body_y1 - body_y0) >= 72:
+                g_crop = img[body_y0:body_y1, content_x0:min(x1, content_x0 + 340)]
+                if g_crop.size > 0 and float(np.std(g_crop)) >= 4.0:
+                    found_in_slot.append({
+                        "x1": content_x0 + 4, "y1": body_y0 + 4, "x2": min(x1, content_x0 + 220), "y2": body_y1 - 4,
+                        "cx": content_x0 + 100.0, "cy": (body_y0 + body_y1) / 2.0,
+                        "w": 180, "h": body_y1 - body_y0 - 8,
+                    })
+
+            bubbles.extend(found_in_slot)
+
+        bubbles.sort(key=lambda b: b["y1"])
+        return bubbles
+
     def detect_visual_image_bubbles(self, img: np.ndarray, region_box, ocr_items, is_transfer_pane: bool = False):
-        """Finds embedded image thumbnails (including light/white-background slides)."""
+        """Finds embedded image thumbnails (including light/white-background slides & chat screenshots)."""
+        if not is_transfer_pane:
+            return self._detect_popup_image_bubbles(img, region_box, ocr_items)
         x0, y0, x1, y1 = region_box
         # In the main File Transfer pane, exclude rightmost 66px avatar column so avatars never merge with bubbles
-        eff_x1 = max(x0 + 40, x1 - 66) if is_transfer_pane else x1
+        eff_x1 = max(x0 + 40, x1 - 66)
         crop = img[y0:y1, x0:eff_x1]
         if crop.size == 0:
             return []
@@ -1229,29 +1446,6 @@ class VisualWeChatCapturer:
                 "cx": (gx1 + gx2) / 2.0, "cy": (gy1 + gy2) / 2.0,
                 "w": bw, "h": bh,
             })
-
-        # In merged-record popups, also detect vertical gaps (>= 75px) right below a sender+timestamp
-        # row where an image thumbnail sits with zero OCR lines (even if its border blends with background).
-        if not is_transfer_pane:
-            ts_rows = sorted(
-                [it for it in ocr_items if TIMESTAMP_RE.search(it["text"]) and it["x1"] > x0 + (x1 - x0) * 0.45],
-                key=lambda it: it["y1"],
-            )
-            for idx, tsr in enumerate(ts_rows):
-                gap_top = int(tsr["y2"]) + 8
-                next_ys = [it["y1"] for it in ocr_items if it["y1"] > tsr["y2"] + 4]
-                gap_bot = int(min(next_ys)) - 6 if next_ys else y1 - 8
-                if gap_bot - gap_top < 75:
-                    continue
-                if any(not (b["y2"] < gap_top or b["y1"] > gap_bot) for b in bubbles):
-                    continue
-                g_crop = img[max(y0, gap_top):min(y1, gap_bot), x0 + 10:min(x1, x0 + 340)]
-                if g_crop.size > 0 and float(np.std(g_crop)) >= 8.0:
-                    bubbles.append({
-                        "x1": x0 + 16, "y1": gap_top, "x2": min(x1, x0 + 220), "y2": gap_bot,
-                        "cx": x0 + 100.0, "cy": (gap_top + gap_bot) / 2.0,
-                        "w": 180, "h": gap_bot - gap_top,
-                    })
 
         bubbles.sort(key=lambda b: b["y1"])
         return bubbles
@@ -1819,7 +2013,23 @@ class VisualWeChatCapturer:
         self.download_and_capture_file_cards_batch(host_hwnd, rect, [fc], body_box)
         return len(self.captured_files) > before_cnt
 
-    def handle_page_media_and_files(self, popup_hwnd: int, rect, img: np.ndarray, page_items, page_offset: float, seen_media_keys: set):
+    @staticmethod
+    def _is_seen_image_range(gy1: float, gy2: float, bw: float, seen_img_ranges: list) -> bool:
+        """Checks whether a global-coordinate image box overlaps an already captured image."""
+        h_cur = max(1.0, gy2 - gy1)
+        for sy1, sy2, sw in seen_img_ranges:
+            if abs(sw - bw) > 48:
+                continue
+            ov = min(gy2, sy2) - max(gy1, sy1)
+            h_prev = max(1.0, sy2 - sy1)
+            if ov >= 32.0 or ov >= min(h_cur, h_prev) * 0.45:
+                return True
+        return False
+
+    def handle_page_media_and_files(
+        self, popup_hwnd: int, rect, img: np.ndarray, page_items, page_offset: float,
+        seen_media_keys: set, seen_img_ranges: list,
+    ):
         pl, pt, pr, pb = rect
         pw, ph = pr - pl, pb - pt
         body_box = (60, 74, pw - 20, ph - 14)
@@ -1840,19 +2050,25 @@ class VisualWeChatCapturer:
 
         # 2. Embedded image bubbles -> right-click "复制" to grab original image
         img_bubbles = self.detect_visual_image_bubbles(img, body_box, page_items, is_transfer_pane=False)
-        extracted_imgs = []
+        has_new_img = False
         for ib in img_bubbles:
-            ikey = f"img:{int(round((ib['y1'] + page_offset) / 40.0))}:{int(round(ib['w'] / 25.0))}"
-            if ikey in seen_media_keys:
+            gy1 = ib["y1"] + page_offset
+            gy2 = ib["y2"] + page_offset
+            if self._is_seen_image_range(gy1, gy2, ib["w"], seen_img_ranges):
                 continue
-            extracted_imgs.append(ib)
-            if len(self.captured_files) < 10:
+            has_new_img = True
+            real_file_count = sum(1 for f in self.captured_files if f["kind"] == "file")
+            if real_file_count < 10:
                 copied_img = self.try_right_click_copy(popup_hwnd, int(pl + ib["cx"]), int(pt + ib["cy"]), prefix="wechat-img")
+                if not copied_img and self.elapsed() < 540:
+                    # Thumbnail may still be finishing lazy download right after scrolling in
+                    time.sleep(0.55)
+                    copied_img = self.try_right_click_copy(popup_hwnd, int(pl + ib["cx"]), int(pt + ib["cy"]), prefix="wechat-img")
                 if copied_img:
-                    seen_media_keys.add(ikey)
+                    seen_img_ranges.append((gy1, gy2, float(ib["w"])))
             else:
-                seen_media_keys.add(ikey)
-        return img_bubbles
+                seen_img_ranges.append((gy1, gy2, float(ib["w"])))
+        return img_bubbles, has_new_img
 
     def capture_record_popup(self, popup_hwnd: int, depth: int = 1):
         force_foreground(popup_hwnd)
@@ -1886,6 +2102,7 @@ class VisualWeChatCapturer:
         nested_inserts = {}
         seen_nested_keys = set()
         seen_media_keys = set()
+        seen_img_ranges = []
         scroll_offset = 0.0
         reached_end = False
         pending_dy = 0
@@ -1969,16 +2186,18 @@ class VisualWeChatCapturer:
                 for ex in all_items
                 if (body_top - 10) <= (ex["gy"] - scroll_offset) <= (body_bottom + 10)
             ]
-            img_bubbles = self.handle_page_media_and_files(popup_hwnd, rect, img, visible_items, scroll_offset, seen_media_keys)
+            img_bubbles, has_new_img = self.handle_page_media_and_files(
+                popup_hwnd, rect, img, visible_items, scroll_offset, seen_media_keys, seen_img_ranges
+            )
             for ib in img_bubbles:
-                igy = ib["cy"] + scroll_offset
-                if not any(ex["text"] == "[图片]" and abs(ex["gy"] - igy) < 35 for ex in all_items):
+                igy = ib["y1"] + scroll_offset - 2.0
+                if not any(ex["text"] == "[图片]" and abs(ex["gy"] - igy) < 48 for ex in all_items):
                     all_items.append({
                         "x1": ib["x1"], "y1": ib["y1"], "x2": ib["x2"], "y2": ib["y2"],
                         "cx": ib["cx"], "cy": ib["cy"], "w": ib["w"], "h": ib["h"],
                         "text": "[图片]", "score": 1.0, "gy": igy, "gy2": ib["y2"] + scroll_offset,
                     })
-            if img_bubbles and self.args.capture_screenshots:
+            if has_new_img and self.args.capture_screenshots:
                 self.save_window_screenshot(img, f"wechat-record-{shot_ts}-d{depth}-p{page}.png")
 
             # Expand nested merged-record cards in place
