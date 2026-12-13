@@ -1785,7 +1785,7 @@ function extractAntigravityMediaPathsFromText(rawText) {
   while ((m = fileUriRe.exec(s)) !== null) push(m[0]);
   const absPathRe = /(?<![A-Za-z])(?:[A-Za-z]:[\\/]|\/(?:Users|home|tmp|var)\/)[^\s`"'<>|*?)）\]】，。；！？、,;]+?\.(?:png|jpe?g|webp|gif|bmp|avif|mp4|m4v|webm|mov|mkv|avi)\b/gi;
   while ((m = absPathRe.exec(s)) !== null) push(m[0]);
-  return out.slice(0, 8);
+  return out;
 }
 
 function appendMediaEntries(target, entries) {
@@ -1798,7 +1798,6 @@ function appendMediaEntries(target, entries) {
     if (!key || seen.has(key)) continue;
     seen.add(key);
     merged.push(entry);
-    if (merged.length >= 8) break;
   }
   if (merged.length) target.media = merged;
 }

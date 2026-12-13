@@ -280,7 +280,7 @@ function truncateCompactText(raw, maxLen) {
 }
 
 function preserveCompactMedia(item) {
-  return Array.isArray(item?.media) && item.media.length ? { media: item.media.slice(0, 8) } : {};
+  return Array.isArray(item?.media) && item.media.length ? { media: item.media } : {};
 }
 
 function compactThreadItemForMobile(item, isRecent) {
@@ -405,7 +405,7 @@ function compactTurnItemsForMobile(items, isRecent) {
         if (!Array.isArray(sk?.media)) continue;
         for (const m of sk.media) {
           const key = String(m?.path || "").replace(/\\/g, "/").toLowerCase();
-          if (!key || seen.has(key) || skippedMedia.length >= 12) continue;
+          if (!key || seen.has(key)) continue;
           seen.add(key);
           skippedMedia.push(m);
         }
