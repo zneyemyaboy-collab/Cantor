@@ -1655,47 +1655,119 @@ function renderUserMediaGridHtml(mediaItems) {
   return `<div class="user-media-grid ${isSingle ? "is-single" : ""}">${tiles.join("")}</div>`;
 }
 
-function renderMediaCardsHtml(mediaItems) {
+// Preserve provider order and keep videos between their original image runs.
+function renderVisualStacks(items, variant, batchId = "") {
+  const trace = Boolean(variant);
+  const cls = trace ? " is-trace-" + variant : "";
+  const blocks = [];
+  for (let i = 0; i < items.length;) {
+    const start = i++;
+    const video = items[start].kind === "video";
+    if (!video) while (items[i]?.kind === "image") i++;
+    const run = items.slice(start, i);
+    const grid = run.length > 1;
+    const cards = run.map((item, n) => {
+      const title = escapeHtml(item.caption || item.name || (video ? "视频" : "图片"));
+      const name = escapeHtml(item.name || (video ? "video" : "image"));
+      const src = escapeHtml(item.previewUrl || "");
+      const dl = escapeHtml(item.downloadUrl || item.previewUrl || "");
+      const footer = trace ? "" : `<div class="media-footer">
+        <span class="media-name">${title}</span>
+        <button type="button" class="media-dl-btn" data-dl-url="${dl}" data-dl-name="${name}">${video ? "下载视频" : "下载"}</button>
+      </div>`;
+      if (video) return `<div class="media-card${trace ? " is-trace-card is-video" : ""}">
+        <video class="media-video" controls playsinline preload="metadata" src="${src}"></video>${footer}</div>`;
+
+      // Resize local thumbnails only. Preserve signed links and raw downloads.
+      const thumb = grid && item.filePath && item.previewUrl?.startsWith(connectionBase + "/api/thread/image?")
+        ? escapeHtml(item.previewUrl.replace(/&w=1280$/, "&w=768")) : src;
+      const badge = grid ? `<span class="gallery-number" aria-hidden="true">${n + 1}</span>` : "";
+      return `<div class="media-card${trace ? " is-trace-card is-image" : ""}${grid ? " is-compact" : ""}">
+        <button type="button" class="media-img-btn" data-lightbox-src="${src}" data-lightbox-dl="${dl}" data-lightbox-name="${name}">
+          <img class="media-img" loading="lazy" decoding="async" ${grid ? "data-thumb" : "src"}="${thumb}" alt="${title}" />${badge}
+        </button>${footer}
+      </div>`;
+    });
+    if (!grid) {
+      blocks.push(`<div class="media-stack${cls}">${cards[0]}</div>`);
+      continue;
+    }
+    const pages = [];
+    for (let k = 0; k < cards.length; k += 4) {
+      const group = cards.slice(k, k + 4);
+      pages.push(`<div class="gallery-page" data-size="${group.length}">${group.join("")}</div>`);
+    }
+    const tools = pages.length < 2 ? "" : `<div class="gallery-tools">
+      <span class="gallery-range" aria-live="polite"></span><div class="gallery-dots"></div>
+      <div class="gallery-actions"><button type="button" data-gallery-new hidden>有新图 ›</button>
+        <button type="button" data-gallery-all aria-label="全部图片"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><path d="M1 1h5v5H1zM10 1h5v5h-5zM1 10h5v5H1zM10 10h5v5h-5z"/></svg>全部</button>
+      </div></div>`;
+    blocks.push(`<div class="media-stack${cls} is-grid gallery" data-batch="${escapeHtml(batchId)}">
+      <div class="gallery-rail" role="group" aria-label="共 ${run.length} 张图片">${pages.join("")}</div>${tools}</div>`);
+  }
+  return blocks.join("");
+}
+
+const galleryPositions = new Map();
+
+function showGalleryPage(gallery, page) {
+  const { rail, count, position } = gallery._album;
+  const last = rail.children.length - 1;
+  position.page = page;
+  if (page === last) position.fresh = false;
+  for (let n = Math.max(0, page - 1); n <= Math.min(last, page + 1); n++) {
+    for (const img of rail.children[n].querySelectorAll("img[data-thumb]:not([src])")) img.src = img.dataset.thumb;
+  }
+  if (!last) return;
+  const first = page * 4 + 1;
+  const end = Math.min(count, first + 3);
+  gallery.querySelector(".gallery-range").textContent = first === end ? `${first} / ${count}` : `${first}–${end} / ${count}`;
+  gallery.querySelector("[data-gallery-new]").hidden = !position.fresh;
+  const dots = gallery.querySelector(".gallery-dots");
+  const start = Math.max(0, Math.min(page - 2, last - 4));
+  dots.innerHTML = Array.from({ length: Math.min(5, last + 1) }, (_, i) =>
+    `<button type="button" data-gallery-page="${start + i}" aria-current="${start + i === page}" aria-label="第 ${start + i + 1} 页"></button>`
+  ).join("");
+}
+
+function hydrateGallery(gallery) {
+  if (gallery._album) return;
+  const rail = gallery.firstElementChild;
+  const buttons = Array.from(rail.querySelectorAll("[data-lightbox-src]"));
+  const count = buttons.length;
+  const firstSrc = buttons[0].dataset.lightboxSrc;
+  const key = JSON.stringify([gallery.dataset.batch, gallery.className, firstSrc.startsWith("data:") ? firstSrc.slice(-128) : firstSrc]);
+  const old = galleryPositions.get(key);
+  const position = {
+    count, page: Math.min(old?.page || 0, rail.children.length - 1),
+    fresh: Boolean(old && (old.fresh || count > old.count)),
+  };
+  // A long conversation can unload older turns. Do not retain every URL.
+  if (galleryPositions.size >= 256 && !old) galleryPositions.delete(galleryPositions.keys().next().value);
+  galleryPositions.set(key, position);
+  gallery._album = { rail, buttons, count, position };
+  rail.addEventListener("scroll", () => {
+    if (!rail.clientWidth) return;
+    const page = Math.max(0, Math.min(rail.children.length - 1, Math.round(rail.scrollLeft / rail.clientWidth)));
+    if (page !== position.page) showGalleryPage(gallery, page);
+  }, { passive: true });
+  for (const first of rail.querySelectorAll('.gallery-page[data-size="3"] .media-card:first-child img')) {
+    first.addEventListener("load", () => {
+      first.closest(".gallery-page").classList.toggle("wide-first", first.naturalWidth > first.naturalHeight);
+    }, { once: true });
+  }
+  showGalleryPage(gallery, position.page);
+  if (position.page) rail.scrollLeft = position.page * rail.clientWidth;
+}
+
+function renderMediaCardsHtml(mediaItems, batchId = "") {
   if (!Array.isArray(mediaItems) || !mediaItems.length) return "";
   const visualItems = mediaItems.filter((it) => it.kind === "image" || it.kind === "video");
   const audioItems = mediaItems.filter((it) => it.kind === "audio");
   const fileItems = mediaItems.filter((it) => it.kind !== "image" && it.kind !== "video" && it.kind !== "audio");
   const sections = [];
 
-  if (visualItems.length) {
-    const allImages = visualItems.every((it) => it.kind === "image");
-    const isGrid = allImages && visualItems.length >= 2;
-    const cards = visualItems.map((item) => {
-      const title = item.caption || item.name || (item.kind === "video" ? "视频" : "图片");
-      const safeName = escapeHtml(item.name || "download");
-      const safeTitle = escapeHtml(title);
-      const safePrev = escapeHtml(item.previewUrl);
-      const safeDl = escapeHtml(item.downloadUrl);
-      if (item.kind === "video") {
-        return `
-          <div class="media-card">
-            <video class="media-video" controls playsinline preload="metadata" src="${safePrev}"></video>
-            <div class="media-footer">
-              <span class="media-name">${safeTitle}</span>
-              <button type="button" class="media-dl-btn" data-dl-url="${safeDl}" data-dl-name="${safeName}">下载视频</button>
-            </div>
-          </div>
-        `;
-      }
-      return `
-        <div class="media-card ${isGrid ? "is-compact" : ""}">
-          <button type="button" class="media-img-btn" data-lightbox-src="${safePrev}" data-lightbox-dl="${safeDl}" data-lightbox-name="${safeName}">
-            <img class="media-img" loading="lazy" src="${safePrev}" alt="${safeTitle}" />
-          </button>
-          <div class="media-footer">
-            <span class="media-name">${safeTitle}</span>
-            <button type="button" class="media-dl-btn" data-dl-url="${safeDl}" data-dl-name="${safeName}">下载</button>
-          </div>
-        </div>
-      `;
-    });
-    sections.push(`<div class="media-stack ${isGrid ? "is-grid" : ""}">${cards.join("")}</div>`);
-  }
+  if (visualItems.length) sections.push(renderVisualStacks(visualItems, "", batchId));
 
   if (audioItems.length) {
     const cards = audioItems.map((item) => {
@@ -1837,6 +1909,7 @@ function probeFile(url) {
 
 function hydrateAttachmentCards(root) {
   if (!root || typeof fetch !== "function") return;
+  for (const gallery of root.querySelectorAll(".gallery")) hydrateGallery(gallery);
   const nodes = Array.from(root.querySelectorAll("[data-probe-url]"));
   if (!nodes.length) return;
 
@@ -1877,10 +1950,86 @@ function hydrateAttachmentCards(root) {
   }
 }
 
+let viewingAlbum = null;
+let viewingIndex = -1;
+
+function openAlbum(gallery, index) {
+  const { buttons } = gallery._album;
+  const items = buttons.map(button => ({
+    ...button.dataset, thumb: button.querySelector("img").dataset.thumb,
+  }));
+  if (index >= 0) {
+    showAlbumImage(items, index);
+    return;
+  }
+  const grid = $("lightboxGrid");
+  grid.innerHTML = items.map((item, n) =>
+    `<button type="button" data-view-index="${n}" aria-label="第 ${n + 1} 张">
+      <img loading="lazy" decoding="async" alt="" src="${escapeHtml(item.thumb)}">
+      <span class="gallery-number">${n + 1}</span></button>`
+  ).join("");
+  viewingAlbum = items;
+  viewingIndex = -1;
+  $("lightboxTitle").textContent = `全部图片 · ${items.length}`;
+  $("lightboxDownloadBtn").hidden = $("lightboxStage").hidden = true;
+  $("lightboxNav").hidden = true;
+  grid.hidden = $("mediaLightbox").hidden = false;
+  grid.scrollTop = 0;
+}
+
+function showAlbumImage(items, index) {
+  const item = items?.[index];
+  if (!item) return;
+  openLightbox(item.lightboxSrc, item.lightboxDl, item.lightboxName);
+  viewingAlbum = items;
+  viewingIndex = index;
+  $("lightboxNav").hidden = false;
+  $("lightboxCounter").textContent = `${index + 1} / ${items.length}`;
+  $("lightboxPrev").disabled = index === 0;
+  $("lightboxNext").disabled = index === items.length - 1;
+}
+
+function bindAlbumNavigation() {
+  const step = delta => showAlbumImage(viewingAlbum, viewingIndex + delta);
+  $("lightboxPrev").addEventListener("click", () => step(-1));
+  $("lightboxNext").addEventListener("click", () => step(1));
+  $("lightboxGrid").addEventListener("click", e => {
+    const button = e.target.closest("[data-view-index]");
+    if (button) showAlbumImage(viewingAlbum, Number(button.dataset.viewIndex));
+  });
+  $("lightboxImg").addEventListener("error", () => {
+    if (viewingIndex >= 0) $("lightboxImg").alt = "预览失败，可尝试下载原图";
+  });
+  document.addEventListener("keydown", e => {
+    if (viewingIndex < 0 || !["ArrowLeft", "ArrowRight"].includes(e.key)) return;
+    e.preventDefault();
+    step(e.key === "ArrowLeft" ? -1 : 1);
+  });
+  const stage = $("lightboxStage");
+  let start;
+  stage.addEventListener("touchstart", e => {
+    start = viewingIndex >= 0 && e.touches.length === 1 ? e.touches[0] : null;
+  }, { passive: true });
+  stage.addEventListener("touchcancel", () => { start = null; });
+  stage.addEventListener("touchend", e => {
+    if (!start || viewingIndex < 0 || window.visualViewport?.scale > 1.01) return;
+    const dx = e.changedTouches[0].clientX - start.clientX;
+    const dy = e.changedTouches[0].clientY - start.clientY;
+    start = null;
+    if (Math.abs(dx) > Math.max(36, Math.abs(dy) * 1.3)) step(dx < 0 ? 1 : -1);
+  }, { passive: true });
+}
+
 function openLightbox(src, downloadUrl, fileName) {
   const box = $("mediaLightbox");
   const img = $("lightboxImg");
   if (!box || !img || !src) return;
+  viewingAlbum = null;
+  viewingIndex = -1;
+  $("lightboxGrid").hidden = $("lightboxNav").hidden = true;
+  $("lightboxGrid").replaceChildren();
+  $("lightboxDownloadBtn").hidden = $("lightboxStage").hidden = false;
+  img.alt = "预览图片";
   state.lightboxDownloadUrl = downloadUrl || src;
   state.lightboxFileName = fileName || "image.png";
   $("lightboxTitle").textContent = state.lightboxFileName;
@@ -1892,7 +2041,10 @@ function closeLightbox() {
   const box = $("mediaLightbox");
   if (!box) return;
   box.hidden = true;
-  $("lightboxImg").src = "";
+  viewingAlbum = null;
+  viewingIndex = -1;
+  $("lightboxGrid")?.replaceChildren();
+  $("lightboxImg")?.removeAttribute("src");
 }
 
 function parseDelimitedTableRows(rawText, delimiter = ",", maxRows = 300) {
@@ -3537,7 +3689,7 @@ function extractVisualMediaFromTraceItem(item, threadId, fallbackText = "") {
       }
     }
   }
-  return out.slice(0, 8);
+  return out;
 }
 
 function collectTurnAgentVisualKeys(items, threadId, prepared) {
@@ -3578,42 +3730,13 @@ function collectUniqueTraceVisualMedia(traces, excludeKeys = null) {
   return out;
 }
 
-function renderClaudeTraceMediaBlockHtml(mediaItems, { variant = "surface" } = {}) {
+function renderClaudeTraceMediaBlockHtml(mediaItems, { variant = "surface", batchId = "" } = {}) {
   const visual = (Array.isArray(mediaItems) ? mediaItems : []).filter((m) => m && (m.kind === "image" || m.kind === "video"));
   if (!visual.length) return "";
-  const allImages = visual.every((m) => m.kind === "image");
-  const isGrid = allImages && visual.length >= 2;
-  const isInline = variant === "inline";
-  const cards = visual.map((item) => {
-    const safeName = escapeHtml(item.name || (item.kind === "video" ? "video" : "image"));
-    const safeAlt = escapeHtml(item.name || (item.kind === "video" ? "视频" : "图片"));
-    const safePrev = escapeHtml(item.previewUrl || "");
-    // Only resize our own thumb URL. Keep the lightbox and the original
-    // download link intact, including signed URLs and relay prefixes.
-    const thumb = isGrid && item.filePath && item.previewUrl?.startsWith(connectionBase + "/api/thread/image?")
-      ? escapeHtml(item.previewUrl.replace(/&w=1280$/, "&w=768")) : safePrev;
-    const safeDl = escapeHtml(item.downloadUrl || item.previewUrl || "");
-    if (item.kind === "video") {
-      return `
-        <div class="media-card is-trace-card is-video">
-          <video class="media-video" controls playsinline preload="metadata" src="${safePrev}"></video>
-        </div>
-      `;
-    }
-    return `
-      <div class="media-card is-trace-card is-image ${isGrid ? "is-compact" : ""}">
-        <button type="button" class="media-img-btn" data-lightbox-src="${safePrev}" data-lightbox-dl="${safeDl}" data-lightbox-name="${safeName}">
-          <img class="media-img" loading="lazy" decoding="async" src="${thumb}" alt="${safeAlt}" />
-        </button>
-      </div>
-    `;
-  }).join("");
-
-  const stackCls = `media-stack ${isInline ? "is-trace-inline" : "is-trace-surface"}${isGrid ? " is-grid" : ""}`;
-  if (isInline) {
-    return `<div class="cc-trace-inline-media"><div class="${stackCls}">${cards}</div></div>`;
-  }
-  return `<div class="cc-thought-media"><div class="${stackCls}">${cards}</div></div>`;
+  const stack = renderVisualStacks(visual, variant, batchId);
+  return variant === "inline"
+    ? `<div class="cc-trace-inline-media">${stack}</div>`
+    : `<div class="cc-thought-media">${stack}</div>`;
 }
 
 function buildTraceItem(item, threadId = "") {
@@ -4839,7 +4962,7 @@ function renderChatStream({ forceDom = false } = {}) {
           if (m.key || m.previewUrl) surfacedTraceVisualKeys.add(m.key || m.previewUrl);
           if (m.filePath) surfacedTraceVisualKeys.add(m.filePath.replace(/\\/g, "/").toLowerCase());
         }
-        if (media.length) parts.push(renderClaudeTraceMediaBlockHtml(media, { variant: "surface" }));
+        if (media.length) parts.push(renderClaudeTraceMediaBlockHtml(media, { variant: "surface", batchId: traceKey }));
       }
       if (latest && trailing) parts.push(latest.html);
       pendingTraces = [];
@@ -4875,7 +4998,7 @@ function renderChatStream({ forceDom = false } = {}) {
         const renderedMd = renderMarkdown(aText, { isStreaming: false, promotedPaths });
         if (!renderedMd && !mediaItems.length) continue;
         const progress = item.phase === "commentary" && !item.questions?.length && !item.delivery && !mediaItems.length;
-        const html = `<div class="msg-agent${progress ? " progress-update" : ""}">${renderedMd ? `<div class="msg-agent-body">${renderedMd}</div>` : ""}${renderMediaCardsHtml(mediaItems)}</div>`;
+        const html = `<div class="msg-agent${progress ? " progress-update" : ""}">${renderedMd ? `<div class="msg-agent-body">${renderedMd}</div>` : ""}${renderMediaCardsHtml(mediaItems, item.id || turn.id)}</div>`;
         if (progress) {
           if (hasVisual) flushTraces();
           pushTrace({ kind: "update", status: "done", html }, i);
@@ -5843,6 +5966,8 @@ function selectView(threadId) {
   }
   chatHistory = createHistory();
   updateHistoryControl();
+  galleryPositions.clear();
+  closeLightbox();
   viewVersion++;
   snapshotVersion++;
   reloadActiveTimer.cancel();
@@ -8992,6 +9117,19 @@ function bindEvents() {
       }
       return;
     }
+    const gallery = e.target.closest(".gallery");
+    if (gallery?._album) {
+      const { rail, buttons } = gallery._album;
+      const nav = e.target.closest("[data-gallery-page], [data-gallery-new]");
+      if (nav) {
+        const page = Number(nav.dataset.galleryPage ?? (rail.children.length - 1));
+        rail.scrollTo({ left: rail.clientWidth * page, behavior: "smooth" });
+        return;
+      }
+      if (e.target.closest("[data-gallery-all]")) return openAlbum(gallery, -1);
+      const index = buttons.indexOf(e.target.closest("[data-lightbox-src]"));
+      if (index >= 0) return openAlbum(gallery, index);
+    }
     const lbBtn = e.target.closest("[data-lightbox-src]");
     if (lbBtn) {
       openLightbox(lbBtn.dataset.lightboxSrc, lbBtn.dataset.lightboxDl, lbBtn.dataset.lightboxName);
@@ -9063,6 +9201,12 @@ function bindEvents() {
     if (!target || (target.tagName !== "IMG" && target.tagName !== "VIDEO")) return;
     const card = target.closest?.(".media-card, .user-media-thumb-btn, .user-media-video-tile");
     if (!card) return;
+    // Keep numbering stable when a thumbnail fails. The larger preview and
+    // original file can still be opened independently.
+    if (card.closest(".gallery")) {
+      target.alt = "点按查看原图";
+      return;
+    }
     const stack = card.parentElement;
     card.remove();
     if (stack && (stack.classList.contains("media-stack") || stack.classList.contains("user-media-grid")) && !stack.children.length) {
@@ -9091,6 +9235,7 @@ function bindEvents() {
   $("liveTurnBox")?.addEventListener("error", handleMediaLoadError, true);
 
   // 灯箱事件
+  bindAlbumNavigation();
   $("lightboxCloseBtn")?.addEventListener("click", closeLightbox);
   $("lightboxStage")?.addEventListener("click", (e) => {
     if (e.target === $("lightboxStage")) closeLightbox();

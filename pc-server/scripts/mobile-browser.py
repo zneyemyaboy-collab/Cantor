@@ -152,14 +152,18 @@ window.fetch=async (path, opt={})=>{
 """
 
 
-def gallery_sample(cool):
+def gallery_sample(cool, frame=0):
     # Local placeholder artwork. No remote requests or personal media.
     sky,water,back,front = (("#a7c9cc","#f7e0b9","#6c9195","#284d56") if cool else
                           ("#e69774","#ffe4b1","#bb6c4e","#683c38"))
+    if frame:
+        def blend(a,b):
+            return "#" + "".join(f"{round((int(a[k:k+2],16)*(13-frame)+int(b[k:k+2],16)*(frame-1))/12):02x}" for k in (1,3,5))
+        sky,water,back,front=[blend(a,b) for a,b in zip(("#93b8c9","#ffe9c5","#668996","#284d56"),("#e8805f","#ffdeb1","#ae5d4e","#542f3c"))]
     return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 288" width="360" height="288">
     <defs><linearGradient id="sky" x2="0" y2="1"><stop stop-color="{sky}"/><stop offset=".65" stop-color="{water}"/></linearGradient></defs>
     <path fill="url(#sky)" d="M0 0H360V288H0Z"/>
-    <circle cx="{117 if cool else 238}" cy="{120 if cool else 91}" r="39" fill="#fff7df"/>
+    <circle cx="{60+19*frame if frame else 117 if cool else 238}" cy="{62+2*(frame-7)**2 if frame else 120 if cool else 91}" r="39" fill="#fff7df"/>
     <path fill="{back}" opacity=".35" d="M0 97L55 128 107 104 187 161 256 119 360 152V201H0Z"/>
     <path fill="{back}" d="M0 135L33 142 96 128 217 180 306 139 360 125V198H0Z"/>
     <path fill="{water}" d="M0 185H360V288H0Z"/>
@@ -252,6 +256,101 @@ def check_gallery(page, prefix, provider, width, errors):
     assert ev('fixture.requests.filter(x=>x.route==="/api/thread/turn").length')==(1 if provider=="codex" else 0)
     assert not errors,errors[:2]
     shot("完成")
+    # One growing operation, including duplicates and a partial last page.
+    ev("""() => {
+        const f=fixture, t=f.threads[0], turn=t.turns[0];
+        t.live=f.running=true;turn.status="inProgress";
+        const item={id:"series",type:"commandExecution",command:"echo study",status:"completed"};
+        turn.items=[turn.items[0],{id:"compare",type:"agentMessage",phase:"commentary",
+          text:"我把光线从清晨调到黄昏，保留了相同的构图，方便对照山脊和水面的变化。"},item];
+        f.grow=n=>{
+          item.media=Array.from({length:n},(_,i)=>({kind:"image",path:"C:/workspace/series-"+(i+1)+".png"}));
+          item.media.push(item.media[0]);
+          if(t.provider==="antigravity") f.fire("acp_tool_update",{update:{title:"generate_image",status:"completed"}});
+          else f.fire("item/completed",{item});
+        };
+        f.grow(3);
+    }""")
+    wait('document.querySelector("#chatStream .gallery-page.wide-first")')
+    shot("三张")
+    ev("fixture.grow(10)")
+    gallery=page.locator("#chatStream .gallery")
+    def at(text):
+        wait('text=>document.querySelector("#chatStream .gallery-range")?.textContent===text',arg=text)
+        page.wait_for_timeout(240)
+    at("1–4 / 10")
+    assert gallery.locator("img[src]").count()==8
+    assert gallery.locator("img").count()==10
+    assert gallery.locator(".gallery-page").count()==3
+    assert ev('document.body.scrollWidth<=innerWidth+1')
+    assert gallery.locator("[data-gallery-new]").is_visible()
+    rail=gallery.locator(".gallery-rail")
+    rail.scroll_into_view_if_needed()
+    height=rail.bounding_box()["height"]
+    def swipe(loc,left=True,vertical=False):
+        b=loc.bounding_box()
+        session=page.context.new_cdp_session(page)
+        try:
+            for i in range(12):
+                t=.84-.68*i/11 if left else .16+.68*i/11
+                point=dict(x=b["x"]+b["width"]*(.38 if vertical else t),y=b["y"]+b["height"]*(t if vertical else .42))
+                session.send("Input.dispatchTouchEvent",dict(type="touchMove" if i else "touchStart",touchPoints=[point]))
+                page.wait_for_timeout(18)
+            session.send("Input.dispatchTouchEvent",dict(type="touchEnd",touchPoints=[]))
+            page.wait_for_timeout(400)
+        finally:
+            session.detach()
+    shot("首屏")
+    swipe(rail)
+    at("5–8 / 10")
+    assert gallery.locator("img[src]").count()==10
+    shot("第二页")
+    swipe(rail)
+    at("9–10 / 10")
+    assert not gallery.locator("[data-gallery-new]").is_visible()
+    assert rail.bounding_box()["height"]==height
+    shot("尾页")
+    swipe(rail,False)
+    at("5–8 / 10")
+    gallery.locator(".media-img-btn").nth(7).click()
+    assert page.locator("#lightboxCounter").inner_text()=="8 / 10"
+    swipe(page.locator("#lightboxStage"))
+    assert page.locator("#lightboxCounter").inner_text()=="9 / 10"
+    assert "series-9.png" in page.locator("#lightboxImg").get_attribute("src")
+    assert "download=1" in gallery.locator(".media-img-btn").nth(8).get_attribute("data-lightbox-dl")
+    ev("window.HarmonyBridge={downloadFile:(url,name)=>fixture.saved={url,name}}")
+    page.locator("#lightboxDownloadBtn").click()
+    assert ev('fixture.saved.name==="series-9.png" && fixture.saved.url.includes("series-9.png") && fixture.saved.url.endsWith("download=1")')
+    page.locator("#lightboxCloseBtn").click()
+    at("5–8 / 10")
+    ev("fixture.grow(13)")
+    at("5–8 / 13")
+    assert abs(rail.evaluate("r=>r.scrollLeft-r.clientWidth"))<2
+    assert gallery.locator("[data-gallery-new]").is_visible()
+    gallery.locator("[data-gallery-new]").click()
+    at("13 / 13")
+    assert rail.bounding_box()["height"]==height
+    gallery.locator("[data-gallery-all]").click()
+    assert page.locator("#lightboxGrid button").count()==13
+    page.locator("#lightboxGrid button").last.click()
+    assert page.locator("#lightboxCounter").inner_text()=="13 / 13"
+    page.locator("#lightboxCloseBtn").click()
+    at("13 / 13")
+    # A vertical gesture over the same tiles must reach the chat scroller.
+    ev("""() => {
+        const chat=document.querySelector("#chatScroll"), album=document.querySelector(".gallery");
+        chat.style.paddingBottom="1000px";
+        album.scrollIntoView({block:"center"});
+    }""")
+    page.wait_for_timeout(180)
+    before=ev('document.querySelector("#chatScroll").scrollTop')
+    rail_top=rail.bounding_box()["y"]
+    assert 0 < rail_top < 420, rail_top
+    swipe(rail,vertical=True)
+    assert ev('document.querySelector("#chatScroll").scrollTop')>before+40
+    at("13 / 13")
+    ev('document.querySelector("#chatScroll").style.paddingBottom=""')
+    assert not errors,errors[:2]
     # Long timelines must not build hidden rows or re-open other steps
     # with the same title. Exercise paging and a second result boundary.
     page.locator("#backBtn").click()
@@ -307,7 +406,7 @@ def check_gallery(page, prefix, provider, width, errors):
     drift=abs(ev("document.querySelector('#chatScroll').scrollTop")-anchor)
     assert drift<5,drift
     assert not errors and not ev("fixture.errors.length"), errors[:2]
-    print(json.dumps(dict(provider=provider,width=width,relay=bool(prefix),paired=True,expanded=6,longTimeline=72,liveMs=appeared,scrollDrift=drift,ok=True)),flush=True)
+    print(json.dumps(dict(provider=provider,width=width,relay=bool(prefix),paired=True,album=13,expanded=6,longTimeline=72,liveMs=appeared,scrollDrift=drift,ok=True)),flush=True)
 
 def check(browser, prefix, width, dark, provider=None):
     ctx = browser.new_context(viewport={"width":width,"height":855}, is_mobile=True, has_touch=True,
@@ -324,7 +423,8 @@ def check(browser, prefix, width, dark, provider=None):
             return route.abort()
         name = unquote(url.path[len(prefix)+1:])
         if provider and name=="api/thread/image":
-            return route.fulfill(status=200,body=gallery_sample("study-1" in url.query),content_type="image/svg+xml")
+            frame=next((n for n in range(1,14) if f"series-{n}.png" in url.query),0)
+            return route.fulfill(status=200,body=gallery_sample("study-1" in url.query,frame),content_type="image/svg+xml")
         if name == "m":
             name = "mobile.html"
         path = (assets/name).resolve()
@@ -493,6 +593,7 @@ def check(browser, prefix, width, dark, provider=None):
         assert count("/api/turn")==before_upload+1
         back()
         click("#wechatImportBtn")
+        click('[data-wx-selection="record"]')
         click("#wxCaptureTransferBtn")
         wait("document.querySelector('#wxRawTextInput').value==='合成记录'")
         assert count("/api/wechat/capture")==1
