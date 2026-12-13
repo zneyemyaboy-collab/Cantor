@@ -742,13 +742,13 @@ function collectTraceMediaCandidates(item, { cwd = "" } = {}) {
   if (type === "imageGeneration" || type === "ImageGeneration") {
     const savedPath = item.savedPath || item.saved_path || "";
     if (savedPath) pushRef(savedPath, { caption: "生成图片", explicit: true });
-    return candidates.slice(0, 8);
+    return candidates;
   }
 
   if (type === "imageView" || type === "ImageView") {
     const viewPath = item.path || item.file_path || item.filePath || "";
     if (viewPath) pushRef(viewPath, { caption: "画面预览", explicit: true });
-    return candidates.slice(0, 8);
+    return candidates;
   }
 
   if (type === "reasoning") {
@@ -769,7 +769,7 @@ function collectTraceMediaCandidates(item, { cwd = "" } = {}) {
       pushFromText(item.content);
     }
     if (typeof item.text === "string") pushFromText(item.text);
-    return candidates.slice(0, 8);
+    return candidates;
   }
 
   if (type === "fileChange" || type === "patch") {
@@ -783,13 +783,13 @@ function collectTraceMediaCandidates(item, { cwd = "" } = {}) {
     } else if (item.changes && typeof item.changes === "object") {
       for (const p of Object.keys(item.changes)) pushRef(p, { explicit: true });
     }
-    return candidates.slice(0, 8);
+    return candidates;
   }
 
   if (type === "commandExecution") {
     pushFromText(item.aggregatedOutput || item.output || "");
     pushFromText(item.command || "");
-    return candidates.slice(0, 8);
+    return candidates;
   }
 
   if (type === "mcpToolCall" || type === "toolCall" || type === "toolUse") {
@@ -817,10 +817,10 @@ function collectTraceMediaCandidates(item, { cwd = "" } = {}) {
         if (typeof args[k] === "string") pushRef(args[k], { caption: titleHint, explicit: true });
       }
     }
-    return candidates.slice(0, 8);
+    return candidates;
   }
 
-  return candidates.slice(0, 8);
+  return candidates;
 }
 
 /**
@@ -856,10 +856,11 @@ export async function annotateThreadTraceMedia(thread, { cwd = "" } = {}) {
       const candidates = collectTraceMediaCandidates(item, { cwd: effectiveCwd });
       if (!candidates.length) continue;
       const verified = [];
-      for (const cand of candidates) {
-        if (await checkFileExists(cand.path)) {
-          verified.push(cand);
-        }
+      // Keep the provider's order across pages, with bounded disk concurrency.
+      for (let offset = 0; offset < candidates.length; offset += 8) {
+        const batch = candidates.slice(offset, offset + 8);
+        const ok = await Promise.all(batch.map(cand => checkFileExists(cand.path)));
+        verified.push(...batch.filter((_, i) => ok[i]));
       }
       if (!verified.length) continue;
       nextItems[iIdx] = { ...item, media: verified };
@@ -1209,7 +1210,7 @@ function buildProcessSummaryItem(items = [], { turnId = "", groupIndex = 0, part
     if (Array.isArray(item.media)) {
       for (const m of item.media) {
         const key = String(m?.path || "").replace(/\\/g, "/").toLowerCase();
-        if (!key || mediaSeen.has(key) || mediaList.length >= 12) continue;
+        if (!key || mediaSeen.has(key)) continue;
         mediaSeen.add(key);
         mediaList.push(m);
       }
