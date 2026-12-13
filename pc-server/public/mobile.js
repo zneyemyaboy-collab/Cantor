@@ -1695,7 +1695,10 @@ function renderVisualStacks(items, variant, batchId = "") {
     const pages = [];
     for (let k = 0; k < cards.length; k += 4) {
       const group = cards.slice(k, k + 4);
-      pages.push(`<div class="gallery-page" data-size="${group.length}">${group.join("")}</div>`);
+      const content = group.length === 4
+        ? `<div class="gallery-pair">${group[0]}${group[1]}</div><div class="gallery-pair">${group[2]}${group[3]}</div>`
+        : group.join("");
+      pages.push(`<div class="gallery-page" data-size="${group.length}">${content}</div>`);
     }
     const tools = pages.length < 2 ? "" : `<div class="gallery-tools">
       <span class="gallery-range" aria-live="polite"></span><div class="gallery-dots"></div>
@@ -1730,6 +1733,48 @@ function showGalleryPage(gallery, page) {
   ).join("");
 }
 
+// The width of a row is height × sum(aspect ratios) + its internal gaps.
+// Solve for one shared outer edge before sizing the tiles. Container units
+// keep the result responsive even when a hidden timeline opens or rotates.
+function fitGalleryPage(page, images) {
+  if (images.some(img => !img.naturalWidth || !img.naturalHeight)) return;
+  const ratios = images.map(img => img.naturalWidth / img.naturalHeight);
+  const [a, b, c, d] = ratios;
+  const three = ratios.length === 3;
+  const portraits = three && ratios.every(r => r < 1);
+  const wide = three && a > 1;
+  page.classList.toggle("wide-first", wide);
+  page.classList.toggle("portrait-row", portraits);
+  if (!CSS.supports("width", "1cqw")) return;
+
+  const style = page.style;
+  const size = (i, expr) => images[i].style.setProperty("--fit-width", expr);
+  if (ratios.length === 2 || portraits) {
+    const sum = ratios.reduce((x, y) => x + y, 0);
+    style.setProperty("--row-h", `min(var(--page-limit), (100cqw - var(--gap) * ${ratios.length - 1}) / ${sum})`);
+    ratios.forEach((r, i) => size(i, `calc(var(--row-h) * ${r})`));
+  } else if (three && !wide) {
+    // A portrait on the left and two images stacked on the right.
+    const right = 1 / (1 / b + 1 / c);
+    style.setProperty("--column-h", `min(var(--page-limit), (100cqw - var(--gap) + var(--gap) * ${right}) / ${a + right})`);
+    size(0, `calc(var(--column-h) * ${a})`);
+    const w = `calc((var(--column-h) - var(--gap)) * ${right})`;
+    size(1, w);
+    size(2, w);
+  } else {
+    // Two rows. Only rows containing two images need a horizontal gap.
+    const top = wide ? a : a + b;
+    const bottom = wide ? b + c : c + d;
+    const gapOffset = (wide ? 0 : 1 / top) + 1 / bottom;
+    style.setProperty("--block-w", `min(100cqw, (var(--page-limit) - var(--gap) + var(--gap) * ${gapOffset}) / ${1 / top + 1 / bottom})`);
+    ratios.forEach((r, i) => {
+      const row = i < (wide ? 1 : 2) ? top : bottom;
+      size(i, wide && i === 0 ? "var(--block-w)" : `calc((var(--block-w) - var(--gap)) * ${r / row})`);
+    });
+  }
+  page.classList.add("is-fitted");
+}
+
 function hydrateGallery(gallery) {
   if (gallery._album) return;
   const rail = gallery.firstElementChild;
@@ -1751,16 +1796,10 @@ function hydrateGallery(gallery) {
     const page = Math.max(0, Math.min(rail.children.length - 1, Math.round(rail.scrollLeft / rail.clientWidth)));
     if (page !== position.page) showGalleryPage(gallery, page);
   }, { passive: true });
-  // A large tile plus two half-height tiles makes portrait screenshots
-  // unreadable. Decide from the actual three images, including partial pages.
-  for (const page of rail.querySelectorAll('.gallery-page[data-size="3"]')) {
+  for (const page of rail.children) {
+    if (page.dataset.size === "1") continue;
     const images = Array.from(page.querySelectorAll("img"));
-    const arrange = () => {
-      const first = images[0];
-      page.classList.toggle("wide-first", first.naturalWidth > first.naturalHeight);
-      page.classList.toggle("portrait-row", images.every(img =>
-        img.naturalWidth > 0 && img.naturalWidth < img.naturalHeight));
-    };
+    const arrange = () => fitGalleryPage(page, images);
     for (const img of images) img.addEventListener("load", arrange, { once: true });
   }
   showGalleryPage(gallery, position.page);

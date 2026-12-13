@@ -172,6 +172,56 @@ def gallery_sample(cool, frame=0):
     <path fill="none" stroke="#fff3d0" stroke-width="3" d="M150 212h81m-112 11h104m-81 9h47"/>
     </svg>"""
 
+def check_gallery_edges(page, provider, width):
+    # Test photo edges in the real chat, not just the surrounding grid boxes.
+    page.evaluate("""() => {
+        const t=fixture.threads[0];
+        t.name="图片比例对照";
+        const msg=(id,text)=>({type:"agentMessage",id,phase:"commentary",text});
+        const batch=(id,sizes)=>({id,type:"commandExecution",command:"echo study",status:"completed",
+            media:sizes.map((size,n)=>({kind:"image",path:"C:/workspace/study-"+id+"-"+n+"-"+size+".png"}))});
+        t.turns=[{id:"layout",status:"completed",items:[
+            msg("a","三个横向视角"),batch("trio",["wide","wide","wide"]),
+            msg("b","桌面与手机预览"),batch("pair",["desktop","tall"]),
+            msg("c","竖图与两张横图"),batch("column",["portrait","wide","desktop"]),
+            msg("d","四张不同比例的图片"),batch("four",["desktop","wide","portrait","wide"])
+        ]}];
+    }""")
+    page.locator(f'[data-open-thread="{provider}:a:sample"]').first.click()
+    page.wait_for_function("""() => {
+        const images=[...document.querySelectorAll("#chatStream .is-trace-surface .media-img")];
+        return images.length===12 && images.every(i=>i.naturalWidth>0);
+    }""")
+    page.wait_for_timeout(130)
+    page.evaluate("document.querySelector('#chatScroll').scrollTop=0")
+    if args.screens:
+        page.screenshot(path=str(args.screens/f"Cantor_图像对齐_{provider}_{width}_v7.png"))
+    def measure():
+        result=page.evaluate("""() => {
+            const pages=[...document.querySelectorAll("#chatStream .is-trace-surface .gallery-page")];
+            const boxes=pages.map(p=>[...p.querySelectorAll("img")].map(img=>{
+                const b=img.getBoundingClientRect();
+                return {l:b.left,r:b.right,t:b.top,b:b.bottom,w:b.width,h:b.height,
+                    error:Math.abs(b.width-b.height*img.naturalWidth/img.naturalHeight)};
+            }));
+            const [[a,b,c],[d,e],[f,g,h],[i,j,k,l]]=boxes;
+            return {
+                top:a.r-c.r, bottom:d.b-e.b, pairGap:e.l-d.r-6, trioGap:c.l-b.r-6,
+                columnBottom:f.b-h.b, columnEdge:g.r-h.r, fourEdge:j.r-l.r,
+                rowHeights:Math.max(...[[b,c],[d,e],[i,j],[k,l]].map(([x,y])=>Math.abs(x.h-y.h))),
+                aspect:Math.max(...boxes.flat().map(x=>x.error)),
+                left:Math.max(...pages.map((p,n)=>Math.abs(p.getBoundingClientRect().left-boxes[n][0].l))),
+                overflow:Math.max(...pages.map(p=>p.scrollWidth-p.clientWidth))
+            };
+        }""")
+        print("edge offsets",provider,width,result,flush=True)
+        assert all(abs(delta)<1 for delta in result.values()),result
+    measure()
+    page.set_viewport_size({"width":320,"height":740})
+    page.wait_for_timeout(120)
+    measure()
+    page.set_viewport_size({"width":width,"height":855})
+
 def check_portrait_reply(page, provider, width):
     # Final answers have a different DOM path than tool output. Reproduce
     # three phone screenshots delivered as Markdown file links.
@@ -342,7 +392,7 @@ def check_gallery(page, prefix, provider, width, errors):
     # No matte or border even if the source proportions differ from a tile.
     wait('Array.from(document.querySelectorAll("#chatStream .gallery-page:first-child img")).every(i=>i.naturalWidth>0)')
     assert gallery.locator(".gallery-page:first-child").evaluate("""p=>{
-      const cards=[...p.children], [a,b]=cards.map(el=>el.getBoundingClientRect());
+      const cards=[...p.querySelectorAll(".media-card")], [a,b]=cards.map(el=>el.getBoundingClientRect());
       return Math.abs(a.x-p.getBoundingClientRect().x)<1 && Math.abs(b.left-a.right-6)<1
         && cards.every(card=>{
           const img=card.querySelector("img");
@@ -498,6 +548,13 @@ def check(browser, prefix, width, dark, provider=None):
             return route.abort()
         name = unquote(url.path[len(prefix)+1:])
         if provider and name=="api/thread/image":
+            sizes={"wide":(640,360),"desktop":(640,400),"tall":(210,555),"portrait":(360,500)}
+            size=next((dims for k,dims in sizes.items() if f"-{k}.png" in url.query),None)
+            if size:
+                w,h=size
+                body=gallery_sample("-0-" in url.query).replace('width="360" height="288"',
+                    f'width="{w}" height="{h}" preserveAspectRatio="xMidYMid slice"')
+                return route.fulfill(status=200,body=body,content_type="image/svg+xml")
             if "phone-preview-" in url.query:
                 return route.fulfill(status=200,body=gallery_sample(True).replace('width="360" height="288"', 'width="390" height="855"'),content_type="image/svg+xml")
             frame=next((n for n in range(1,14) if f"series-{n}.png" in url.query),0)
@@ -543,6 +600,10 @@ def check(browser, prefix, width, dark, provider=None):
     try:
         page.goto("https://cantor.invalid"+prefix+"/m")
         if provider:
+            check_gallery_edges(page,provider,width)
+            page.locator("#backBtn").click()
+            page.locator("#homeView").wait_for(state="visible")
+            page.goto("https://cantor.invalid"+prefix+"/m")
             check_gallery(page,prefix,provider,width,errors)
             page.locator("#backBtn").click()
             page.locator("#homeView").wait_for(state="visible")

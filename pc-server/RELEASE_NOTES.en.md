@@ -13,6 +13,7 @@
 
 ### Improved
 
+- Landscape and portrait images placed side by side now share the same height. In a group of three, the larger image lines up with the two smaller ones. All images keep their original proportions.
 - Codex and Antigravity share the same expandable activity summaries. The latest message appears without a progress label or update count. Intermediate images appear below the summary as results arrive. Paired views use thumbnails, open larger previews on tap and preserve the originals for download. Long timelines load on demand. Final answers, questions and attachments stay separate.
 - Open the thread list faster and upload large files in chunks. HarmonyOS stays responsive while saving downloads and receiving shared files.
 
