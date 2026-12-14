@@ -3133,6 +3133,12 @@ button, input, textarea, select {
   font-weight: 500;
 }
 
+.quota-top-up { border-top: 1px solid var(--border); font-size: 13px; }
+.quota-top-up summary { padding-block: 10px 2px; cursor: pointer; }
+.quota-top-up div { display: grid; justify-items: center; gap: 10px; text-align: center; padding: 10px 0; }
+.quota-top-up img { border-radius: 8px; }
+.quota-top-up a { color: var(--text); padding: 6px; text-underline-offset: 4px; }
+
 .quota-amount-row {
   display: flex;
   align-items: baseline;

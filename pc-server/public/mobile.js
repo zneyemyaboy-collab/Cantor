@@ -1,3 +1,4 @@
+import { createQuotaMonitor, quotaWarningText, isLegacyQuotaNotice, isOldBalance } from "./quota-alerts.js";
 import { createHistory, createReads, createRefreshTimer, quotaFor, retainQuota, sameDraft, canQueueAfterSteer } from "./mobile-sync.js";
 import { fitsShare, unpackShare } from "./mobile-share.js";
 import { uploadAttachments } from "./mobile-upload.js";
@@ -246,8 +247,8 @@ const state = {
   lastCompletedNoticeAtByThread: new Map(),
   runningThreadsSnapshot: new Map(),
   lastNoticePollMs: 0,
-  quotaAlertSeeded: false,
-  lastQuotaAlertAt: new Map(),
+  checkQuota: createQuotaMonitor(),
+  lastBalanceReadAt: 0,
   activeBannerNotice: null,
   swReg: null,
   chatAttachments: [],
@@ -1138,16 +1139,30 @@ function shortModelDisplay(provider, modelId, profileId) {
 
 async function refreshQuotas({ force = false } = {}) {
   return profileReads.run("quota", force, async (current) => {
+    if (force) state.lastBalanceReadAt = Date.now();
     const data = force ? await apiPost("/api/quotas/refresh", {}) : await apiGet("/api/quotas");
     if (!current() || !Array.isArray(data?.quotas)) return;
+    const hadBalance = state.quotas.some(q => q.provider === "deepseek" && q.credits);
     state.quotas = data.quotas
       .filter((q) => ALLOWED_PROVIDERS.has(q?.provider))
-      .map((q) => retainQuota(state.quotas, q));
+      .map((q) => {
+        const next = retainQuota(state.quotas, q);
+        return isOldBalance(next) ? { ...next, stale: true } : next;
+      });
     state.quotasUpdatedAt = Number(data?.updatedAt || Math.floor(Date.now() / 1000));
     renderQuotaTrigger();
-    checkClientQuotaLowAlerts(state.quotas.filter((q) => !q.stale));
+    if (data.quotaAlertMode !== "episode") checkClientQuotaLowAlerts(state.quotas);
     if (!$("quotaSheetBackdrop").hidden) renderQuotaSheet();
-  }).catch(() => {});
+    const ds = quotaFor(state.quotas, "deepseek", activeProfile("deepseek"));
+    if (!force && !$("quotaSheetBackdrop").hidden && ds?.canRefreshBalance &&
+        (!ds.credits || ds.stale) && Date.now() - state.lastBalanceReadAt > 60_000) {
+      void refreshQuotas({ force: true });
+    }
+    if ((!ds && (hadBalance || state.quotas.some(q => q.provider === "deepseek"))) || (ds && (!ds.credits || ds.stale || (force && ds.balanceRefreshed !== true)))) {
+      return "未取得新的 DeepSeek 余额";
+    }
+    return "额度已更新";
+  }).catch(() => "额度刷新失败，请重试");
 }
 
 function renderQuotaTrigger() {
@@ -1159,7 +1174,7 @@ function renderQuotaTrigger() {
     const rem = q?.primary?.remainingPercent;
     if (typeof rem === "number" && Number.isFinite(rem)) percents.push(rem);
     if (q?.statusTone === "exhausted") percents.push(0);
-    if (q?.provider === "deepseek" && q?.statusTone === "low") hasLowBalance = true;
+    if (q?.provider === "deepseek" && !isOldBalance(q) && q?.statusTone === "low") hasLowBalance = true;
   }
   if (btn && dot) {
     btn.classList.remove("is-warn", "is-low");
@@ -1184,7 +1199,9 @@ function renderQuotaTrigger() {
     const curQ = quotaFor(state.quotas, activeProv, activeProfile(activeProv));
     let labelText = "额度";
     let tone = "";
-    if (curQ?.credits?.formatted) {
+    if (isOldBalance(curQ)) {
+      labelText = "余额待更新";
+    } else if (curQ?.credits?.formatted) {
       labelText = String(curQ.credits.formatted).trim();
       if (curQ.statusTone === "low" || curQ.statusTone === "exhausted") tone = "is-low";
       else if (curQ.statusTone === "warn") tone = "is-warn";
@@ -1218,7 +1235,7 @@ function providerQuotaSummaryLine(provider, profileId) {
   const q = quotaFor(state.quotas, provider, profileId);
   if (!q) return "";
   if (q.credits?.formatted) {
-    return `DeepSeek 账户可用余额：${q.credits.formatted}`;
+    return `DeepSeek ${isOldBalance(q) ? "上次余额" : "账户可用余额"}：${q.credits.formatted}`;
   }
   const buckets = Array.isArray(q.buckets) ? q.buckets : [];
   const pieces = [];
@@ -1233,10 +1250,20 @@ function providerQuotaSummaryLine(provider, profileId) {
 function renderQuotaSheet() {
   const root = $("quotaCardsRoot");
   if (!root) return;
+  const topUpOpen = Boolean(root.querySelector(".quota-top-up[open]"));
   const orderedProviders = ["codex", "antigravity", "deepseek"];
   const cards = orderedProviders.map((prov) => {
     const profileId = activeProfile(prov);
     const q = quotaFor(state.quotas, prov, profileId);
+    const topUp = prov === "deepseek" ? `
+      <details class="quota-top-up" ${topUpOpen ? "open" : ""}>
+        <summary>API 充值二维码</summary>
+        <div>
+          <img width="164" height="164" loading="lazy" src="./deepseek-top-up-v1.png" alt="DeepSeek 官方 API 充值页二维码">
+          <span class="quota-reset-line">扫码或点链接进入官网，请核对登录账号。此码仅打开充值页。</span>
+          <a href="https://platform.deepseek.com/top_up" target="_blank" rel="noopener noreferrer">打开 DeepSeek 官方充值页 ↗</a>
+        </div>
+      </details>` : "";
     const hasCardData = Boolean(
       q && (q.buckets?.length || q.credits || q.statusTone === "exhausted" || q.statusDetail),
     );
@@ -1252,18 +1279,22 @@ function renderQuotaSheet() {
             <span class="quota-plan">${escapeHtml(fallbackBadge)}</span>
           </div>
           <div class="quota-reset-line">${escapeHtml(statusText)}</div>
+          ${topUp}
         </div>
       `;
     }
     const buckets = Array.isArray(q.buckets) && q.buckets.length ? q.buckets : (q.primary ? [q.primary] : []);
     const bucketHtml = buckets.map((b) => {
       if (b.windowKind === "balance" || b.amountText) {
-        const amtCls = q.statusTone === "low" ? "is-low" : (q.statusTone === "warn" ? "is-warn" : "");
-        const syncNote = q.updatedAt ? `最近同步 · ${formatRelativeTime(q.updatedAt)}` : "DeepSeek 官方余额快照";
+        const amtCls = q.stale ? "" : q.statusTone === "low" ? "is-low" : (q.statusTone === "warn" ? "is-warn" : "");
+        const at = Number(q.credits?.updatedAt ?? q.updatedAt);
+        const syncNote = q.stale
+          ? `未取得新余额 · ${at > 0 ? new Date(at * 1000).toLocaleString("zh-CN", { hour12: false }) : "同步时间未知"}`
+          : `最近同步 · ${formatRelativeTime(at)}`;
         return `
           <div class="quota-bucket">
             <div class="quota-amount-row">
-              <span class="quota-bucket-label">${escapeHtml(b.label || "账户余额")}</span>
+              <span class="quota-bucket-label">${escapeHtml(q.stale ? "上次余额" : b.label || "账户余额")}</span>
               <span class="quota-amount-val ${amtCls}">${escapeHtml(b.amountText || b.detail || "")}</span>
             </div>
             <div class="quota-reset-line">${escapeHtml(syncNote)}</div>
@@ -1297,6 +1328,7 @@ function renderQuotaSheet() {
         </div>
         ${bucketHtml || (!depletedBannerHtml ? `<div class="quota-reset-line">${escapeHtml(q.summaryText || "状态正常")}</div>` : "")}
         ${depletedBannerHtml}
+        ${topUp}
       </div>
     `;
   });
@@ -7689,7 +7721,7 @@ async function persistNotifyConfig(patch = {}, { silent = false } = {}) {
 function mergeRecentNotices(incoming = []) {
   const byKey = new Map();
   for (const n of [...incoming, ...state.recentNotices]) {
-    if (!n || typeof n !== "object") continue;
+    if (!n || typeof n !== "object" || isLegacyQuotaNotice(n)) continue;
     const key = String(n.dedupeKey || n.id || "");
     if (!key || byKey.has(key)) continue;
     byKey.set(key, n);
@@ -7869,6 +7901,10 @@ function dispatchSystemNotification(notice) {
 function deliverMobileNotice(rawNotice, { force = false } = {}) {
   if (!rawNotice || typeof rawNotice !== "object") return false;
   const kind = String(rawNotice.kind || "task_completed");
+  if (!force && isLegacyQuotaNotice(rawNotice)) {
+    state.lastNoticePollMs = Math.max(state.lastNoticePollMs, Number(rawNotice.createdAtMs) || 0);
+    return false;
+  }
   if (!force && !isNotifyKindAllowed(kind)) return false;
 
   const dedupeKey = String(rawNotice.dedupeKey || `${kind}:${rawNotice.id || Date.now()}`);
@@ -8053,62 +8089,18 @@ function triggerClientTurnCompleted(evt, isCodex = false) {
   });
 }
 
-function checkClientQuotaLowAlerts(quotas = []) {
-  const threshold = Number(state.notifyPrefs.quotaLowThreshold ?? 10);
-  if (threshold <= 0) return;
-  const list = Array.isArray(quotas) ? quotas : [];
-  const firstPass = !state.quotaAlertSeeded;
-  state.quotaAlertSeeded = true;
-  const now = Date.now();
-
-  for (const q of list) {
-    if (!q?.provider) continue;
-    const buckets = Array.isArray(q.buckets) ? q.buckets : [];
-    for (const b of buckets) {
-      const bLabel = String(b.label || "当前窗口").trim();
-      const bKey = `${q.provider}:${bLabel}`;
-      if (b.windowKind === "balance") {
-        if (q.statusTone === "low") {
-          const alertKey = `${bKey}:low`;
-          if (firstPass) {
-            state.lastQuotaAlertAt.set(alertKey, now);
-          } else if (now - (state.lastQuotaAlertAt.get(alertKey) || 0) >= 3_600_000) {
-            state.lastQuotaAlertAt.set(alertKey, now);
-            deliverMobileNotice({
-              kind: "model_issue",
-              severity: "urgent",
-              title: `账户余额不足 · ${providerName(q.provider)}`,
-              body: `${bLabel}当前仅剩 ${b.amountText || q.summaryText || "低余额"}，请及时充值`,
-              provider: q.provider,
-              dedupeKey: `quota:${alertKey}:${Math.floor(now / 3_600_000)}`,
-              createdAtMs: now,
-            });
-          }
-        }
-        continue;
-      }
-      if (typeof b.remainingPercent === "number" && Number.isFinite(b.remainingPercent)) {
-        const pct = Math.round(b.remainingPercent);
-        if (pct <= threshold) {
-          const level = pct <= 0 ? "empty" : "low";
-          const alertKey = `${bKey}:${level}`;
-          if (firstPass) {
-            state.lastQuotaAlertAt.set(alertKey, now);
-          } else if (now - (state.lastQuotaAlertAt.get(alertKey) || 0) >= 3_600_000) {
-            state.lastQuotaAlertAt.set(alertKey, now);
-            deliverMobileNotice({
-              kind: "model_issue",
-              severity: "urgent",
-              title: pct <= 0 ? `模型额度已耗尽 · ${providerName(q.provider)}` : `模型额度告急 · ${providerName(q.provider)}`,
-              body: `${bLabel}剩余 ${pct}%${b.resetAtText ? `（预计 ${b.resetAtText} 重置）` : ""}`,
-              provider: q.provider,
-              dedupeKey: `quota:${alertKey}:${Math.floor(now / 3_600_000)}`,
-              createdAtMs: now,
-            });
-          }
-        }
-      }
-    }
+// Only needed until the desktop can emit episode-based quota notices.
+function checkClientQuotaLowAlerts(quotas) {
+  for (const q of quotas) {
+    const warning = state.checkQuota(q, state.notifyPrefs.quotaLowThreshold ?? 10);
+    if (!warning) continue;
+    deliverMobileNotice({
+      kind: "model_issue",
+      severity: "urgent",
+      ...quotaWarningText(warning, providerName(q.provider), q.summaryText),
+      provider: q.provider,
+      dedupeKey: `quota:v2:local:${q.provider}:${Date.now()}:${Math.random()}`,
+    });
   }
 }
 
@@ -10158,10 +10150,10 @@ function bindEvents() {
     const btn = $("refreshQuotaBtn");
     btn.disabled = true;
     btn.textContent = "刷新中…";
-    await refreshQuotas({ force: true });
+    const message = await refreshQuotas({ force: true });
     btn.disabled = false;
     btn.textContent = "刷新最新额度";
-    showToast("额度已更新");
+    if (message) showToast(message);
   });
 
   const promptInput = $("promptInput");
@@ -10758,9 +10750,9 @@ function bindEvents() {
   });
   $("refreshAllBtn")?.addEventListener("click", async () => {
     closeConnSheet();
-    await Promise.all([refreshThreads(), refreshQuotas({ force: true })]);
+    const [, message] = await Promise.all([refreshThreads(), refreshQuotas({ force: true })]);
     if (state.activeThreadId) await loadActiveThread(state.activeThreadId);
-    showToast("已同步最新状态");
+    showToast(message === "额度已更新" ? "已同步最新状态" : (message || "会话已同步"));
   });
 
   document.addEventListener("visibilitychange", () => {
