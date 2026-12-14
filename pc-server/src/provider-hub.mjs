@@ -34,7 +34,7 @@ import { CliMaintenanceManager } from "./providers/cli-maintenance.mjs";
 import { QoderProvider } from "./providers/qoder-provider.mjs";
 import { ZCodeProvider } from "./providers/zcode-provider.mjs";
 import { isTurboPermissionMode, normalizePermissionMode } from "./permissions.mjs";
-import { isSubpathOrEqual, isUserHomePath, resolveUserHome } from "./platform.mjs";
+import { isSubpathOrEqual, isUserHomePath, normalizeWorkspacePath, resolveUserHome } from "./platform.mjs";
 import { readClaudeDesktopSessionsMeta } from "./providers/profile-discovery.mjs";
 import {
   classifyProfileError,
@@ -684,6 +684,7 @@ function collectTraceMediaCandidates(item, { cwd = "" } = {}) {
   if (!item || typeof item !== "object") return [];
   const type = String(item.type || "");
   if (type === "userMessage" || type === "agentMessage" || type === "processSummary") return [];
+  const baseCwd = normalizeWorkspacePath(cwd);
 
   const candidates = [];
   const seen = new Set();
@@ -695,7 +696,7 @@ function collectTraceMediaCandidates(item, { cwd = "" } = {}) {
     if (!cleanPath) return;
     const kind = classifyTraceMediaKind(cleanPath);
     if (!kind) return;
-    const abs = isAbsolute(cleanPath) ? resolve(cleanPath) : (cwd ? resolve(cwd, cleanPath) : "");
+    const abs = isAbsolute(cleanPath) ? resolve(cleanPath) : (baseCwd ? resolve(baseCwd, cleanPath) : "");
     if (!abs) return;
     if (isLikelyNoiseTraceMedia(abs, { explicit })) return;
     if (isBlockedPreviewFile(abs, { allowCodexGenerated: true })) return;
@@ -831,7 +832,7 @@ export async function annotateThreadTraceMedia(thread, { cwd = "" } = {}) {
   if (!thread || typeof thread !== "object" || !Array.isArray(thread.turns) || !thread.turns.length) {
     return thread;
   }
-  const effectiveCwd = String(cwd || thread.cwd || "").trim();
+  const effectiveCwd = normalizeWorkspacePath(cwd || thread.cwd || "");
   const statCache = new Map();
   const checkFileExists = async (absPath) => {
     const key = absPath.replace(/\\/g, "/").toLowerCase();
@@ -845,7 +846,7 @@ export async function annotateThreadTraceMedia(thread, { cwd = "" } = {}) {
 
   let turnsChanged = false;
   const nextTurns = [...thread.turns];
-  const startTurnIdx = Math.max(0, nextTurns.length - 20);
+  const startTurnIdx = Math.max(0, nextTurns.length - 30);
   for (let tIdx = startTurnIdx; tIdx < nextTurns.length; tIdx += 1) {
     const turn = nextTurns[tIdx];
     if (!turn || !Array.isArray(turn.items) || !turn.items.length) continue;
@@ -1460,6 +1461,7 @@ export class ProviderHub {
   #staticRealDirs = null;
   #explicitPathsCache = new Map();
   #explicitPathsInFlight = new Map();
+  #explicitPathsHistoryInFlight = new Map();
   #threadTitleCache = new Map();
   #threadCwdCache = new Map();
   #lastTurnUserText = new Map();
@@ -3473,13 +3475,14 @@ export class ProviderHub {
   #extractExplicitPathsFromTurns(turns = [], cwd = "") {
     const resolvedSet = new Set();
     const normSet = new Set();
+    const baseCwd = normalizeWorkspacePath(cwd);
     const normKey = (p) => (process.platform === "win32" ? String(p || "").replace(/\\/g, "/").toLowerCase() : String(p || ""));
     const addCandidateRef = (raw) => {
       const str = String(raw || "").trim();
       if (!str) return;
       const { cleanPath } = splitFilePathAndAnchor(str);
       if (!cleanPath || cleanPath.includes("\0")) return;
-      const abs = isAbsolute(cleanPath) ? resolve(cleanPath) : (cwd ? resolve(cwd, cleanPath) : "");
+      const abs = isAbsolute(cleanPath) ? resolve(cleanPath) : (baseCwd ? resolve(baseCwd, cleanPath) : "");
       if (abs) {
         resolvedSet.add(abs);
         normSet.add(normKey(abs));
@@ -3497,6 +3500,7 @@ export class ProviderHub {
         if (item.type === "userMessage" && Array.isArray(item.content)) {
           for (const part of item.content) {
             if (part?.path) addCandidateRef(part.path);
+            if (part?.uri) addCandidateRef(part.uri);
             if (part?.type === "text" && part.text) {
               for (const ref of extractFileRefsFromMarkdownText(part.text)) addCandidateRef(ref);
             }
@@ -3508,6 +3512,11 @@ export class ProviderHub {
         } else if (item.type === "imageView" || item.type === "ImageView") {
           if (item.path || item.file_path || item.filePath) addCandidateRef(item.path || item.file_path || item.filePath);
         } else if (item.type === "reasoning") {
+          if (Array.isArray(item.content)) {
+            for (const part of item.content) {
+              if (part && typeof part === "object" && part.path) addCandidateRef(part.path);
+            }
+          }
           const texts = [
             ...(Array.isArray(item.summary) ? item.summary : (typeof item.summary === "string" ? [item.summary] : [])),
             ...(Array.isArray(item.content) ? item.content.map((p) => (typeof p === "string" ? p : (p?.text || ""))) : (typeof item.content === "string" ? [item.content] : [])),
@@ -3519,15 +3528,18 @@ export class ProviderHub {
         } else if (item.type === "commandExecution") {
           for (const ref of extractFileRefsFromMarkdownText(item.aggregatedOutput || item.output || "")) addCandidateRef(ref);
           for (const ref of extractFileRefsFromMarkdownText(item.command || "")) addCandidateRef(ref);
-        } else if (item.type === "fileChange" && item.changes) {
+        } else if (item.type === "fileChange" || item.type === "patch") {
+          if (item.path) addCandidateRef(item.path);
+          if (item.filePath) addCandidateRef(item.filePath);
           if (Array.isArray(item.changes)) {
             for (const ch of item.changes) {
               if (ch?.path) addCandidateRef(ch.path);
+              if (ch?.filePath) addCandidateRef(ch.filePath);
             }
-          } else if (typeof item.changes === "object") {
+          } else if (item.changes && typeof item.changes === "object") {
             for (const key of Object.keys(item.changes)) addCandidateRef(key);
           }
-        } else if (item.type === "mcpToolCall") {
+        } else if (item.type === "mcpToolCall" || item.type === "toolCall" || item.type === "toolUse") {
           if (item.arguments && typeof item.arguments === "object") {
             const a = item.arguments;
             for (const k of ["Path", "path", "TargetFile", "AbsolutePath", "File", "file_path", "outputPath", "output_path", "savePath", "savedPath"]) {
@@ -3537,10 +3549,15 @@ export class ProviderHub {
           if (Array.isArray(item.result?.content)) {
             for (const part of item.result.content) {
               if (part?.path) addCandidateRef(part.path);
+              if (part?.uri) addCandidateRef(part.uri);
               if (part?.type === "text" && part.text) {
                 for (const ref of extractFileRefsFromMarkdownText(part.text)) addCandidateRef(ref);
               }
             }
+          } else if (typeof item.result === "string") {
+            for (const ref of extractFileRefsFromMarkdownText(item.result)) addCandidateRef(ref);
+          } else if (typeof item.result?.output === "string") {
+            for (const ref of extractFileRefsFromMarkdownText(item.result.output)) addCandidateRef(ref);
           }
         }
       }
@@ -3548,43 +3565,124 @@ export class ProviderHub {
     return { set: resolvedSet, normSet };
   }
 
-  #cacheExplicitPaths(compositeId, { set, normSet }, { merge = false } = {}) {
-    if (!compositeId) return;
+  #cacheExplicitPaths(
+    compositeId,
+    { set, normSet },
+    {
+      merge = true,
+      isLatestPage = false,
+      pageCursor = null,
+      nextCursor = undefined,
+      fromHistoryBackfill = false,
+    } = {},
+  ) {
+    if (!compositeId) return null;
+    const MAX_EXPLICIT_PATHS_PER_THREAD = 8000;
+    const now = Date.now();
     const prev = this.#explicitPathsCache.get(compositeId);
     let finalSet = set;
     let finalNorm = normSet;
     if (merge && prev) {
       finalSet = new Set(prev.set);
       finalNorm = new Set(prev.normSet);
-      for (const p of set) finalSet.add(p);
-      for (const k of normSet) finalNorm.add(k);
+      for (const p of set) {
+        if (finalSet.has(p)) finalSet.delete(p);
+        finalSet.add(p);
+        while (finalSet.size > MAX_EXPLICIT_PATHS_PER_THREAD) {
+          const oldest = finalSet.values().next().value;
+          if (oldest === undefined) break;
+          finalSet.delete(oldest);
+        }
+      }
+      for (const k of normSet) {
+        if (finalNorm.has(k)) finalNorm.delete(k);
+        finalNorm.add(k);
+        while (finalNorm.size > MAX_EXPLICIT_PATHS_PER_THREAD) {
+          const oldest = finalNorm.values().next().value;
+          if (oldest === undefined) break;
+          finalNorm.delete(oldest);
+        }
+      }
     }
+
+    const cleanNextCursor = nextCursor === undefined ? undefined : (nextCursor ? String(nextCursor) : null);
+    let latestSyncedAt = prev?.latestSyncedAt || 0;
+    let latestNextCursor = prev?.latestNextCursor ?? null;
+    let historyCursor = prev?.historyCursor ?? null;
+    let historyCursorReady = Boolean(prev?.historyCursorReady);
+    let historyExhausted = Boolean(prev?.historyExhausted);
+    let historyExhaustedAt = prev?.historyExhaustedAt || 0;
+    let historyScannedPages = prev?.historyScannedPages || 0;
+
+    if (isLatestPage) {
+      latestSyncedAt = now;
+      if (cleanNextCursor !== undefined) {
+        const prevLatestNext = latestNextCursor;
+        latestNextCursor = cleanNextCursor;
+        if (!historyCursorReady) {
+          historyCursor = cleanNextCursor;
+          historyCursorReady = true;
+          historyExhausted = !cleanNextCursor;
+          historyExhaustedAt = historyExhausted ? now : 0;
+        } else if (cleanNextCursor && cleanNextCursor !== prevLatestNext && historyExhausted) {
+          // Newer turns shifted pagination boundaries; allow bounded backfill to inspect new boundary pages.
+          historyCursor = cleanNextCursor;
+          historyExhausted = false;
+          historyExhaustedAt = 0;
+          historyScannedPages = Math.min(historyScannedPages, 12);
+        }
+      }
+    } else if (pageCursor && cleanNextCursor !== undefined) {
+      if (!historyCursorReady || pageCursor === historyCursor) {
+        historyCursor = cleanNextCursor;
+        historyCursorReady = true;
+        historyExhausted = !cleanNextCursor;
+        historyExhaustedAt = historyExhausted ? now : 0;
+      }
+      if (fromHistoryBackfill) {
+        historyScannedPages += 1;
+      }
+    }
+
     if (this.#explicitPathsCache.has(compositeId)) {
       this.#explicitPathsCache.delete(compositeId);
     } else if (this.#explicitPathsCache.size >= 64) {
       const oldest = this.#explicitPathsCache.keys().next().value;
       if (oldest !== undefined) this.#explicitPathsCache.delete(oldest);
     }
-    this.#explicitPathsCache.set(compositeId, {
+    const nextEntry = {
       set: finalSet,
       normSet: finalNorm,
-      cachedAt: Date.now(),
-    });
+      cachedAt: now,
+      latestSyncedAt,
+      latestNextCursor,
+      historyCursor,
+      historyCursorReady,
+      historyExhausted,
+      historyExhaustedAt,
+      historyScannedPages,
+    };
+    this.#explicitPathsCache.set(compositeId, nextEntry);
+    return nextEntry;
   }
 
   async #listExplicitThreadFilePaths(compositeId, threadCwd = "", readResult = null, { forceRefresh = false } = {}) {
-    if (!forceRefresh && !readResult) {
-      const cached = this.#explicitPathsCache.get(compositeId);
-      if (cached && (Date.now() - cached.cachedAt) < 10_000) {
-        return cached;
-      }
-    }
     if (readResult) {
       const turns = Array.isArray(readResult?.thread?.turns) ? readResult.thread.turns : [];
       const cwd = threadCwd || readResult?.thread?.cwd || "";
       const extracted = this.#extractExplicitPathsFromTurns(turns, cwd);
-      this.#cacheExplicitPaths(compositeId, extracted, { merge: true });
-      return this.#explicitPathsCache.get(compositeId) || extracted;
+      return this.#cacheExplicitPaths(compositeId, extracted, {
+        merge: true,
+        isLatestPage: true,
+        nextCursor: readResult?.nextCursor ?? null,
+      }) || extracted;
+    }
+    const cached = this.#explicitPathsCache.get(compositeId);
+    if (!forceRefresh && cached) {
+      return cached;
+    }
+    if (forceRefresh && cached && cached.latestSyncedAt && (Date.now() - cached.latestSyncedAt) < 3_000) {
+      return cached;
     }
     const existing = this.#explicitPathsInFlight.get(compositeId);
     if (existing) return existing;
@@ -3593,14 +3691,60 @@ export class ProviderHub {
       const turns = Array.isArray(result?.thread?.turns) ? result.thread.turns : [];
       const cwd = threadCwd || result?.thread?.cwd || "";
       const extracted = this.#extractExplicitPathsFromTurns(turns, cwd);
-      this.#cacheExplicitPaths(compositeId, extracted, { merge: false });
-      return this.#explicitPathsCache.get(compositeId) || extracted;
+      return this.#cacheExplicitPaths(compositeId, extracted, {
+        merge: true,
+        isLatestPage: true,
+        nextCursor: result?.nextCursor ?? null,
+      }) || extracted;
     })().finally(() => {
       if (this.#explicitPathsInFlight.get(compositeId) === job) {
         this.#explicitPathsInFlight.delete(compositeId);
       }
     });
     this.#explicitPathsInFlight.set(compositeId, job);
+    return job;
+  }
+
+  async #advanceExplicitThreadHistoryPage(compositeId, threadCwd = "") {
+    const existing = this.#explicitPathsHistoryInFlight.get(compositeId);
+    if (existing) return existing;
+    const job = (async () => {
+      const entry = this.#explicitPathsCache.get(compositeId);
+      const cursor = entry?.historyCursor || null;
+      if (!cursor) {
+        if (entry) {
+          entry.historyExhausted = true;
+          entry.historyExhaustedAt = Date.now();
+        }
+        return { entry: entry || null, advanced: false };
+      }
+      const res = await this.readThread(compositeId, {
+        cursor,
+        detail: "auto",
+        limit: 30,
+        passive: true,
+      }).catch(() => null);
+      if (!res) {
+        return { entry: this.#explicitPathsCache.get(compositeId) || entry, advanced: false };
+      }
+      const turns = Array.isArray(res?.thread?.turns) ? res.thread.turns : [];
+      const cwd = threadCwd || res?.thread?.cwd || "";
+      const extracted = this.#extractExplicitPathsFromTurns(turns, cwd);
+      const nextCursor = res?.nextCursor && res.nextCursor !== cursor ? res.nextCursor : null;
+      const updated = this.#cacheExplicitPaths(compositeId, extracted, {
+        merge: true,
+        isLatestPage: false,
+        pageCursor: cursor,
+        nextCursor,
+        fromHistoryBackfill: true,
+      });
+      return { entry: updated || this.#explicitPathsCache.get(compositeId) || entry, advanced: true };
+    })().finally(() => {
+      if (this.#explicitPathsHistoryInFlight.get(compositeId) === job) {
+        this.#explicitPathsHistoryInFlight.delete(compositeId);
+      }
+    });
+    this.#explicitPathsHistoryInFlight.set(compositeId, job);
     return job;
   }
 
@@ -3696,9 +3840,9 @@ export class ProviderHub {
       cachedCtx = this.#threadCwdCache.get(cleanId) || (readResult?.thread?.cwd ? { cwd: readResult.thread.cwd } : null);
     }
 
-    const homeDir = resolveUserHome();
+    const homeDir = resolveUserHome(this.#env);
     const isAbsInput = isAbsolute(decodedInput);
-    const threadCwd = String(cachedCtx?.cwd || "").trim();
+    const threadCwd = normalizeWorkspacePath(cachedCtx?.cwd || "");
     const cwdAllowedBase = Boolean(threadCwd && threadCwd !== "/" && !isUserHomePath(threadCwd, homeDir));
 
     let targetPath = isAbsInput
@@ -3794,13 +3938,32 @@ export class ProviderHub {
     };
     if (!inWorkspaceLogical && !inTempLogical && !inAgyBrainLogical && !inCodexGeneratedLogical && !inDshAttachmentsLogical && !inUploadsLogical && !inInlinePreviewLogical) {
       const targetKey = normExplicitKey(targetPath);
-      const cachedExplicit = !readResult ? this.#explicitPathsCache.get(cleanId) : null;
+      const hadCacheBefore = !readResult && this.#explicitPathsCache.has(cleanId);
       let explicitEntry = await this.#listExplicitThreadFilePaths(cleanId, threadCwd, readResult);
       let hit = await matchExplicitEntry(explicitEntry, targetKey);
-      if (!hit.matched && cachedExplicit && explicitEntry === cachedExplicit) {
-        // Cache missed a newly-referenced file: refresh once to ensure zero false 403s.
+      if (!hit.matched && (hadCacheBefore || !explicitEntry?.latestSyncedAt)) {
+        // Cache missed a newly-referenced file or only had older pages: refresh latest page once (merging, never wiping older pages).
         explicitEntry = await this.#listExplicitThreadFilePaths(cleanId, threadCwd, null, { forceRefresh: true });
         hit = await matchExplicitEntry(explicitEntry, targetKey);
+      }
+      if (!hit.matched) {
+        // Cold-start / cached-snapshot fallback for paginated history (e.g. large rollouts where older turns live on page 1+):
+        // boundedly backfill older pages, stopping the moment the target path is confirmed.
+        const MAX_BACKFILL_PAGES_PER_CALL = 6;
+        const MAX_BACKFILL_TOTAL_PAGES = 16;
+        const BACKFILL_BUDGET_MS = 2_500;
+        const backfillStartedAt = Date.now();
+        for (let step = 0; step < MAX_BACKFILL_PAGES_PER_CALL; step += 1) {
+          const cur = this.#explicitPathsCache.get(cleanId);
+          if (!cur?.historyCursor || cur.historyExhausted || (cur.historyScannedPages || 0) >= MAX_BACKFILL_TOTAL_PAGES) {
+            break;
+          }
+          if ((Date.now() - backfillStartedAt) >= BACKFILL_BUDGET_MS) break;
+          const { entry: nextEntry, advanced } = await this.#advanceExplicitThreadHistoryPage(cleanId, threadCwd);
+          if (nextEntry) explicitEntry = nextEntry;
+          hit = await matchExplicitEntry(explicitEntry, targetKey);
+          if (hit.matched || !advanced) break;
+        }
       }
       explicitlyAttached = hit.matched;
       explicitBaseDir = hit.baseDir;
@@ -3973,6 +4136,10 @@ export class ProviderHub {
         turns: prefixTurns,
       }, { fromReadThread: true });
       const thread = await this.#prepareThreadForRead(compositeId, enriched, { detail });
+      if (Array.isArray(thread?.turns) && thread.turns.length) {
+        const extracted = this.#extractExplicitPathsFromTurns(thread.turns, thread.cwd || "");
+        this.#cacheExplicitPaths(compositeId, extracted, { merge: true, isLatestPage: true, nextCursor: null });
+      }
       return {
         thread,
         hasMoreTurns: false,
@@ -4020,9 +4187,14 @@ export class ProviderHub {
       nativeQueuedCount: nativeQueuedTurns.length,
     }, { fromReadThread: true });
     const thread = await this.#prepareThreadForRead(compositeId, enriched, { detail });
-    if (!cursor && Array.isArray(thread?.turns) && thread.turns.length) {
+    if (Array.isArray(thread?.turns) && thread.turns.length) {
       const extracted = this.#extractExplicitPathsFromTurns(thread.turns, thread.cwd || "");
-      this.#cacheExplicitPaths(compositeId, extracted, { merge: thread.turns.length < 30 && Boolean(result.nextCursor) });
+      this.#cacheExplicitPaths(compositeId, extracted, {
+        merge: true,
+        isLatestPage: !cursor,
+        pageCursor: cursor || null,
+        nextCursor: result.nextCursor || null,
+      });
     }
     const controlQueued = this.#queue.list(compositeId);
     const queuedTurns = mergeQueuedTurnLists(nativeQueuedTurns, controlQueued);
@@ -4056,6 +4228,10 @@ export class ProviderHub {
       }
       const enriched = this.#enrichThread({ ...forkDraft, turns: [matched] }, { fromReadThread: true });
       const prepared = await this.#prepareThreadForRead(cleanId, enriched, { detail: "auto" });
+      if (Array.isArray(prepared?.turns) && prepared.turns.length) {
+        const extracted = this.#extractExplicitPathsFromTurns(prepared.turns, prepared.cwd || "");
+        this.#cacheExplicitPaths(cleanId, extracted, { merge: true });
+      }
       return {
         ok: true,
         threadId: cleanId,
@@ -4122,6 +4298,10 @@ export class ProviderHub {
       turns: [matchedTurn],
     }, { fromReadThread: true });
     const prepared = await this.#prepareThreadForRead(cleanId, enriched, { detail: "auto" });
+    if (Array.isArray(prepared?.turns) && prepared.turns.length) {
+      const extracted = this.#extractExplicitPathsFromTurns(prepared.turns, prepared.cwd || "");
+      this.#cacheExplicitPaths(cleanId, extracted, { merge: true });
+    }
     return {
       ok: true,
       threadId: cleanId,

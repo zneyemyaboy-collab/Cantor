@@ -97,14 +97,22 @@ export function resolvePlatformAppsDir(options = {}) {
   return p.resolve(resolvePlatformDataDir(options), "apps");
 }
 
+function stripWindowsExtendedPrefix(rawPath = "") {
+  return String(rawPath || "")
+    .replace(/^\\\\\?\\UNC\\/i, "\\\\")
+    .replace(/^\\\\\?\\([A-Za-z]:)/, "$1");
+}
+
 /**
  * Verify targetPath is equal to or strictly nested inside rootDir.
  */
 export function isSubpathOrEqual(rootDir, targetPath, platform = process.platform) {
   const norm = normalizePlatform(platform);
   const p = pathModuleForPlatform(norm);
-  let root = p.resolve(String(rootDir || ""));
-  let target = p.resolve(String(targetPath || ""));
+  const rawRoot = norm === "win32" ? stripWindowsExtendedPrefix(rootDir) : String(rootDir || "");
+  const rawTarget = norm === "win32" ? stripWindowsExtendedPrefix(targetPath) : String(targetPath || "");
+  let root = p.resolve(rawRoot);
+  let target = p.resolve(rawTarget);
   if (norm === "win32") {
     root = root.toLowerCase();
     target = target.toLowerCase();

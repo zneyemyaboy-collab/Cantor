@@ -84,6 +84,10 @@ test("isSubpathOrEqual prevents traversal and handles Windows case/drive isolati
   assert.equal(isSubpathOrEqual("C:\\srv\\public", "C:\\srv\\public", "win32"), true);
   assert.equal(isSubpathOrEqual("C:\\srv\\public", "C:\\srv\\public\\..\\secret.json", "win32"), false);
   assert.equal(isSubpathOrEqual("C:\\srv\\public", "D:\\srv\\public\\index.html", "win32"), false);
+  assert.equal(isSubpathOrEqual("\\\\?\\C:\\srv\\public", "C:\\srv\\public\\assets\\a.png", "win32"), true);
+  assert.equal(isSubpathOrEqual("C:\\srv\\public", "\\\\?\\C:\\srv\\public\\assets\\a.png", "win32"), true);
+  assert.equal(isSubpathOrEqual("\\\\?\\C:\\srv\\public", "C:\\srv\\public\\..\\secret.json", "win32"), false);
+  assert.equal(isSubpathOrEqual("\\\\?\\UNC\\filesrv\\share\\proj", "\\\\filesrv\\share\\proj\\a.png", "win32"), true);
 
   assert.equal(isSubpathOrEqual("/srv/public", "/srv/public/app.js", "linux"), true);
   assert.equal(isSubpathOrEqual("/srv/public", "/srv/public/..foo", "linux"), true);

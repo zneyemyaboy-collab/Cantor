@@ -230,3 +230,151 @@ test("恢复图片按同一 wrapper 配对，不借用助手图、其他附件�
   const recovered = await recoverCodexImagePreview({ ...args, targetPath: resolve(root, "b.png") });
   assert.deepEqual(await readFile(recovered.filePath), png);
 });
+
+test("主目录工作区会话翻看历史分页与冷启动直查旧图均放行 200，同时严格拦截未引用与敏感文件 403", async (t) => {
+  const root = await mkdtemp(resolve(os.tmpdir(), "ac-img-home-paged-"));
+  const homeDir = resolve(root, "home-user");
+  const dataDir = resolve(root, "data");
+  const docsDir = resolve(homeDir, "Documents", "render");
+  await Promise.all([
+    mkdir(docsDir, { recursive: true }),
+    mkdir(dataDir, { recursive: true }),
+  ]);
+  const latestImg = resolve(docsDir, "latest.png");
+  const oldImgA = resolve(docsDir, "older-a.png");
+  const oldImgB = resolve(docsDir, "older-b.png");
+  const unreferencedImg = resolve(homeDir, "private-unreferenced.png");
+  const envImg = resolve(homeDir, ".env.png");
+  await Promise.all([
+    writeFile(latestImg, png),
+    writeFile(oldImgA, png),
+    writeFile(oldImgB, png),
+    writeFile(unreferencedImg, png),
+    writeFile(envImg, png),
+  ]);
+
+  const readCalls = [];
+  const makeProvider = (rawId) => ({
+    id: "codex",
+    label: "Codex",
+    async listProfiles() {
+      return [{ id: "default", provider: "codex", label: "Codex", installed: true, online: true, home: root }];
+    },
+    async listThreads() {
+      return [{ id: rawId, cwd: homeDir, title: "Home Paged", updatedAt: Math.floor(Date.now() / 1000) }];
+    },
+    async resolveThreadContext() {
+      return { cwd: homeDir };
+    },
+    async readThread(_profileId, _id, { cursor = null } = {}) {
+      readCalls.push(cursor || "page0");
+      if (!cursor) {
+        return {
+          thread: {
+            id: rawId,
+            cwd: homeDir,
+            title: "Home Paged",
+            turns: [{
+              id: "turn-latest",
+              status: "completed",
+              items: [{
+                type: "commandExecution",
+                id: "cmd-latest",
+                command: "render latest",
+                aggregatedOutput: `Saved ${latestImg}`,
+              }],
+            }],
+          },
+          nextCursor: "tail:100",
+        };
+      }
+      if (cursor === "tail:100") {
+        return {
+          thread: {
+            id: rawId,
+            cwd: homeDir,
+            title: "Home Paged",
+            turns: [{
+              id: "turn-older",
+              status: "completed",
+              items: [{
+                type: "commandExecution",
+                id: "cmd-older",
+                command: "render older",
+                aggregatedOutput: `Saved ${oldImgA}\nSaved ${oldImgB}`,
+              }],
+            }],
+          },
+          nextCursor: null,
+        };
+      }
+      return { thread: { id: rawId, cwd: homeDir, turns: [] }, nextCursor: null };
+    },
+  });
+
+  // 场景 A：在线加载第 1 页后再轮询刷新第 0 页，旧页图片不得被抹除导致 403
+  const srvA = await createAgentControlServer({
+    port: 0,
+    dataDir: resolve(dataDir, "a"),
+    providers: [makeProvider("thr-home-a")],
+    disableRelay: true,
+    disableTunnel: true,
+    disableUpdateCheck: true,
+    env: { ...process.env, HOME: homeDir, USERPROFILE: homeDir, AGENT_CONTROL_DISABLE_AUTOMATIONS: "1" },
+  });
+  t.after(async () => {
+    await srvA.close();
+  });
+  await srvA.start();
+
+  const tidA = "codex:default:thr-home-a";
+  const p0 = await fetch(`${srvA.url}/api/thread?id=${encodeURIComponent(tidA)}&compact=1&limit=30&trace=lazy`).then((r) => r.json());
+  assert.equal(p0.nextCursor, "tail:100");
+  const p1 = await fetch(`${srvA.url}/api/thread?id=${encodeURIComponent(tidA)}&compact=1&limit=30&trace=lazy&cursor=${encodeURIComponent(p0.nextCursor)}`).then((r) => r.json());
+  assert.equal(p1.thread.turns[0].id, "turn-older");
+  // 模拟后台轮询再次刷新最新页（!cursor），不应覆盖清除刚刚加载的 page1 白名单
+  await fetch(`${srvA.url}/api/thread?id=${encodeURIComponent(tidA)}&compact=1&limit=30&trace=lazy`);
+
+  const imgOldARes = await fetch(`${srvA.url}/api/thread/image?threadId=${encodeURIComponent(tidA)}&path=${encodeURIComponent(oldImgA)}`);
+  assert.equal(imgOldARes.status, 200);
+  const imgLatestRes = await fetch(`${srvA.url}/api/thread/image?threadId=${encodeURIComponent(tidA)}&path=${encodeURIComponent(latestImg)}`);
+  assert.equal(imgLatestRes.status, 200);
+  const unrefRes = await fetch(`${srvA.url}/api/thread/image?threadId=${encodeURIComponent(tidA)}&path=${encodeURIComponent(unreferencedImg)}`);
+  assert.equal(unrefRes.status, 403);
+  const envRes = await fetch(`${srvA.url}/api/thread/image?threadId=${encodeURIComponent(tidA)}&path=${encodeURIComponent(envImg)}`);
+  assert.equal(envRes.status, 403);
+
+  // 场景 B：冷启动（服务重启/手机本地快照直接渲染旧页）并发直查 page1 多张图片
+  readCalls.length = 0;
+  const srvB = await createAgentControlServer({
+    port: 0,
+    dataDir: resolve(dataDir, "b"),
+    providers: [makeProvider("thr-home-b")],
+    disableRelay: true,
+    disableTunnel: true,
+    disableUpdateCheck: true,
+    env: { ...process.env, HOME: homeDir, USERPROFILE: homeDir, AGENT_CONTROL_DISABLE_AUTOMATIONS: "1" },
+  });
+  t.after(async () => {
+    await srvB.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await srvB.start();
+
+  const tidB = "codex:default:thr-home-b";
+  const [coldA, coldB] = await Promise.all([
+    fetch(`${srvB.url}/api/thread/image?threadId=${encodeURIComponent(tidB)}&path=${encodeURIComponent(oldImgA)}`),
+    fetch(`${srvB.url}/api/thread/image?threadId=${encodeURIComponent(tidB)}&path=${encodeURIComponent(oldImgB)}`),
+  ]);
+  assert.equal(coldA.status, 200);
+  assert.equal(coldB.status, 200);
+  assert.equal(readCalls.filter((c) => c === "tail:100").length, 1, "并发请求同一历史页应单飞合并，只读一次");
+
+  // 确认未引用文件仍被严格拦截且不会反复回溯已耗尽的历史页
+  const callsBeforeUnref = readCalls.length;
+  const coldUnref1 = await fetch(`${srvB.url}/api/thread/image?threadId=${encodeURIComponent(tidB)}&path=${encodeURIComponent(unreferencedImg)}`);
+  assert.equal(coldUnref1.status, 403);
+  const coldUnref2 = await fetch(`${srvB.url}/api/thread/image?threadId=${encodeURIComponent(tidB)}&path=${encodeURIComponent(unreferencedImg)}`);
+  assert.equal(coldUnref2.status, 403);
+  assert.equal(readCalls.length, callsBeforeUnref, "历史页已回溯耗尽且最新页仍在短冷却内时不应重复扫盘");
+});
