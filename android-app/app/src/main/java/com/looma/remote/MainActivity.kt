@@ -128,6 +128,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var welcomeOverlay: LinearLayout
     private lateinit var offlineOverlay: LinearLayout
     private lateinit var offlineMsgView: TextView
+    private var fullScreenCustomView: View? = null
+    private var fullScreenCustomCallback: WebChromeClient.CustomViewCallback? = null
     private lateinit var offlineAltBtn: Button
     private lateinit var splashOverlay: FrameLayout
     private lateinit var splashTextureView: TextureView
@@ -277,6 +279,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        exitFullScreenCustomView()
         lineProbeExecutor.shutdownNow()
         shareExecutor.shutdownNow()
         mainHandler.removeCallbacksAndMessages(null)
@@ -528,6 +531,31 @@ class MainActivity : AppCompatActivity() {
         }
 
         wv.webChromeClient = object : WebChromeClient() {
+            override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                if (view == null) {
+                    callback?.onCustomViewHidden()
+                    return
+                }
+                if (fullScreenCustomView != null) {
+                    callback?.onCustomViewHidden()
+                    return
+                }
+                fullScreenCustomView = view
+                fullScreenCustomCallback = callback
+                view.setBackgroundColor(Color.BLACK)
+                rootStack.addView(
+                    view,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+            }
+
+            override fun onHideCustomView() {
+                exitFullScreenCustomView()
+            }
+
             override fun onReceivedTitle(view: WebView?, title: String?) {
                 super.onReceivedTitle(view, title)
                 val clean = title?.trim().orEmpty()
@@ -1501,9 +1529,24 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun exitFullScreenCustomView() {
+        val view = fullScreenCustomView
+        val cb = fullScreenCustomCallback
+        fullScreenCustomView = null
+        fullScreenCustomCallback = null
+        if (view != null && ::rootStack.isInitialized) {
+            runCatching { rootStack.removeView(view) }
+        }
+        runCatching { cb?.onCustomViewHidden() }
+    }
+
     private fun setupBackNavigation() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (fullScreenCustomView != null) {
+                    exitFullScreenCustomView()
+                    return
+                }
                 if (activeProfile != null && webView.canGoBack()) {
                     webView.goBack()
                     return

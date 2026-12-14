@@ -6,8 +6,12 @@ from urllib.parse import urlsplit, unquote
 import argparse
 import json
 import mimetypes
+import sys
 import time
 from playwright.sync_api import sync_playwright
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 assets = Path(__file__).resolve().parents[1] / "public"
 parser = argparse.ArgumentParser()
@@ -83,6 +87,17 @@ window.fetch=async (path, opt={})=>{
     return ok({threadId:q.get("id"),turnId:q.get("turnId"),key,offset,count,
       items:Array.from({length:Math.min(32,count-offset)},(_,i)=>({id:"job-"+(offset+i),type:"commandExecution",status:"completed",
           command:"echo check-"+(offset+i),aggregatedOutput:"sample-"+(offset+i)}))});
+  }
+  if(route==="/api/thread/file") {
+    const p = url.searchParams.get("path") || "";
+    const isVid = /\.(mp4|mov|webm)$/i.test(p);
+    return ok({
+      kind: isVid ? "video" : "text",
+      name: p.split(/[\\/]/).pop() || "clip.mp4",
+      size: 23946480,
+      mtimeMs: Date.now(),
+      content: isVid ? "" : "mock file",
+    });
   }
   if(route==="/api/thread/activity") return ok({live:f.running,changed:false,queuedTurns:[]});
   if(route==="/api/models") return ok({data:[{id:"model-"+req.modelProfile,displayName:"GPT 模拟 "+req.modelProfile}]});
@@ -261,6 +276,197 @@ def check_portrait_reply(page, provider, width):
     page.locator("#lightboxCloseBtn").click()
     print(json.dumps(dict(provider=provider,portrait=metrics,width=width)),flush=True)
 
+def check_portrait_strip(page, provider, width):
+    # Portrait batches (>=4 images, e.g. A4 textbook pages or phone screenshots)
+    # should render as a single N-column horizontal strip with horizontal swipe.
+    ev, wait = page.evaluate, page.wait_for_function
+    def swipe(loc, left=True, vertical=False):
+        b = loc.bounding_box()
+        session = page.context.new_cdp_session(page)
+        try:
+            for i in range(12):
+                t = .84 - .68 * i / 11 if left else .16 + .68 * i / 11
+                point = dict(x=b["x"] + b["width"] * (.38 if vertical else t), y=b["y"] + b["height"] * (t if vertical else .42))
+                session.send("Input.dispatchTouchEvent", dict(type="touchMove" if i else "touchStart", touchPoints=[point]))
+                page.wait_for_timeout(18)
+            session.send("Input.dispatchTouchEvent", dict(type="touchEnd", touchPoints=[]))
+            page.wait_for_timeout(420)
+        finally:
+            session.detach()
+
+    ev("""() => {
+        const t = fixture.threads[0];
+        t.name = "教材逐页视觉复核";
+        t.live = true; fixture.running = true;
+        const msg = (id, text) => ({ type: "agentMessage", id, phase: "commentary", text });
+        const docs = (id, n, kind) => ({
+            id, type: "commandExecution", command: "echo render", status: "completed",
+            media: Array.from({ length: n }, (_, i) => ({ kind: "image", path: "C:/workspace/" + id + "-" + (i + 1) + "-" + kind + ".png" }))
+        });
+        const a4Item = docs("a4", 5, "a4");
+        t.turns = [{
+            id: "strip", status: "inProgress", items: [
+                msg("intro", "改页面逐页视觉复核。"),
+                a4Item,
+                msg("four", "四张竖排页对照。"),
+                docs("fourdoc", 4, "a4"),
+                msg("phones", "五张手机竖屏预览。"),
+                docs("phone", 5, "phone")
+            ]
+        }];
+        fixture.growStrip = n => {
+            a4Item.media = Array.from({ length: n }, (_, i) => ({ kind: "image", path: "C:/workspace/a4-" + (i + 1) + "-a4.png" }));
+            const payload = t.provider === "antigravity"
+                ? { type: "acp_tool_update", update: { title: "generate_image", status: "completed" } }
+                : { type: "codex_notification", method: "item/completed", params: { threadId: t.id, turnId: "strip", item: a4Item } };
+            fixture.source.fire("provider_event", { threadId: t.id, provider: t.provider, ...payload });
+        };
+    }""")
+    page.locator(f'[data-open-thread="{provider}:a:sample"]').first.click()
+    wait("""() => {
+        const galleries = [...document.querySelectorAll("#chatStream .gallery.is-strip")];
+        if (galleries.length !== 3) return false;
+        const imgs = [...galleries[0].querySelectorAll("img")];
+        return imgs.length === 5 && imgs.every(i => i.naturalWidth > 0 && i.dataset.sized === "1");
+    }""")
+    page.wait_for_timeout(160)
+    ev("document.querySelector('#chatScroll').scrollTop = 0")
+    if args.screens:
+        page.screenshot(path=str(args.screens / f"Cantor_竖图单行横滑_{provider}_{width}_v1.png"))
+
+    def measure_strip(idx):
+        return ev("""idx => {
+            const g = document.querySelectorAll("#chatStream .gallery.is-strip")[idx];
+            const rail = g.querySelector(".gallery-rail");
+            const rBox = rail.getBoundingClientRect();
+            const cards = [...rail.querySelectorAll(".media-card")];
+            const boxes = cards.map(c => {
+                const img = c.querySelector("img"), b = img.getBoundingClientRect();
+                return {
+                    l: b.left, r: b.right, t: b.top, b: b.bottom, w: b.width, h: b.height,
+                    aspectErr: Math.abs(b.width - b.height * img.naturalWidth / img.naturalHeight),
+                    cardDiff: Math.max(Math.abs(c.clientWidth - img.clientWidth), Math.abs(c.clientHeight - img.clientHeight)),
+                };
+            });
+            const gaps = boxes.slice(1).map((b, i) => Math.abs(b.l - boxes[i].r - 6));
+            const range = g.querySelector(".gallery-range")?.textContent || "";
+            const toolsHidden = Boolean(g.querySelector(".gallery-tools")?.hidden);
+            return {
+                count: boxes.length,
+                sameRow: Math.max(...boxes.map(b => Math.abs(b.t - boxes[0].t))),
+                sameHeight: Math.max(...boxes.map(b => Math.abs(b.h - boxes[0].h))),
+                maxAspectErr: Math.max(...boxes.map(b => b.aspectErr)),
+                maxCardDiff: Math.max(...boxes.map(b => b.cardDiff)),
+                maxGapErr: Math.max(0, ...gaps),
+                firstLeft: Math.abs(boxes[0].l - rBox.left),
+                overflows: rail.scrollWidth > rail.clientWidth + 20,
+                peekingIdx: boxes.findIndex(b => b.l < rBox.right - 16 && b.r > rBox.right + 12),
+                cardWidth: boxes[0].w,
+                cardHeight: boxes[0].h,
+                range,
+                toolsHidden,
+                bodyOverflow: document.body.scrollWidth - innerWidth,
+            };
+        }""", idx)
+
+    m5 = measure_strip(0)
+    print("portrait strip 5xA4", provider, width, m5, flush=True)
+    assert m5["count"] == 5 and m5["sameRow"] < 1 and m5["sameHeight"] < 1, m5
+    assert m5["maxAspectErr"] < 1.2 and m5["maxCardDiff"] <= 1 and m5["maxGapErr"] < 1, m5
+    assert m5["firstLeft"] < 1 and m5["overflows"] and m5["peekingIdx"] == 2, m5
+    assert m5["range"] == "1–3 / 5" and not m5["toolsHidden"] and m5["bodyOverflow"] <= 1, m5
+
+    # 4 A4 pages also form a single scrollable row with tools visible.
+    m4 = measure_strip(1)
+    assert m4["count"] == 4 and m4["sameRow"] < 1 and m4["overflows"] and not m4["toolsHidden"], m4
+
+    # 5 ultra-tall phone screenshots show 3 full tiles + peek of #4.
+    wait("""() => [...document.querySelectorAll("#chatStream .gallery.is-strip")[2].querySelectorAll("img")]
+        .every(i => i.naturalWidth > 0 && i.dataset.sized === "1")""")
+    m_phone = measure_strip(2)
+    print("portrait strip 5xPhone", provider, width, m_phone, flush=True)
+    assert m_phone["count"] == 5 and m_phone["sameRow"] < 1 and m_phone["peekingIdx"] == 3 and m_phone["range"] == "1–4 / 5", m_phone
+
+    # Swipe horizontally on the 5-A4 strip and verify range advances to 5 / 5 end.
+    g0 = page.locator("#chatStream .gallery.is-strip").first
+    rail0 = g0.locator(".gallery-rail")
+    swipe(rail0, left=True)
+    swipe(rail0, left=True)
+    wait('document.querySelector("#chatStream .gallery.is-strip .gallery-range")?.textContent?.endsWith("5 / 5")')
+    assert ev('document.querySelector("#chatStream .gallery.is-strip .gallery-rail").scrollLeft > 150')
+    if args.screens:
+        page.screenshot(path=str(args.screens / f"Cantor_竖图单行横滑末屏_{provider}_{width}_v1.png"))
+
+    # Tapping first dot smoothly returns to the start.
+    g0.locator('[data-gallery-page="0"]').click()
+    wait('document.querySelector("#chatStream .gallery.is-strip .gallery-rail").scrollLeft < 4')
+    wait('document.querySelector("#chatStream .gallery.is-strip .gallery-range")?.textContent === "1–3 / 5"')
+
+    # Live growth 5 -> 7 while scrolled midway preserves scrollLeft and highlights 有新图.
+    ev('const r = document.querySelector("#chatStream .gallery.is-strip .gallery-rail"); r.scrollLeft = 140; r.dispatchEvent(new Event("scroll"));')
+    page.wait_for_timeout(120)
+    snapped_left = ev('document.querySelector("#chatStream .gallery.is-strip .gallery-rail").scrollLeft')
+    assert snapped_left > 100, snapped_left
+    ev("fixture.growStrip(7)")
+    wait('document.querySelector("#chatStream .gallery.is-strip").querySelectorAll(".media-card").length === 7')
+    page.wait_for_timeout(120)
+    after_left = ev('document.querySelector("#chatStream .gallery.is-strip .gallery-rail").scrollLeft')
+    assert abs(after_left - snapped_left) < 4, (snapped_left, after_left)
+    assert g0.locator("[data-gallery-new]").is_visible()
+    g0.locator("[data-gallery-new]").click()
+    wait('document.querySelector("#chatStream .gallery.is-strip .gallery-range")?.textContent?.endsWith("7 / 7")')
+    assert not g0.locator("[data-gallery-new]").is_visible()
+
+    # Lightbox & 全部 grid work seamlessly after strip flattening.
+    g0.locator(".media-img-btn").nth(4).click()
+    assert page.locator("#lightboxCounter").inner_text() == "5 / 7"
+    page.locator("#lightboxCloseBtn").click()
+    g0.locator("[data-gallery-all]").click()
+    assert page.locator("#lightboxGrid button").count() == 7
+    page.locator("#lightboxCloseBtn").click()
+
+    # Responsive viewport resize preserves single-row geometry with zero overflow.
+    page.set_viewport_size({"width": 320, "height": 740})
+    page.wait_for_timeout(120)
+    m_small = measure_strip(0)
+    assert m_small["sameRow"] < 1 and m_small["sameHeight"] < 1 and m_small["maxAspectErr"] < 1.2 and m_small["bodyOverflow"] <= 1, m_small
+    page.set_viewport_size({"width": width, "height": 855})
+    page.wait_for_timeout(100)
+
+    # Vertical touch swipe over strip scrolls the chat container naturally.
+    ev('document.querySelector("#chatScroll").scrollTop = 0')
+    before = ev('document.querySelector("#chatScroll").scrollTop')
+    swipe(rail0, vertical=True)
+    assert ev('document.querySelector("#chatScroll").scrollTop') > before + 30
+
+    # Video modal Back navigation + exiting a video chat to Home must release video elements
+    # and keep the home thread list immediately interactive.
+    ev("""() => {
+        const t = fixture.threads[0];
+        t.live = false; fixture.running = false;
+        t.turns[0].status = "completed";
+        t.turns[0].items.push({
+            id: "vid-msg", type: "agentMessage", phase: "final_answer",
+            text: "已生成 [观看有声样片](file:///C:/workspace/sample-clip.mp4) 可直接预览。"
+        });
+    }""")
+    page.locator("#backBtn").click()
+    page.locator("#homeView").wait_for(state="visible")
+    page.locator(f'[data-open-thread="{provider}:a:sample"]').first.click()
+    wait('document.querySelector("#chatStream .media-video") !== null && document.querySelector("[data-file-preview-path]") !== null')
+    page.locator("[data-file-preview-path]").first.click()
+    wait('!document.querySelector("#filePreviewModal").hidden && document.querySelector("#filePreviewBody video") !== null')
+    page.go_back()
+    wait('document.querySelector("#filePreviewModal").hidden && !document.querySelector("#chatView").hidden')
+    assert ev('document.querySelectorAll("#filePreviewBody video").length === 0')
+    page.go_back()
+    page.locator("#homeView").wait_for(state="visible")
+    assert ev('document.querySelectorAll("#chatStream video").length === 0 && document.querySelector("#chatView").hidden')
+    # Home list must respond immediately after exiting a video chat.
+    page.locator(f'[data-open-thread="{provider}:b:sample"]').first.click()
+    page.locator("#chatView").wait_for(state="visible")
+    assert ev('document.querySelector("#homeView").hidden')
+
 def check_gallery(page, prefix, provider, width, errors):
     ev,wait=page.evaluate,page.wait_for_function
     name="Antigravity" if provider=="antigravity" else "Codex"
@@ -308,7 +514,7 @@ def check_gallery(page, prefix, provider, width, errors):
     ev("fixture.deliver()")
     wait('document.querySelector("#chatStream .is-trace-surface.is-grid")')
     appeared=round(ev("performance.now()-fixture.sentAt"))
-    assert ev('Array.from(document.querySelectorAll("#chatStream .is-trace-surface img")).every(i=>new URL(i.src).searchParams.get("w")==="768")')
+    assert ev('Array.from(document.querySelectorAll("#chatStream .is-trace-surface img")).every(i=>new URL(i.src).searchParams.get("w")==="640")')
     wait('Array.from(document.querySelectorAll("#chatStream .is-trace-surface img")).every(i=>i.naturalWidth>0)')
     wait('document.fonts.status==="loaded"')
     def check_pair():
@@ -409,7 +615,12 @@ def check_gallery(page, prefix, provider, width, errors):
     swipe(rail)
     at("9–10 / 10")
     assert not gallery.locator("[data-gallery-new]").is_visible()
-    assert abs(rail.bounding_box()["height"]-height)<1
+    page.wait_for_timeout(240)
+    tail_gap = gallery.evaluate("""g => {
+        const bottom = Math.max(...[...g.querySelectorAll(".gallery-page")[2].querySelectorAll("img")].map(i => i.getBoundingClientRect().bottom));
+        return g.querySelector(".gallery-range").getBoundingClientRect().top - bottom;
+    }""")
+    assert 0 <= tail_gap <= 14 and rail.bounding_box()["height"] < height - 40, (tail_gap, rail.bounding_box()["height"], height)
     shot("尾页")
     swipe(rail,False)
     at("5–8 / 10")
@@ -431,7 +642,12 @@ def check_gallery(page, prefix, provider, width, errors):
     assert gallery.locator("[data-gallery-new]").is_visible()
     gallery.locator("[data-gallery-new]").click()
     at("13 / 13")
-    assert abs(rail.bounding_box()["height"]-height)<1
+    page.wait_for_timeout(240)
+    last_gap = gallery.evaluate("""g => {
+        const bottom = Math.max(...[...g.querySelectorAll(".gallery-page")[3].querySelectorAll("img")].map(i => i.getBoundingClientRect().bottom));
+        return g.querySelector(".gallery-range").getBoundingClientRect().top - bottom;
+    }""")
+    assert 0 <= last_gap <= 14, last_gap
     gallery.locator("[data-gallery-all]").click()
     assert page.locator("#lightboxGrid button").count()==13
     assert page.locator("#lightboxGrid img").first.evaluate("i=>getComputedStyle(i).objectFit")=="contain"
@@ -476,6 +692,17 @@ def check_gallery(page, prefix, provider, width, errors):
         gaps.append(round(gap,1))
         if not n: shot("页码间距")
     print("pager gaps",width,gaps,flush=True)
+    # 11-image batch (4 + 4 + 3 wide-first) must keep page 1 bottom gap tight instead of inheriting page 3 height.
+    ev("fixture.grow(11)")
+    at("9–11 / 11")
+    gallery.locator("[data-gallery-page='0']").click()
+    at("1–4 / 11")
+    page.wait_for_timeout(240)
+    p0_gap = gallery.evaluate("""g => {
+        const bottom = Math.max(...[...g.querySelectorAll(".gallery-page")[0].querySelectorAll("img")].map(i => i.getBoundingClientRect().bottom));
+        return g.querySelector(".gallery-range").getBoundingClientRect().top - bottom;
+    }""")
+    assert 0 <= p0_gap <= 14, p0_gap
     # Long timelines must not build hidden rows or re-open other steps
     # with the same title. Exercise paging and a second result boundary.
     page.locator("#backBtn").click()
@@ -547,8 +774,10 @@ def check(browser, prefix, width, dark, provider=None):
             errors.append("unexpected asset outside chosen instance: " + url.path[:80])
             return route.abort()
         name = unquote(url.path[len(prefix)+1:])
+        if provider and name=="api/thread/file":
+            return route.fulfill(status=200,body=b"",content_type="video/mp4")
         if provider and name=="api/thread/image":
-            sizes={"wide":(640,360),"desktop":(640,400),"tall":(210,555),"portrait":(360,500)}
+            sizes={"wide":(640,360),"desktop":(640,400),"tall":(210,555),"portrait":(360,500),"a4":(600,848),"phone":(390,855)}
             size=next((dims for k,dims in sizes.items() if f"-{k}.png" in url.query),None)
             if size:
                 w,h=size
@@ -609,6 +838,10 @@ def check(browser, prefix, width, dark, provider=None):
             page.locator("#homeView").wait_for(state="visible")
             page.goto("https://cantor.invalid"+prefix+"/m")
             check_portrait_reply(page,provider,width)
+            page.locator("#backBtn").click()
+            page.locator("#homeView").wait_for(state="visible")
+            page.goto("https://cantor.invalid"+prefix+"/m")
+            check_portrait_strip(page,provider,width)
             assert not errors,errors[:2]
             return
         open_chat()

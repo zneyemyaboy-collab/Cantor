@@ -353,4 +353,35 @@ test("mobile.js running-state, elapsed timer reset, thinking label unification, 
   const sendFn = extractFn("handleSendPrompt");
   assert.match(sendFn, /if \(!running \|\| !canQueueAfterSteer\(error\)\) throw error/);
   assert.match(sendFn, /allowInterruptOnSteerFallback: false/);
+
+  // 6. Portrait strip detection, adaptive paged rail height, and video/fullscreen exit cleanup
+  vm.runInContext(
+    [
+      extractFn("shouldUsePortraitStrip"),
+      extractFn("computeStripMetrics"),
+    ].join("\n\n"),
+    sandbox,
+  );
+  assert.equal(sandbox.shouldUsePortraitStrip([0.707, 0.707, 0.707, 0.707]), true);
+  assert.equal(sandbox.shouldUsePortraitStrip([0.456, 0.456, 0.456, 0.456]), true);
+  assert.equal(sandbox.shouldUsePortraitStrip([0.71, 0.71, 0.71, 1.6]), true);
+  assert.equal(sandbox.shouldUsePortraitStrip([1.78, 1.78, 1.78, 1.78]), false);
+  assert.equal(sandbox.shouldUsePortraitStrip([1.6, 1.78, 0.72, 1.78]), false);
+  assert.equal(sandbox.shouldUsePortraitStrip([1.0, 1.0, 1.0, 1.0]), false);
+  assert.equal(sandbox.shouldUsePortraitStrip([0.71, 0.71, 0.71]), false);
+
+  const a4Metrics = sandbox.computeStripMetrics([0.707, 0.707, 0.707, 0.707]);
+  assert.match(a4Metrics.heightExpr, /var\(--gap\) \* 2/);
+  const phoneMetrics = sandbox.computeStripMetrics([0.456, 0.456, 0.456, 0.456]);
+  assert.match(phoneMetrics.heightExpr, /var\(--gap\) \* 3/);
+
+  const showHomeFn = extractFn("showHomeView");
+  assert.match(showHomeFn, /exitAnyFullscreen\(\)/);
+  assert.match(showHomeFn, /closeFilePreviewModal\(\{ syncHistory: false \}\)/);
+  assert.match(showHomeFn, /releaseMediaElements\(\$\("chatStream"\)\)/);
+  assert.match(showHomeFn, /\$\("chatStream"\)\?\.replaceChildren\(\)/);
+  const closePreviewFn = extractFn("closeFilePreviewModal");
+  assert.match(closePreviewFn, /releaseMediaElements\(bodyEl\)/);
+  const showGalleryFn = extractFn("showGalleryPage");
+  assert.match(showGalleryFn, /syncGalleryRailHeight\(gallery\)/);
 });

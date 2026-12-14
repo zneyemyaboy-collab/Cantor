@@ -154,6 +154,7 @@ struct Index {
   private splashFallbackTimer: number = -1;
   private splashDetachTimer: number = -1;
   private splashVideoController: VideoController = new VideoController();
+  private fullScreenExitHandler: FullScreenExitHandler | null = null;
 
   @State profiles: ConnectionProfile[] = [];
   @State activeProfile: ConnectionProfile | null = null;
@@ -633,6 +634,14 @@ struct Index {
     this.onPageHide();
     this.clearSplashTimers();
     this.stopSplashVideoSafely();
+    if (this.fullScreenExitHandler !== null) {
+      try {
+        this.fullScreenExitHandler.exitFullScreen();
+      } catch {
+        // Ignore exit errors during teardown.
+      }
+      this.fullScreenExitHandler = null;
+    }
   }
 
   onPageShow(): void {
@@ -743,6 +752,15 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (this.fullScreenExitHandler !== null) {
+      try {
+        this.fullScreenExitHandler.exitFullScreen();
+      } catch {
+        // Ignore fullscreen exit errors.
+      }
+      this.fullScreenExitHandler = null;
+      return true;
+    }
     if (this.showManagerSheet) {
       this.showManagerSheet = false;
       return true;
@@ -1208,6 +1226,14 @@ struct Index {
                     this.tryDismissSplash();
                   }
                 }
+              })
+              .onFullScreenEnter((event: FullScreenEnterEvent) => {
+                if (event && event.handler) {
+                  this.fullScreenExitHandler = event.handler;
+                }
+              })
+              .onFullScreenExit(() => {
+                this.fullScreenExitHandler = null;
               })
               .onShowFileSelector((event) => {
                 if (!event) {

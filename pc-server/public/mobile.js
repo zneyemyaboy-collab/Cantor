@@ -1627,7 +1627,7 @@ function renderUserMediaGridHtml(mediaItems) {
     if (item.kind === "video") {
       return `
         <div class="user-media-video-tile">
-          <video class="user-media-video" controls playsinline preload="metadata" src="${safePrev}"></video>
+          <video class="user-media-video" controls playsinline webkit-playsinline preload="metadata" src="${safePrev}"></video>
         </div>
       `;
     }
@@ -1683,7 +1683,7 @@ function renderVisualStacks(items, variant, batchId = "") {
         <button type="button" class="media-dl-btn" data-dl-url="${dl}" data-dl-name="${name}">${video ? "下载视频" : "下载"}</button>
       </div>`;
       if (video) return `<div class="media-card${trace ? " is-trace-card is-video" : ""}">
-        <video class="media-video" controls playsinline preload="metadata" src="${src}"></video>${footer}</div>`;
+        <video class="media-video" controls playsinline webkit-playsinline preload="metadata" src="${src}"></video>${footer}</div>`;
 
       // Resize local thumbnails only. Preserve signed links and raw downloads.
       const isLocalImg = Boolean(item.filePath && item.previewUrl?.startsWith(connectionBase + "/api/thread/image?"));
@@ -1708,18 +1708,220 @@ function renderVisualStacks(items, variant, batchId = "") {
         : group.join("");
       pages.push(`<div class="gallery-page" data-size="${group.length}">${content}</div>`);
     }
-    const tools = pages.length < 2 ? "" : `<div class="gallery-tools">
-      <span class="gallery-range" aria-live="polite"></span><div class="gallery-dots"></div>
-      <div class="gallery-actions"><button type="button" data-gallery-new hidden>有新图 ›</button>
-        <button type="button" data-gallery-all aria-label="全部图片"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><path d="M1 1h5v5H1zM10 1h5v5h-5zM1 10h5v5H1zM10 10h5v5h-5z"/></svg>全部</button>
-      </div></div>`;
+    const tools = pages.length < 2 ? "" : buildGalleryToolsHtml();
     blocks.push(`<div class="media-stack${cls} is-grid gallery" data-batch="${escapeHtml(batchId)}">
       <div class="gallery-rail" role="group" aria-label="共 ${run.length} 张图片">${pages.join("")}</div>${tools}</div>`);
   }
   return blocks.join("");
 }
 
+function buildGalleryToolsHtml() {
+  return `<div class="gallery-tools">
+      <span class="gallery-range" aria-live="polite"></span><div class="gallery-dots"></div>
+      <div class="gallery-actions"><button type="button" data-gallery-new hidden>有新图 ›</button>
+        <button type="button" data-gallery-all aria-label="全部图片"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><path d="M1 1h5v5H1zM10 1h5v5h-5zM1 10h5v5H1zM10 10h5v5h-5z"/></svg>全部</button>
+      </div></div>`;
+}
+
+// Portrait-heavy batches (>=4 images) leave wide dead space in a 2×2 page and
+// shrink each tile to half height. Render them as a single N-column scrollable row.
+function shouldUsePortraitStrip(ratios) {
+  if (!Array.isArray(ratios) || ratios.length < 4) return false;
+  const sample = ratios.slice(0, 4);
+  const portraitCount = sample.filter((r) => r > 0 && r < 0.95).length;
+  const top = sample[0] + sample[1];
+  const bottom = sample[2] + sample[3];
+  if (top <= 0 || bottom <= 0) return false;
+  const gridRatio = 1 / (1 / top + 1 / bottom);
+  return portraitCount >= 3 || (portraitCount >= 2 && gridRatio < 0.92);
+}
+
+function computeStripMetrics(ratios) {
+  const sample = ratios.slice(0, 4).filter((r) => Number.isFinite(r) && r > 0);
+  const sorted = [...sample].sort((a, b) => a - b);
+  const median = sorted[Math.floor(sorted.length / 2)] || 0.72;
+  const r0 = sample[0] || median;
+  const r1 = sample[1] || median;
+  const r2 = sample[2] || median;
+  const r3 = sample[3] || median;
+  const ultraTall = (r0 + r1 + r2) <= 1.55;
+  const denom = ultraTall
+    ? (r0 + r1 + r2 + 0.45 * r3)
+    : (r0 + r1 + 0.5 * r2);
+  const gaps = ultraTall ? 3 : 2;
+  const maxR = Math.min(Math.max(...sample, 0.5), 1.85);
+  return {
+    median,
+    heightExpr: `min(var(--page-limit), (100cqw - var(--gap) * ${gaps}) / ${denom.toFixed(4)}, 100cqw / ${maxR.toFixed(4)})`,
+  };
+}
+
 const galleryPositions = new Map();
+
+function updateGalleryStrip(gallery) {
+  const album = gallery._album;
+  if (!album?.position?.strip) return;
+  const { rail, count, position } = album;
+  const cards = album.stripCards || Array.from(rail.children);
+  const viewWidth = rail.clientWidth;
+  if (!viewWidth) {
+    for (let i = 0; i < Math.min(cards.length, 6); i++) {
+      const img = cards[i].querySelector("img[data-thumb]:not([src])");
+      if (img) img.src = img.dataset.thumb;
+    }
+    const tools = gallery.querySelector(".gallery-tools");
+    if (tools) {
+      tools.hidden = false;
+      const endNum = Math.min(count, 3);
+      const rangeEl = tools.querySelector(".gallery-range");
+      if (rangeEl) rangeEl.textContent = `1–${endNum} / ${count}`;
+      const freshBtn = tools.querySelector("[data-gallery-new]");
+      if (freshBtn) freshBtn.hidden = !position.fresh;
+    }
+    return;
+  }
+
+  const viewLeft = rail.scrollLeft;
+  const maxScroll = Math.max(0, rail.scrollWidth - viewWidth);
+  const loadStart = viewLeft - viewWidth;
+  const loadEnd = viewLeft + viewWidth * 2.2;
+  let firstVisible = -1;
+  let lastVisible = -1;
+
+  for (let i = 0; i < cards.length; i++) {
+    const card = cards[i];
+    const left = card.offsetLeft;
+    const width = card.offsetWidth;
+    const right = left + width;
+    if (right >= loadStart && left <= loadEnd) {
+      const img = card.querySelector("img[data-thumb]:not([src])");
+      if (img) img.src = img.dataset.thumb;
+    }
+    if (width > 0) {
+      const overlap = Math.min(right, viewLeft + viewWidth) - Math.max(left, viewLeft);
+      if (overlap >= Math.min(width * 0.35, 36)) {
+        if (firstVisible < 0) firstVisible = i;
+        lastVisible = i;
+      }
+    }
+  }
+  if (firstVisible < 0) {
+    firstVisible = 0;
+    lastVisible = Math.min(count - 1, 2);
+  }
+  const scrollable = maxScroll > 4;
+  if (!scrollable || viewLeft >= maxScroll - 4) {
+    lastVisible = count - 1;
+    position.fresh = false;
+  } else if (lastVisible === count - 1) {
+    position.fresh = false;
+  }
+
+  const tools = gallery.querySelector(".gallery-tools");
+  if (!tools) return;
+  tools.hidden = !scrollable && count <= 4;
+
+  const firstNum = firstVisible + 1;
+  const endNum = Math.max(firstNum, lastVisible + 1);
+  const rangeText = firstNum === endNum ? `${firstNum} / ${count}` : `${firstNum}–${endNum} / ${count}`;
+  const rangeEl = tools.querySelector(".gallery-range");
+  if (rangeEl && rangeEl.textContent !== rangeText) rangeEl.textContent = rangeText;
+
+  const freshBtn = tools.querySelector("[data-gallery-new]");
+  if (freshBtn) freshBtn.hidden = !position.fresh;
+
+  const dots = tools.querySelector(".gallery-dots");
+  if (!dots) return;
+  if (!scrollable) {
+    album.stripStops = 1;
+    if (album.lastStripDotsKey !== "none") {
+      album.lastStripDotsKey = "none";
+      dots.innerHTML = "";
+    }
+    return;
+  }
+  const stops = Math.max(2, Math.ceil((rail.scrollWidth - 8) / Math.max(1, viewWidth)));
+  const activeStop = Math.min(stops - 1, Math.round((viewLeft / maxScroll) * (stops - 1)));
+  album.stripStops = stops;
+  const dotsKey = `${stops}:${activeStop}`;
+  if (album.lastStripDotsKey !== dotsKey) {
+    album.lastStripDotsKey = dotsKey;
+    const start = Math.max(0, Math.min(activeStop - 2, stops - 5));
+    dots.innerHTML = Array.from({ length: Math.min(5, stops) }, (_, i) =>
+      `<button type="button" data-gallery-page="${start + i}" aria-current="${start + i === activeStop}" aria-label="第 ${start + i + 1} 屏"></button>`
+    ).join("");
+  }
+}
+
+function enableGalleryStrip(gallery, ratios, { restoreScroll = false } = {}) {
+  const album = gallery._album;
+  if (!album || album.stripReady) return;
+  const { rail, position } = album;
+  const cards = Array.from(rail.querySelectorAll(".media-card"));
+  if (cards.length < 4) return;
+
+  const { median, heightExpr } = computeStripMetrics(ratios);
+  position.strip = true;
+  position.stripRatios = ratios.slice(0, 4);
+  album.stripReady = true;
+  album.stripCards = cards;
+
+  gallery.style.setProperty("--strip-ratio", median.toFixed(4));
+  if (CSS.supports("width", "1cqw")) gallery.style.setProperty("--strip-h", heightExpr);
+
+  const onImgSized = (img) => {
+    if (!img.naturalWidth || !img.naturalHeight) return;
+    img.style.setProperty("--item-ratio", (img.naturalWidth / img.naturalHeight).toFixed(4));
+    img.dataset.sized = "1";
+    updateGalleryStrip(gallery);
+  };
+
+  for (const card of cards) {
+    const img = card.querySelector("img");
+    if (!img) continue;
+    img.style.removeProperty("--fit-width");
+    if (img.naturalWidth && img.naturalHeight) {
+      img.style.setProperty("--item-ratio", (img.naturalWidth / img.naturalHeight).toFixed(4));
+      img.dataset.sized = "1";
+    } else {
+      img.addEventListener("load", () => onImgSized(img), { once: true });
+    }
+  }
+
+  rail.style.removeProperty("height");
+  rail.replaceChildren(...cards);
+  gallery.classList.add("is-strip");
+
+  if (!gallery.querySelector(".gallery-tools")) {
+    gallery.insertAdjacentHTML("beforeend", buildGalleryToolsHtml());
+  }
+
+  if (restoreScroll && position.scrollLeft > 0) {
+    rail.scrollLeft = position.scrollLeft;
+  } else if (!restoreScroll && position.page > 0) {
+    const targetCard = cards[Math.min(cards.length - 1, position.page * 4)];
+    if (targetCard) rail.scrollLeft = targetCard.offsetLeft;
+    position.scrollLeft = rail.scrollLeft;
+  }
+
+  updateGalleryStrip(gallery);
+}
+
+function syncGalleryRailHeight(gallery) {
+  const album = gallery?._album;
+  if (!album || album.position?.strip) return;
+  const { rail, position } = album;
+  if (rail.children.length < 2) {
+    rail.style.removeProperty("height");
+    return;
+  }
+  const pageEl = rail.children[position.page];
+  if (!pageEl) return;
+  const imgs = Array.from(pageEl.querySelectorAll("img"));
+  if (!imgs.length || !imgs.every((img) => img.naturalWidth > 0 && img.naturalHeight > 0)) return;
+  const h = Math.ceil(pageEl.getBoundingClientRect().height);
+  if (h > 24) rail.style.height = `${h}px`;
+}
 
 function showGalleryPage(gallery, page) {
   const { rail, count, position } = gallery._album;
@@ -1739,6 +1941,7 @@ function showGalleryPage(gallery, page) {
   dots.innerHTML = Array.from({ length: Math.min(5, last + 1) }, (_, i) =>
     `<button type="button" data-gallery-page="${start + i}" aria-current="${start + i === page}" aria-label="第 ${start + i + 1} 页"></button>`
   ).join("");
+  syncGalleryRailHeight(gallery);
 }
 
 // The width of a row is height × sum(aspect ratios) + its internal gaps.
@@ -1792,8 +1995,12 @@ function hydrateGallery(gallery) {
   const key = JSON.stringify([gallery.dataset.batch, gallery.className, firstSrc.startsWith("data:") ? firstSrc.slice(-128) : firstSrc]);
   const old = galleryPositions.get(key);
   const position = {
-    count, page: Math.min(old?.page || 0, rail.children.length - 1),
+    count,
+    page: Math.min(old?.page || 0, rail.children.length - 1),
     fresh: Boolean(old && (old.fresh || count > old.count)),
+    strip: Boolean(old?.strip),
+    stripRatios: old?.stripRatios || null,
+    scrollLeft: old?.scrollLeft || 0,
   };
   // A long conversation can unload older turns. Do not retain every URL.
   if (galleryPositions.size >= 256 && !old) galleryPositions.delete(galleryPositions.keys().next().value);
@@ -1801,17 +2008,45 @@ function hydrateGallery(gallery) {
   gallery._album = { rail, buttons, count, position };
   rail.addEventListener("scroll", () => {
     if (!rail.clientWidth) return;
+    if (position.strip) {
+      position.scrollLeft = rail.scrollLeft;
+      updateGalleryStrip(gallery);
+      return;
+    }
     const page = Math.max(0, Math.min(rail.children.length - 1, Math.round(rail.scrollLeft / rail.clientWidth)));
     if (page !== position.page) showGalleryPage(gallery, page);
   }, { passive: true });
-  for (const page of rail.children) {
-    if (page.dataset.size === "1") continue;
-    const images = Array.from(page.querySelectorAll("img"));
-    const arrange = () => fitGalleryPage(page, images);
-    for (const img of images) img.addEventListener("load", arrange, { once: true });
+  if (position.strip && position.stripRatios) {
+    enableGalleryStrip(gallery, position.stripRatios, { restoreScroll: true });
+    return;
   }
+  const pages = Array.from(rail.children);
+  const arrangePage = (page, pageIndex, images) => {
+    if (position.strip) return;
+    if (pageIndex === 0 && count >= 4 && images.length === 4 && images.every((img) => img.naturalWidth > 0 && img.naturalHeight > 0)) {
+      const ratios = images.map((img) => img.naturalWidth / img.naturalHeight);
+      if (shouldUsePortraitStrip(ratios)) {
+        enableGalleryStrip(gallery, ratios);
+        return;
+      }
+    }
+    if (page.dataset.size !== "1") fitGalleryPage(page, images);
+    if (pageIndex === position.page) syncGalleryRailHeight(gallery);
+  };
+  pages.forEach((page, pageIndex) => {
+    const images = Array.from(page.querySelectorAll("img"));
+    const arrange = () => arrangePage(page, pageIndex, images);
+    for (const img of images) img.addEventListener("load", arrange, { once: true });
+  });
   showGalleryPage(gallery, position.page);
   if (position.page) rail.scrollLeft = position.page * rail.clientWidth;
+  pages.forEach((page, pageIndex) => {
+    if (position.strip) return;
+    const images = Array.from(page.querySelectorAll("img"));
+    if (images.every((img) => img.complete && img.naturalWidth > 0 && img.naturalHeight > 0)) {
+      arrangePage(page, pageIndex, images);
+    }
+  });
 }
 
 function renderMediaCardsHtml(mediaItems, batchId = "") {
@@ -2339,7 +2574,7 @@ function renderFilePreviewBody() {
   if (meta.kind === "video") {
     bodyEl.innerHTML = `
       <div class="file-viewer-media-stage">
-        <video class="file-viewer-video" controls playsinline preload="metadata" src="${escapeHtml(pv.rawUrl)}"></video>
+        <video class="file-viewer-video" controls playsinline webkit-playsinline preload="metadata" src="${escapeHtml(pv.rawUrl)}"></video>
       </div>
     `;
     return;
@@ -2464,9 +2699,11 @@ async function openFilePreviewModal(rawPath, { name = "", lineAnchor = null, thr
   if (toggleBtn) toggleBtn.hidden = true;
   if (copyBtn) copyBtn.hidden = true;
   if (dlBtn) dlBtn.hidden = false;
+  releaseMediaElements(bodyEl);
   bodyEl.innerHTML = `<div class="file-viewer-state">正在加载附件信息…</div>`;
 
   const reqToken = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const wasHidden = modal.hidden;
   state.filePreview = {
     reqToken,
     threadId: cleanThreadId,
@@ -2480,6 +2717,13 @@ async function openFilePreviewModal(rawPath, { name = "", lineAnchor = null, thr
     htmlFullContent: "",
   };
   modal.hidden = false;
+  if (wasHidden && history.state?.view === "chat" && history.state?.modal !== "filePreview") {
+    history.pushState(
+      { view: "chat", threadId: state.activeThreadId || cleanThreadId, modal: "filePreview" },
+      "",
+      window.location.href,
+    );
+  }
 
   const refWithLine = finalLine ? `${localPath}#L${finalLine}` : localPath;
   const metaCacheKey = `${cleanThreadId}|${refWithLine}`;
@@ -2536,12 +2780,56 @@ async function openFilePreviewModal(rawPath, { name = "", lineAnchor = null, thr
   }
 }
 
-function closeFilePreviewModal() {
+function exitAnyFullscreen() {
+  try {
+    if (document.fullscreenElement && typeof document.exitFullscreen === "function") {
+      document.exitFullscreen().catch(() => {});
+    } else if (document.webkitFullscreenElement && typeof document.webkitExitFullscreen === "function") {
+      document.webkitExitFullscreen();
+    }
+  } catch {}
+}
+
+function pauseMediaElements(root = document) {
+  if (!root?.querySelectorAll) return;
+  for (const media of root.querySelectorAll("video, audio")) {
+    try {
+      if (!media.paused) media.pause();
+    } catch {}
+  }
+}
+
+function releaseMediaElements(root) {
+  if (!root?.querySelectorAll) return;
+  for (const media of root.querySelectorAll("video, audio")) {
+    try {
+      if (document.fullscreenElement === media || document.fullscreenElement?.contains?.(media)) {
+        document.exitFullscreen?.().catch?.(() => {});
+      }
+      if (typeof media.webkitExitFullscreen === "function") {
+        media.webkitExitFullscreen();
+      }
+    } catch {}
+    try { media.pause(); } catch {}
+    try {
+      media.removeAttribute("src");
+      for (const srcEl of media.querySelectorAll("source")) srcEl.remove();
+      media.load();
+    } catch {}
+  }
+}
+
+function closeFilePreviewModal({ syncHistory = true } = {}) {
   const modal = $("filePreviewModal");
   const bodyEl = $("filePreviewBody");
+  const hadModalHistory = syncHistory && history.state?.modal === "filePreview";
+  releaseMediaElements(bodyEl);
   if (modal) modal.hidden = true;
   if (bodyEl) bodyEl.innerHTML = "";
   state.filePreview = null;
+  if (hadModalHistory) {
+    history.back();
+  }
 }
 
 /* 判断一行文本是否属于已被下方卡片替代的纯图片或纯附件链接行 */
@@ -6414,6 +6702,15 @@ function selectView(threadId) {
 }
 
 function showHomeView({ pushState = false } = {}) {
+  exitAnyFullscreen();
+  if ($("filePreviewModal") && !$("filePreviewModal").hidden) {
+    closeFilePreviewModal({ syncHistory: false });
+  }
+  if ($("mediaLightbox") && !$("mediaLightbox").hidden) {
+    closeLightbox();
+  }
+  releaseMediaElements($("chatStream"));
+  releaseMediaElements($("liveTurnBox"));
   selectView("");
   state.loadingThreadId = "";
   state.activeThread = null;
@@ -6429,6 +6726,7 @@ function showHomeView({ pushState = false } = {}) {
   state.lockConflict = null;
   state.planDockExpanded = null;
   clearLiveTurnBox();
+  $("chatStream")?.replaceChildren();
   stopMobiusLoaderLoop();
   renderTaskPlanDock();
   renderLockConflictDock();
@@ -6442,6 +6740,14 @@ function showHomeView({ pushState = false } = {}) {
 
 async function openThread(threadId, { pushState = true, seedThread = null } = {}) {
   if (!threadId) return;
+  exitAnyFullscreen();
+  if ($("filePreviewModal") && !$("filePreviewModal").hidden) {
+    closeFilePreviewModal({ syncHistory: false });
+  }
+  if ($("mediaLightbox") && !$("mediaLightbox").hidden) {
+    closeLightbox();
+  }
+  releaseMediaElements($("chatStream"));
   selectView(threadId);
   state.streamingText = "";
   state.streamingThought = "";
@@ -9441,6 +9747,14 @@ function bindEvents() {
   });
 
   $("backBtn")?.addEventListener("click", () => {
+    if ($("filePreviewModal") && !$("filePreviewModal").hidden) {
+      closeFilePreviewModal();
+      return;
+    }
+    if ($("mediaLightbox") && !$("mediaLightbox").hidden) {
+      closeLightbox();
+      return;
+    }
     if (history.state?.view === "chat") {
       history.back();
     } else {
@@ -9452,11 +9766,27 @@ function bindEvents() {
   window.addEventListener("popstate", (ev) => {
     const st = ev.state;
     if (st?.view === "chat" && st.threadId) {
+      if (st.modal !== "filePreview" && $("filePreviewModal") && !$("filePreviewModal").hidden) {
+        closeFilePreviewModal({ syncHistory: false });
+      }
+      if ($("mediaLightbox") && !$("mediaLightbox").hidden) {
+        closeLightbox();
+      }
+      if (state.activeThreadId === st.threadId && !$("chatView").hidden) {
+        return;
+      }
       void openThread(st.threadId, { pushState: false });
     } else {
       showHomeView({ pushState: false });
     }
   });
+
+  window.addEventListener("resize", () => {
+    for (const gallery of document.querySelectorAll("#chatStream .gallery, #liveTurnBox .gallery")) {
+      if (gallery._album?.position?.strip) updateGalleryStrip(gallery);
+      else syncGalleryRailHeight(gallery);
+    }
+  }, { passive: true });
 
   $("earlierMessages")?.addEventListener("click", loadEarlierMessages);
   $("chatScroll")?.addEventListener("scroll", (e) => {
@@ -9576,9 +9906,21 @@ function bindEvents() {
     }
     const gallery = e.target.closest(".gallery");
     if (gallery?._album) {
-      const { rail, buttons } = gallery._album;
+      const { rail, buttons, position } = gallery._album;
       const nav = e.target.closest("[data-gallery-page], [data-gallery-new]");
       if (nav) {
+        if (position?.strip) {
+          const maxScroll = Math.max(0, rail.scrollWidth - rail.clientWidth);
+          if (nav.hasAttribute("data-gallery-new")) {
+            rail.scrollTo({ left: maxScroll, behavior: "smooth" });
+          } else {
+            const stops = Math.max(2, Number(gallery._album.stripStops) || 2);
+            const stop = Math.max(0, Math.min(stops - 1, Number(nav.dataset.galleryPage) || 0));
+            const left = Math.round((maxScroll * stop) / (stops - 1));
+            rail.scrollTo({ left, behavior: "smooth" });
+          }
+          return;
+        }
         const page = Number(nav.dataset.galleryPage ?? (rail.children.length - 1));
         rail.scrollTo({ left: rail.clientWidth * page, behavior: "smooth" });
         return;
@@ -9627,7 +9969,7 @@ function bindEvents() {
   });
 
   // 全格式附件预览器顶栏事件
-  $("filePreviewCloseBtn")?.addEventListener("click", closeFilePreviewModal);
+  $("filePreviewCloseBtn")?.addEventListener("click", () => closeFilePreviewModal());
   $("filePreviewDownloadBtn")?.addEventListener("click", () => {
     if (state.filePreview?.downloadUrl) {
       triggerMediaDownload(state.filePreview.downloadUrl, state.filePreview.name);
@@ -10423,6 +10765,10 @@ function bindEvents() {
 
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
+      if (!state.activeThreadId && $("homeView") && $("chatView")) {
+        $("chatView").hidden = true;
+        $("homeView").hidden = false;
+      }
       void consumeNativeSharedPayload();
       if (state.notifyServerSupported && state.notifyPrefs.enabled && state.lastNoticePollMs > 0) {
         void apiGet(`/api/notifications/history?since=${state.lastNoticePollMs}&limit=8`)
@@ -10440,10 +10786,27 @@ function bindEvents() {
       if ($("liveTurnBox")?.querySelector(".agent-cube-canvas")) ensureAgentCubeLoop();
       ensureMobiusLoaderLoop();
     } else {
+      pauseMediaElements(document);
       stopAgentCubeLoop();
       stopMobiusLoaderLoop();
     }
   });
+
+  window.LoomaHandleBackPress = () => {
+    if (document.fullscreenElement || document.webkitFullscreenElement) {
+      exitAnyFullscreen();
+      return true;
+    }
+    if ($("filePreviewModal") && !$("filePreviewModal").hidden) {
+      closeFilePreviewModal();
+      return true;
+    }
+    if ($("mediaLightbox") && !$("mediaLightbox").hidden) {
+      closeLightbox();
+      return true;
+    }
+    return false;
+  };
 }
 
 async function boot() {
