@@ -6,6 +6,7 @@
 
 ### Added
 
+- Keep manual balance refreshes active across profile updates. Indicate when the desktop still needs an upgrade.
 - On supported DeepSeek Harness installations for Windows, refresh the official API balance using the installed usage plugin. Failed reads keep the last balance marked as stale.
 - Get one alert per low-quota period. Stale DeepSeek balances show the last sync time. Scan or tap to open the official API top-up page.
 - Swipe through batches of more than four images or open the full grid. New images are flagged without moving the current page. Page numbers sit closer to wide images. Three portrait images now appear side by side without cropping. Tap an image to download the original.

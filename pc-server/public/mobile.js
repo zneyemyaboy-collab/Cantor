@@ -1158,7 +1158,11 @@ async function refreshQuotas({ force = false } = {}) {
         (!ds.credits || ds.stale) && Date.now() - state.lastBalanceReadAt > 60_000) {
       void refreshQuotas({ force: true });
     }
-    if ((!ds && (hadBalance || state.quotas.some(q => q.provider === "deepseek"))) || (ds && (!ds.credits || ds.stale || (force && ds.balanceRefreshed !== true)))) {
+    if (force && ds?.source === "dsh-snapshot" && ds.canRefreshBalance === undefined) {
+      return "电脑端尚未启用实时查询，当前显示上次余额";
+    }
+    if ((!ds && (hadBalance || state.quotas.some(q => q.provider === "deepseek"))) ||
+        (ds && (!ds.credits || ds.stale || (force && ds.balanceRefreshed !== true)))) {
       return "未取得新的 DeepSeek 余额";
     }
     return "额度已更新";
@@ -1202,7 +1206,7 @@ function renderQuotaTrigger() {
     if (isOldBalance(curQ)) {
       labelText = "余额待更新";
     } else if (curQ?.credits?.formatted) {
-      labelText = String(curQ.credits.formatted).trim();
+      labelText = String(curQ.credits.formatted).trim().replace(/^¥-/, "−¥");
       if (curQ.statusTone === "low" || curQ.statusTone === "exhausted") tone = "is-low";
       else if (curQ.statusTone === "warn") tone = "is-warn";
     } else if (curQ?.usageRestricted) {
@@ -1288,14 +1292,15 @@ function renderQuotaSheet() {
       if (b.windowKind === "balance" || b.amountText) {
         const amtCls = q.stale ? "" : q.statusTone === "low" ? "is-low" : (q.statusTone === "warn" ? "is-warn" : "");
         const at = Number(q.credits?.updatedAt ?? q.updatedAt);
-        const syncNote = q.stale
-          ? `未取得新余额 · ${at > 0 ? new Date(at * 1000).toLocaleString("zh-CN", { hour12: false }) : "同步时间未知"}`
-          : `最近同步 · ${formatRelativeTime(at)}`;
+        const legacy = q.source === "dsh-snapshot" && q.canRefreshBalance === undefined;
+        const checked = at > 0 ? new Date(at * 1000).toLocaleString("zh-CN", { hour12: false }) : "同步时间未知";
+        const syncNote = legacy ? `电脑端待升级 · ${checked}`
+          : q.stale ? `未取得新余额 · ${checked}` : `最近同步 · ${formatRelativeTime(at)}`;
         return `
           <div class="quota-bucket">
             <div class="quota-amount-row">
-              <span class="quota-bucket-label">${escapeHtml(q.stale ? "上次余额" : b.label || "账户余额")}</span>
-              <span class="quota-amount-val ${amtCls}">${escapeHtml(b.amountText || b.detail || "")}</span>
+              <span class="quota-bucket-label">${escapeHtml(q.stale || legacy ? "上次余额" : b.label || "账户余额")}</span>
+              <span class="quota-amount-val ${amtCls}">${escapeHtml(String(b.amountText || b.detail || "").replace(/^¥-/, "−¥"))}</span>
             </div>
             <div class="quota-reset-line">${escapeHtml(syncNote)}</div>
           </div>
@@ -9368,7 +9373,9 @@ function bindSseEvents(listen) {
   });
 
   listen("profiles_updated", () => {
-    profileReads.clear();
+    // The server broadcasts profiles_updated before the refresh POST returns.
+    // Its own event must not discard the active balance request or its result.
+    profileReads.clear({ keepForced: "quota" });
     state.modelsByProvider.clear();
     state.modelsFetchedAt.clear();
     void refreshProfiles().then(() => {
