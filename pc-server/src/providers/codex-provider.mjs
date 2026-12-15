@@ -239,6 +239,26 @@ export function settleStaleCodexTurns(turns, fallbackStatus = "interrupted") {
   return changed ? nextTurns : turns;
 }
 
+// Keep each profile's speed catalog separate. Model caches on disk may belong
+// to a different workspace, so only the live model/list result can opt in.
+export function codexModelSpeeds(model) {
+  const rows = Array.isArray(model.serviceTiers) ? model.serviceTiers :
+    Array.isArray(model.additionalSpeedTiers) ? model.additionalSpeedTiers : [];
+  const serviceTiers = [];
+  for (const row of rows) {
+    const raw = typeof row === "string" ? row : row?.id;
+    const id = raw === "fast" ? "priority" : raw;
+    if (!["priority", "ultrafast"].includes(id) || serviceTiers.some(item => item.id === id)) continue;
+    serviceTiers.push({
+      id, name: id === "priority" ? "Fast" : "Ultrafast",
+      description: typeof row?.description === "string" ? row.description.slice(0, 160) : "",
+    });
+  }
+  const base = model.defaultServiceTier === "fast" ? "priority" : model.defaultServiceTier;
+  const defaultServiceTier = serviceTiers.some(row => row.id === base) ? base : "default";
+  return { serviceTiers, defaultServiceTier };
+}
+
 export class CodexProvider {
   id = "codex";
   label = "Codex";
@@ -681,6 +701,7 @@ export class CodexProvider {
           provider: "codex",
           profileId,
           isDefault: Boolean(model.isDefault),
+          ...codexModelSpeeds(model),
           defaultReasoningEffort: model.defaultReasoningEffort || "medium",
           supportedReasoningEfforts: (model.supportedReasoningEfforts || []).map((item) =>
             typeof item === "string" ? item : item.reasoningEffort,
@@ -712,6 +733,7 @@ export class CodexProvider {
                   provider: "codex",
                   profileId,
                   isDefault: false,
+                  serviceTiers: [], defaultServiceTier: "default",
                   defaultReasoningEffort: String(entry.default_reasoning_level || "medium"),
                   supportedReasoningEfforts: (entry.supported_reasoning_levels || [])
                     .map((lvl) => (typeof lvl === "string" ? lvl : lvl?.effort))
@@ -1158,6 +1180,7 @@ export class CodexProvider {
     images = [],
     model = "",
     effort = "",
+    serviceTier = "",
     permissionMode = "workspace",
     executionMode = "app-server",
   } = {}) {
@@ -1219,6 +1242,7 @@ export class CodexProvider {
         images,
         model,
         effort,
+        serviceTier,
         permissionMode,
         executionMode,
       });
@@ -1268,6 +1292,7 @@ export class CodexProvider {
     images = [],
     model = "",
     effort = "",
+    serviceTier = "",
     permissionMode = "workspace",
     steer = false,
     expectedTurnId = "",
@@ -1447,6 +1472,9 @@ export class CodexProvider {
         input,
         ...(model ? { model } : {}),
         ...(effort ? { effort } : {}),
+        // Cantor owns this preference. Never change the desktop thread's
+        // default tier, and never send a tier on turn/steer.
+        ...(serviceTier ? { serviceTierForTurn: serviceTier } : {}),
         approvalPolicy: policy.approvalPolicy,
         sandboxPolicy: policy.sandboxPolicy,
       });

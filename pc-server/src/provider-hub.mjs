@@ -3088,6 +3088,23 @@ export class ProviderHub {
     return result;
   }
 
+  #modelsForMode(provider, profileId, rows) {
+    if (provider !== "codex" || this.#codexExecutionMode(profileId) !== "exec") return rows;
+    return rows.map(row => ({ ...row, serviceTiers: [], defaultServiceTier: "default" }));
+  }
+
+  async #checkSpeed(provider, profileId, model, serviceTier) {
+    if (serviceTier === undefined) return;
+    const error = () => Object.assign(new Error("当前账号或模型不支持这个速度，请重新选择"), {
+      status: 400, code: "unsupported_service_tier",
+    });
+    if (provider !== "codex" || this.#codexExecutionMode(profileId) !== "app-server" ||
+        !model || !["default", "priority", "ultrafast"].includes(serviceTier)) throw error();
+    const catalog = await this.getProvider(provider).listModels(profileId);
+    const match = catalog.find(row => row.id === model || row.model === model);
+    if (!match || (serviceTier !== "default" && !match.serviceTiers?.some(row => row.id === serviceTier))) throw error();
+  }
+
   async listModels({ provider = "", profileId = "", refresh = false } = {}) {
     if (provider) {
       const p = this.getProvider(provider);
@@ -3095,7 +3112,7 @@ export class ProviderHub {
       const targetProfile = profileId || scoped.find((item) => !item.health?.disabled)?.id || scoped[0]?.id || "default";
       try {
         const models = await p.listModels(targetProfile, { refresh });
-        return { data: models, provider, profileId: targetProfile };
+        return { data: this.#modelsForMode(provider, targetProfile, models), provider, profileId: targetProfile };
       } catch (error) {
         void this.#recordProfileFailure(provider, targetProfile, error);
         throw error;
@@ -3109,7 +3126,7 @@ export class ProviderHub {
           || profiles.find((item) => item.provider === p.id);
         if (!firstProfile?.installed && !firstProfile) return [];
         const items = await p.listModels(firstProfile?.id || "default", { refresh });
-        return items;
+        return this.#modelsForMode(p.id, firstProfile?.id || "default", items);
       }),
     );
     const data = [];
@@ -4407,13 +4424,16 @@ export class ProviderHub {
 
   async updateThreadPrefs(compositeId, {
     model = "",
-    effort = "",
+    effort,
+    serviceTier,
     permissionMode = "",
   } = {}) {
     const parsed = parseCompositeThreadId(compositeId);
     const provider = this.getProvider(parsed.provider);
     const cleanPerm = permissionMode ? normalizePermissionMode(permissionMode) : "";
+    await this.#checkSpeed(parsed.provider, parsed.profileId, model, serviceTier);
     const prefs = await this.#metaStore.setThreadPrefs(compositeId, {
+      ...(serviceTier !== undefined ? { serviceTier } : {}),
       ...(model ? { model } : {}),
       ...(typeof effort === "string" ? { reasoningEffort: effort } : {}),
       ...(cleanPerm ? { permissionMode: cleanPerm } : {}),
@@ -4591,6 +4611,7 @@ export class ProviderHub {
   }
 
   async #createThread({
+    serviceTier,
     provider = "codex",
     profileId = "default",
     cwd = "",
@@ -4612,6 +4633,7 @@ export class ProviderHub {
   } = {}, openingGoal) {
     const impl = this.getProvider(provider);
     const cleanPerm = normalizePermissionMode(permissionMode);
+    await this.#checkSpeed(provider, profileId, model, serviceTier);
     const useGoal = Boolean(openingGoal);
     const isSlash = /^\//.test(String(text || "").trim());
 
@@ -4650,6 +4672,7 @@ export class ProviderHub {
         model,
         effort,
         permissionMode: cleanPerm,
+        ...(serviceTier ? { serviceTier } : {}),
         ...(provider === "codex" ? { executionMode: this.#codexExecutionMode(profileId) } : {}),
         ...(provider === "antigravity" ? { autoRetryAuth401: this.#agyAutoRetryAuth401Enabled() } : {}),
       });
@@ -4684,6 +4707,7 @@ export class ProviderHub {
       ...(internal ? { internal: true } : {}),
       ...(explicitCwd ? { cwd: explicitCwd } : {}),
       ...(model || res.thread.model ? { model: model || res.thread.model } : {}),
+      ...(serviceTier ? { serviceTier } : {}),
       ...(effort ? { reasoningEffort: effort } : {}),
       permissionMode: cleanPerm,
     });
@@ -5112,6 +5136,9 @@ export class ProviderHub {
         writerConflictPolicy,
         allowInterruptOnSteerFallback,
         ...(parsed.provider === "codex" ? { executionMode: this.#codexExecutionMode(parsed.profileId) } : {}),
+        ...(!steer && parsed.provider === "codex" && this.#codexExecutionMode(parsed.profileId) === "app-server"
+          && savedPrefs?.model === effectiveModel && ["default", "priority", "ultrafast"].includes(savedPrefs.serviceTier)
+          ? { serviceTier: savedPrefs.serviceTier } : {}),
         ...(parsed.provider === "antigravity" ? {
           autoCompact: this.#agyAutoCompactOptions(),
           autoRetryAuth401: this.#agyAutoRetryAuth401Enabled(),

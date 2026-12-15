@@ -1051,3 +1051,71 @@ test("GET /api/thread?detail=compact offloads inline images and lazy-loads turn 
   );
   assert.equal(missingTurnRes.status, 404);
 });
+
+test("Codex speeds travel from HTTP through thread preferences to new turns only", async (t) => {
+  const root = await mkdtemp(resolve(os.tmpdir(), "ac-tier-"));
+  const codexHome = resolve(root, "mock");
+  const log = resolve(codexHome, ".mock-tier-trace");
+  let srv, stream;
+  t.after(async () => {
+    await stream?.close().catch(() => {});
+    await srv?.close().catch(() => {});
+    await rm(root, { recursive: true, force: true }).catch(() => {});
+  });
+  await mkdir(codexHome);
+  await writeFile(log, "");
+  srv = await createAgentControlServer({
+    port: 0, disableRelay: true, dataDir: resolve(root, "data"),
+    env: {
+      ...process.env, CODEX_BIN: MOCK_CODEX_BIN,
+      AGENT_CONTROL_CODEX_HOMES: JSON.stringify([{ id: "default", home: codexHome }]),
+      AGENT_CONTROL_CLAUDE_CONFIG_DIRS: "[]", AGENT_CONTROL_AGY_APP_DATA_DIRS: "[]", AGENT_CONTROL_GROK_HOMES: "[]",
+    },
+  });
+  await srv.start();
+  stream = await openSseReader(srv.url + "/api/events");
+  await waitFor(() => stream.events.some(e => e.event === "ready"));
+  const model = "gpt-5.4";
+  const post = (path, body) => jsonReq(srv.url, "/api/" + path, { method: "POST", body });
+  const catalog = await jsonReq(srv.url, "/api/models?provider=codex&profileId=default");
+  assert.equal(catalog.data.data.find(m => m.id === model).serviceTiers[0].id, "priority");
+  const base = { provider: "codex", profileId: "default", cwd: root, model, effort: "high", text: "[SLOW]" };
+  for (const tier of ["ultrafast", "turbo", false, { id: "priority" }]) {
+    assert.equal((await post("thread/new", { ...base, serviceTier: tier })).status, 400);
+  }
+  assert.equal(await readFile(log, "utf8"), "");
+  const opened = await post("thread/new", { ...base, serviceTier: "priority" });
+  assert.equal(opened.status, 200);
+  const threadId = opened.data.thread.id;
+  assert.equal(opened.data.thread.serviceTier, "priority");
+  const prefs = (patch) => post("thread/prefs", { threadId, ...patch });
+  const next = (patch) => post("turn", { threadId, text: "continue", ...patch });
+  const done = (count) => waitFor(() => stream.events.filter(e =>
+    e.event === "provider_event" && e.data.threadId === threadId && e.data.method === "turn/completed").length >= count);
+  const standard = await prefs({ model, serviceTier: "default" });
+  assert.equal(standard.data.prefs.serviceTier, "default");
+  assert.equal(standard.data.prefs.reasoningEffort, "high");
+  const steer = await next({ steer: true, expectedTurnId: opened.data.turn.id });
+  assert.equal(steer.status, 200);
+  await done(1);
+  assert.equal((await next({})).status, 200);
+  await done(2);
+  assert.equal((await prefs({ model, serviceTier: "ultrafast" })).status, 400);
+  assert.equal((await prefs({ model: "gpt-5.3-codex", serviceTier: "priority" })).status, 400);
+  assert.equal((await prefs({ model, serviceTier: "priority" })).status, 200);
+  const updated = await prefs({ permissionMode: "safe", effort: "medium" });
+  assert.equal(updated.data.prefs.serviceTier, "priority");
+  assert.equal((await next({})).status, 200);
+  await done(3);
+  const changed = await prefs({ model: "gpt-5.3-codex", effort: "high" });
+  assert.equal(changed.data.prefs.serviceTier, undefined);
+  assert.equal((await next({})).status, 200);
+  await done(4);
+  assert.deepEqual((await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line)), [
+    { method: "turn/start", tier: "priority", effort: "high" },
+    { method: "turn/steer" },
+    { method: "turn/start", tier: "default", effort: "high" },
+    { method: "turn/start", tier: "priority", effort: "medium" },
+    { method: "turn/start", effort: "high" },
+  ]);
+});

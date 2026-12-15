@@ -3352,6 +3352,7 @@ export async function createAgentControlServer({
           images: await requestImages(hub, "", body.images),
           model: body.model || "",
           effort: body.effort || "",
+          ...(Object.hasOwn(body, "serviceTier") ? { serviceTier: body.serviceTier } : {}),
           permissionMode: body.permissionMode || "workspace",
           runMode: body.runMode || "normal",
           goalMode: Boolean(body.goalMode),
@@ -3370,7 +3371,8 @@ export async function createAgentControlServer({
         context.threadId = body.threadId || "";
         const result = await hub.updateThreadPrefs(body.threadId, {
           model: body.model || "",
-          effort: typeof body.effort === "string" ? body.effort : "",
+          ...(Object.hasOwn(body, "effort") ? { effort: typeof body.effort === "string" ? body.effort : "" } : {}),
+          ...(Object.hasOwn(body, "serviceTier") ? { serviceTier: body.serviceTier } : {}),
           permissionMode: body.permissionMode || "",
         });
         sendJson(response, 200, result, { requestId });

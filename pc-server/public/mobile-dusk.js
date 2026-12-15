@@ -1,5 +1,8 @@
 // Shared controls for the Harmony web surface. No transport or account data here.
 const paths={
+ lightning:'<path d="m13.4 2-10 11.1a1.2 1.2 0 0 0 .9 2H11l-1.1 6a.7.7 0 0 0 1.2.6L20.6 11a1.2 1.2 0 0 0-.9-2H13l1.6-6.3a.7.7 0 0 0-1.2-.7Z"/>',
+ undo:'<path d="M3.2 4v5.1h5.2M3.7 9A8.7 8.7 0 1 1 3 14.2"/>',
+ infinite:'<path stroke-width="2.1" d="M12 12C8.5 7.8 7.3 7.7 5.9 7.7A4.3 4.3 0 0 0 5.9 16.3C7.8 16.3 9 15.6 12 12S16.3 7.7 18.1 7.7a4.3 4.3 0 0 1 0 8.6c-1.8 0-3.1-.7-6.1-4.3Z"/>',
  shield:'<path d="M12 2.5 20.2 6v5.7c0 4.4-3.1 7.5-8.2 10-5.1-2.5-8.2-5.6-8.2-10V6Z"/><path d="m8.7 11.7 2.2 2.3 4.7-4.6"/>',
  lock:'<rect x="4.5" y="10" width="15" height="11" rx="3"/><path d="M7.5 10V7a4.5 4.5 0 0 1 9 0v3M12 14.5v2.2"/>',
  think:'<path d="M3 15v4m5-8v8m5-12v12m5-16v16" stroke-width="2.7" stroke-linecap="round"/>',
@@ -94,74 +97,192 @@ export function renderIcons(root) {
   }
 }
 
-// Use a native range for screen readers, keyboard handling and touch capture.
-// Move the custom track and label locally. Only publish a completed gesture.
-export function mountEffort(root, { choices, model, label, onModel, preview, commit }) {
+// A catalog can vary by account and by model. Only offer explicit server capabilities.
+export function speedChoices(entry, preference = "") {
+  const choices = [{ id: "default", name: "标准", badge: "1×", note: "标准响应速度" }];
+  const available = Array.isArray(entry?.serviceTiers) ? entry.serviceTiers : [];
+  for (const tier of available) {
+    if (!["priority", "ultrafast"].includes(tier?.id) || choices.some(s => s.id === tier.id)) continue;
+    const match = /(?:^|\s)(\d+(?:\.\d+)?)\s*[×x](?=\s|$|,)/i.exec(tier.description || "");
+    const fast = tier.id === "priority";
+    const badge = match ? match[1] + "×" : fast ? "快速" : "极速";
+    choices.push({ id: tier.id, name: fast ? "快速" : "极速", badge,
+      note: (match ? badge + " 响应速度" : fast ? "加快模型响应" : "最快可用速度") + "，消耗更多额度" });
+  }
+  const current = choices.find(s => s.id === (preference || entry?.defaultServiceTier)) || choices[0];
+  return { choices, current, supported: available.length > 0 && choices.length > 1 };
+}
+
+// Draw the particles only inside the visible rail. The thumb is an independent
+// CSS layer, so pointer movement doesn't wait for the next animation frame.
+function starField(canvas) {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return { set() {}, stop() {} };
+  const reduce = window.matchMedia("(prefers-reduced-motion: reduce)");
+  const w = 288, h = 30;
+  const scale = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = Math.round(w * scale);
+  canvas.height = Math.round(h * scale);
+  ctx.scale(canvas.width / w, canvas.height / h);
+  let seed = 173;
+  const random = () => (seed = seed * 16807 % 2147483647) / 2147483647;
+  const particles = Array.from({ length: 36 }, () => ({
+    x: random() * w, y: random() * h, size: 0.75 + random() * 1.68,
+    phase: random() * 6.28, rate: 0.55 + random(), drift: 5 + random() * 15,
+  }));
+  let frame = 0, lastPaint = 0, weight = 0, closed = false;
+  function paint(t) {
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = "white";
+    const n = 10 + Math.round(weight * 26);
+    for (let i = 0; i < n; i++) {
+      const p = particles[i];
+      const a = p.phase + t * p.rate;
+      const x = (p.x + t * p.drift * (0.35 + weight * 0.65)) % w;
+      const y = p.y + 3.8 * Math.sin(a);
+      ctx.globalAlpha = 0.45 + 0.24 * Math.sin(a * 1.7);
+      ctx.beginPath();
+      ctx.arc(x, y, p.size, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  function tick(now) {
+    if (closed || document.hidden || reduce.matches || !canvas.isConnected) return;
+    if (now - lastPaint >= 1000 / 32) {
+      paint(now * 0.001);
+      lastPaint = now;
+    }
+    frame = requestAnimationFrame(tick);
+  }
+  function sync() {
+    cancelAnimationFrame(frame);
+    if (closed || document.hidden) return;
+    if (reduce.matches) paint(0);
+    else frame = requestAnimationFrame(tick);
+  }
+  document.addEventListener("visibilitychange", sync);
+  reduce.addEventListener("change", sync);
+  sync();
+  return {
+    set(v) { weight = v; paint(reduce.matches ? 0 : performance.now() * 0.001); },
+    stop() {
+      closed = true;
+      cancelAnimationFrame(frame);
+      document.removeEventListener("visibilitychange", sync);
+      reduce.removeEventListener("change", sync);
+    },
+  };
+}
+
+export function effortTone(value) {
+  if (value === "persistent") return "persistent";
+  if (["max", "ultra", "xhigh"].includes(value)) return "deep";
+  if (["high", "medium"].includes(value)) return "blue";
+  return "soft";
+}
+
+// Use the native range for keyboard and accessibility. Keep a fractional
+// pointer position for the visual thumb and commit only the nearest supported
+// level, once. A system back gesture may cancel a touch midway through a drag.
+export function mountEffort(root, { choices, model, label, onModel, preview, commit, speed, onSpeed }) {
   const { levels, current, base } = choices;
   if (!levels.length) return () => {};
   const last = levels.length - 1;
   root.innerHTML = `<div class="effort-head">
+    ${speed ? '<button type="button" class="effort-fast">' + icon("lightning",18) + '</button>' : ""}
     <button type="button" class="effort-name"><strong></strong><span><em></em>${icon("right", 12)}</span></button>
-    <button type="button" class="effort-reset" aria-label="恢复本模型的默认档位">${icon("refresh", 17)}</button>
+    <button type="button" class="effort-reset" aria-label="恢复本模型的默认档位">${icon("undo", 20)}</button>
   </div>
   <div class="effort-bar">
-    <div aria-hidden="true" class="effort-track"><span></span><div class="effort-dots">${levels.map(() => "<i></i>").join("")}</div><b></b></div>
+    <div aria-hidden="true" class="effort-track">
+      <span class="effort-fill"><canvas></canvas></span>
+      <b>${icon("infinite", 21)}<span class="effort-meter"><i></i><i></i><i></i><i></i></span></b>
+    </div>
     <input type="range" min="0" max="${Math.max(last, 1)}" step="1" aria-label="思考强度" />
   </div>`;
   const name = root.querySelector(".effort-name");
   const reset = root.querySelector(".effort-reset");
+  const fast = root.querySelector(".effort-fast");
+  if (fast) {
+    fast.title = "模型速度 · " + speed.current.name + " " + speed.current.badge;
+    fast.setAttribute("aria-label", fast.title);
+    fast.setAttribute("aria-pressed", String(speed.current.id !== "default"));
+    fast.onclick = onSpeed;
+  }
   const bar = root.querySelector(".effort-bar");
   const input = bar.querySelector("input");
+  const stars = starField(bar.querySelector("canvas"));
   const readout = name.querySelector("strong");
   name.querySelector("em").textContent = model;
   name.setAttribute("aria-label", "选择模型 · " + model);
   name.onclick = onModel;
   reset.title = "恢复默认 · " + label(base);
   input.disabled = !last;
-  let selected = current;
-  const draw = (idx) => {
+  let selected, drag = null, closed = false;
+  const draw = (idx, pos = last ? idx / last : 0.5) => {
+    bar.style.setProperty("--step", String(pos));
+    if (selected === levels[idx]) return;
     selected = levels[idx];
     input.value = String(idx);
     input.setAttribute("aria-valuetext", label(selected));
     readout.textContent = label(selected);
     reset.disabled = selected === base;
-    bar.style.setProperty("--step", String(last ? idx / last : 0.5));
-    bar.querySelectorAll("i").forEach((dot, n) => dot.classList.toggle("passed", n <= idx));
+    root.dataset.tone = effortTone(selected);
+    bar.querySelectorAll(".effort-meter i").forEach((mark, i) => {
+      mark.classList.toggle("on", i < Math.round(1 + 3 * idx / (last || 1)));
+    });
+    stars.set(idx / (last || 1));
     preview(selected);
   };
+  const move = x => {
+    const pos = Math.max(0, Math.min(1, (x - drag.start) / drag.width));
+    draw(Math.round(pos * last), pos);
+  };
   draw(levels.indexOf(current));
-  let tracking = false;
-  // Removing a focused range can dispatch a final change before it detaches.
-  // The sheet commits once and is then closed, even on a failed write.
-  let closed = false;
   const save = () => {
     if (closed || selected === current || !root.contains(input)) return;
     closed = true;
     commit(selected);
   };
-  input.oninput = () => draw(input.valueAsNumber);
-  input.onpointerdown = event => {
-    if (!event.isPrimary || event.button !== 0) return;
-    tracking = true;
-    input.setPointerCapture?.(event.pointerId);
+  input.oninput = () => {
+    if (closed) return;
+    if (!drag) draw(input.valueAsNumber);
   };
-  input.onchange = () => { if (!tracking) save(); };
+  input.onpointerdown = event => {
+    if (closed || drag || !event.isPrimary || event.button !== 0 || !last) return;
+    event.preventDefault();
+    const rect = bar.getBoundingClientRect();
+    drag = { id: event.pointerId, start: rect.left + 18, width: Math.max(1, rect.width - 36) };
+    input.setPointerCapture(event.pointerId);
+    bar.classList.add("is-dragging");
+    move(event.clientX);
+  };
+  input.onpointermove = event => {
+    if (drag?.id === event.pointerId) move(event.clientX);
+  };
+  input.onchange = () => { if (!drag && !closed) { draw(input.valueAsNumber); save(); } };
   input.onpointerup = event => {
-    if (!event.isPrimary || !tracking) return;
-    tracking = false;
+    if (drag?.id !== event.pointerId) return;
+    move(event.clientX);
+    drag = null;
+    bar.classList.remove("is-dragging");
+    draw(levels.indexOf(selected));
     save();
   };
-  input.onpointercancel = input.onlostpointercapture = () => {
-    if (!tracking) return;
-    tracking = false;
+  input.onpointercancel = input.onlostpointercapture = event => {
+    if (drag?.id !== event.pointerId) return;
+    drag = null;
+    bar.classList.remove("is-dragging");
     draw(levels.indexOf(current));
   };
   reset.onclick = () => { draw(levels.indexOf(base)); save(); };
   return () => {
     closed = true;
-    tracking = false;
+    drag = null;
+    stars.stop();
     input.onchange = input.oninput = null;
     root.replaceChildren();
+    delete root.dataset.tone;
   };
 }
 

@@ -529,6 +529,11 @@ export function createThreadMetaStore({
       if (typeof patch.internal === "boolean") next.internal = patch.internal;
       if (typeof patch.model === "string" && patch.model.trim()) {
         next.model = patch.model.trim();
+        if (next.model !== prev.model) delete next.serviceTier;
+      }
+      if ("serviceTier" in patch) {
+        if (next.model && ["default", "priority", "ultrafast"].includes(patch.serviceTier)) next.serviceTier = patch.serviceTier;
+        else delete next.serviceTier;
       }
       if ("reasoningEffort" in patch) {
         const cleaned = cleanReasoningEffort(patch.reasoningEffort);
@@ -639,6 +644,7 @@ export function createThreadMetaStore({
         ...(meta.taskId ? { taskId: meta.taskId } : {}),
         ...(meta.cwd ? { cwd: meta.cwd } : {}),
         ...(meta.model ? { model: meta.model } : {}),
+        ...(meta.serviceTier ? { serviceTier: meta.serviceTier } : {}),
         ...(meta.reasoningEffort ? { reasoningEffort: meta.reasoningEffort } : {}),
         ...(meta.permissionMode ? { permissionMode: meta.permissionMode } : {}),
       };

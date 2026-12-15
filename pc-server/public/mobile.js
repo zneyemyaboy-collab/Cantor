@@ -1,4 +1,4 @@
-import { icon, effortChoices, preferenceChange, matchesThread, renderIcons, mountEffort, bindSheetNavigation } from "./mobile-dusk.js?v=20261215d1";
+import { icon, effortChoices, effortTone, speedChoices, preferenceChange, matchesThread, renderIcons, mountEffort, bindSheetNavigation } from "./mobile-dusk.js?v=20261215e2";
 import { createSessionState } from "./session-state.js";
 import { bindThreadMenu, groupConversations, copyMobileText, createThreadTitles } from "./mobile-conversation.js";
 import { createMobileBalance, balanceTime, readQuotaSnapshot } from "./mobile-balance.js?v=20261215d1";
@@ -257,6 +257,7 @@ const state = {
   newProvider: "codex",
   newModel: "",
   newEffort: "",
+  newServiceTier: "",
   newPermissionMode: "workspace",
   pickerMode: "",
   lightboxDownloadUrl: "",
@@ -643,6 +644,137 @@ function renderMobiusLoader(label = "正在加载会话…") {
   return `<div class="mobius-loader-wrap">${renderMobiusSvg({ mini: false })}<span class="mobius-loader-text">${escapeHtml(label)}</span></div>`;
 }
 
+const AGENT_CUBE_DOTS = (() => {
+  const pts = [];
+  for (let x = -1; x <= 1; x += 1) {
+    for (let y = -1; y <= 1; y += 1) {
+      for (let z = -1; z <= 1; z += 1) {
+        pts.push([x, y, z]);
+      }
+    }
+  }
+  return pts;
+})();
+
+const AGENT_CUBE_MOVES = [
+  { axis: 1, layer: 1, dir: 1 },
+  { axis: 0, layer: 1, dir: -1 },
+  { axis: 2, layer: 1, dir: 1 },
+  { axis: 1, layer: -1, dir: -1 },
+  { axis: 0, layer: -1, dir: 1 },
+  { axis: 2, layer: -1, dir: -1 },
+];
+
+let agentCubeRaf = 0;
+
+function drawAgentCubeFrame(canvas, nowMs) {
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  const cssSize = 22;
+  const pxSize = Math.round(cssSize * dpr);
+  if (canvas.width !== pxSize || canvas.height !== pxSize) {
+    canvas.width = pxSize;
+    canvas.height = pxSize;
+  }
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  ctx.clearRect(0, 0, pxSize, pxSize);
+
+  const tSec = nowMs * 0.001;
+  const cycleMs = 1050;
+  const moveIdx = Math.floor(nowMs / cycleMs) % AGENT_CUBE_MOVES.length;
+  const localT = (nowMs % cycleMs) / cycleMs;
+  const move = AGENT_CUBE_MOVES[moveIdx];
+  const twistFrac = localT < 0.72 ? (localT / 0.72) : 1;
+  const eased = twistFrac < 0.5
+    ? 4 * twistFrac * twistFrac * twistFrac
+    : 1 - Math.pow(-2 * twistFrac + 2, 3) / 2;
+  const sliceAngle = eased * (Math.PI * 0.5) * move.dir;
+  const cs = Math.cos(sliceAngle);
+  const sn = Math.sin(sliceAngle);
+
+  // Smooth continuous 3D tumble
+  const gY = tSec * 0.72;
+  const gX = 0.54 + Math.sin(tSec * 0.48) * 0.24;
+  const gZ = Math.cos(tSec * 0.36) * 0.14;
+  const cy = Math.cos(gY), sy = Math.sin(gY);
+  const cx = Math.cos(gX), sx = Math.sin(gX);
+  const cz = Math.cos(gZ), sz = Math.sin(gZ);
+
+  const projected = [];
+  for (let i = 0; i < AGENT_CUBE_DOTS.length; i += 1) {
+    let x = AGENT_CUBE_DOTS[i][0];
+    let y = AGENT_CUBE_DOTS[i][1];
+    let z = AGENT_CUBE_DOTS[i][2];
+
+    // Apply Rubik's 90-degree slice twist to the active 9-dot face
+    if (move.axis === 0 && x === move.layer) {
+      const ny = y * cs - z * sn;
+      const nz = y * sn + z * cs;
+      y = ny; z = nz;
+    } else if (move.axis === 1 && y === move.layer) {
+      const nx = x * cs + z * sn;
+      const nz = -x * sn + z * cs;
+      x = nx; z = nz;
+    } else if (move.axis === 2 && z === move.layer) {
+      const nx = x * cs - y * sn;
+      const ny = x * sn + y * cs;
+      x = nx; y = ny;
+    }
+
+    // Global 3D orientation (Y -> X -> Z)
+    const x1 = x * cy + z * sy;
+    const z1 = -x * sy + z * cy;
+    const y2 = y * cx - z1 * sx;
+    const z2 = y * sx + z1 * cx;
+    const x3 = x1 * cz - y2 * sz;
+    const y3 = x1 * sz + y2 * cz;
+
+    const persp = 4.2 / (4.2 - z2);
+    const screenX = pxSize * 0.5 + x3 * pxSize * 0.215 * persp;
+    const screenY = pxSize * 0.5 + y3 * pxSize * 0.215 * persp;
+    projected.push({ x: screenX, y: screenY, z: z2 });
+  }
+
+  projected.sort((a, b) => a.z - b.z);
+
+  const accentHex = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#D97757";
+  const rgb = hexToRgb(accentHex);
+
+  for (let i = 0; i < projected.length; i += 1) {
+    const p = projected[i];
+    const depth = Math.max(0, Math.min(1, (p.z + 1.85) / 3.7));
+    const radius = dpr * (0.78 + depth * 0.88);
+    const alpha = 0.22 + depth * 0.78;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${alpha.toFixed(3)})`;
+    ctx.fill();
+  }
+}
+
+function stopAgentCubeLoop() {
+  if (agentCubeRaf) {
+    cancelAnimationFrame(agentCubeRaf);
+    agentCubeRaf = 0;
+  }
+}
+
+function ensureAgentCubeLoop() {
+  if (agentCubeRaf) return;
+  const tick = (now) => {
+    const box = $("liveTurnBox");
+    const canvas = box && !box.hidden ? box.querySelector(".agent-cube-canvas") : null;
+    if (!canvas || document.visibilityState === "hidden") {
+      agentCubeRaf = 0;
+      return;
+    }
+    drawAgentCubeFrame(canvas, now);
+    agentCubeRaf = requestAnimationFrame(tick);
+  };
+  agentCubeRaf = requestAnimationFrame(tick);
+}
+
 function formatElapsedCompact(ms) {
   const sec = Math.floor(Math.max(0, Number(ms) || 0) / 1000);
   if (sec < 3) return "";
@@ -709,7 +841,7 @@ function renderAgentWorkingIndicator(phaseText, elapsedLabel = "") {
   const elapsed = String(elapsedLabel || "").trim();
   return `
     <div class="live-phase-row">
-      <span class="activity-wave" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+      <canvas class="agent-cube-canvas" width="44" height="44" aria-hidden="true"></canvas>
       <span class="live-phase-text agent-working-text">${escapeHtml(clean)}</span>
       <span class="live-phase-elapsed agent-working-elapsed"${elapsed ? "" : " hidden"}>${escapeHtml(elapsed)}</span>
     </div>
@@ -5450,9 +5582,10 @@ function controlContext(scope) {
   const modelId = entry?.id || model;
   const permission = (chat ? t.permissionMode : state.newPermissionMode) || "workspace";
   const choices = effortChoices(entry, chat ? t.reasoningEffort : state.newEffort);
-  const title = shortModelDisplay(provider, modelId, profileId);
+  const speed = provider === "codex" ? speedChoices(entry, chat ? t.serviceTier : state.newServiceTier) : null;
+  const title = shortModelDisplay(provider, modelId, profileId).replace(/^(GPT-\d+(?:\.\d+)?)-(Astra|Sol)\b/i, "$1 $2");
   const cwd = chat ? t.cwd : $("newCwdInput").value;
-  return { scope, threadId: t?.id, provider, profileId, modelId, title, permission, choices, cwd };
+  return { scope, threadId: t?.id, provider, profileId, modelId, title, permission, choices, speed, cwd };
 }
 
 function paintChips(ctx) {
@@ -5467,6 +5600,19 @@ function paintChips(ctx) {
   effort.hidden = !choices.levels.length;
   const pending = effort.dataset.preview;
   const display = effortShortLabel(pending || choices.current);
+  const controls = $(scope + "ControlsRow");
+  controls.toggleAttribute("data-joined", provider === "codex" && !effort.hidden);
+  controls.dataset.tone = effortTone(pending || choices.current);
+  const speed = $(scope + "SpeedChip");
+  speed.hidden = !ctx.speed;
+  speed.disabled = busy;
+  if (ctx.speed) {
+    const { current, supported } = ctx.speed;
+    $(scope + "SpeedLabel").textContent = supported ? current.badge : "速度";
+    speed.toggleAttribute("data-active", supported && current.id !== "default");
+    speed.title = supported ? "模型速度 · " + current.name + " " + current.badge : "查看模型速度";
+    speed.setAttribute("aria-label", speed.title);
+  }
   $(scope + "EffortLabel").textContent = display;
   effort.setAttribute("aria-label", "思考强度 · " + display);
   const perm = $(scope + "PermChip");
@@ -6296,6 +6442,7 @@ function renderChatStream({ forceDom = false } = {}) {
 }
 
 function clearLiveTurnBox() {
+  stopAgentCubeLoop();
   clearTimeout(liveTurnRenderTimer);
   liveTurnRenderTimer = 0;
   state.lastLiveBodyHtml = "";
@@ -6482,18 +6629,23 @@ function renderLiveTurn() {
     const startedAtMs = ensureLiveStartedAt(t.id, lastTurnStarted);
     const elapsedMs = Math.max(0, Date.now() - startedAtMs);
     const elapsedLabel = formatElapsedCompact(elapsedMs);
+    const existingCanvas = workEl.querySelector(".agent-cube-canvas");
     const existingLabel = workEl.querySelector(".agent-working-text");
     const existingElapsed = workEl.querySelector(".agent-working-elapsed");
-    if (existingLabel && existingElapsed) {
+    if (existingCanvas && existingLabel && existingElapsed) {
       if (existingLabel.textContent !== displayPhase) existingLabel.textContent = displayPhase;
       if (existingElapsed.textContent !== elapsedLabel) existingElapsed.textContent = elapsedLabel;
       existingElapsed.hidden = !elapsedLabel;
     } else {
       workEl.innerHTML = renderAgentWorkingIndicator(displayPhase, elapsedLabel);
+      const c = workEl.querySelector(".agent-cube-canvas");
+      if (c) drawAgentCubeFrame(c, performance.now());
     }
     box.hidden = false;
+    ensureAgentCubeLoop();
   } else {
     if (workEl.innerHTML) workEl.innerHTML = "";
+    stopAgentCubeLoop();
     box.hidden = false;
   }
   scrollChatToBottomIfAuto();
@@ -7096,11 +7248,12 @@ function pickerOption(value, label, note, selected, symbol = "", tag = "") {
 function placeEffort() {
   if (!pickerOwner || !state.pickerMode.endsWith("-effort")) return;
   const anchor = $(pickerOwner.scope + "EffortChip");
-  const composer = anchor.closest(".compose-card");
   const panel = $("pickerSheetBackdrop");
   const viewport = panel.getBoundingClientRect();
-  const bottom = Math.max(12, Math.min(viewport.height - 134,
-    viewport.bottom - composer.getBoundingClientRect().top + 10));
+  const rect = anchor.getBoundingClientRect();
+  const right = Math.max(10, Math.min(viewport.width - 330, viewport.right - rect.right));
+  panel.style.setProperty("--effort-right", Math.round(right) + "px");
+  const bottom = Math.max(12, Math.min(viewport.height - 134, viewport.bottom - rect.top + 9));
   panel.style.setProperty("--effort-bottom", Math.round(bottom) + "px");
 }
 
@@ -7118,10 +7271,12 @@ function showEffort(ctx) {
   $("pickerSheetTitle").textContent = "思考强度";
   chip.setAttribute("aria-expanded", "true");
   unmountEffort = mountEffort(root, {
-    choices, model: title, label: effortShortLabel,
+    choices, model: title, label: effortShortLabel, speed: ctx.speed,
+    onSpeed: () => void chooseSpeed(ctx),
     onModel: () => void openPickerSheet(scope + "-model"),
     preview: value => {
       chip.dataset.preview = value;
+      $(scope + "ControlsRow").dataset.tone = effortTone(value);
       $(scope + "EffortLabel").textContent = effortShortLabel(value);
     },
     commit: value => void applyPickerValue(value),
@@ -7133,7 +7288,31 @@ function showEffort(ctx) {
   (slider.disabled ? root.querySelector("button") : slider).focus({ preventScroll: true });
 }
 
-async function openPickerSheet(mode) {
+function chooseSpeed(ctx) {
+  if (!contextStillOpen(ctx) || !ctx.speed) return closePickerSheet();
+  const { choices, current } = ctx.speed;
+  if (choices.length !== 2) return openPickerSheet(ctx.scope + "-speed");
+  state.pickerMode = ctx.scope + "-speed";
+  return applyPickerValue(choices.find(item => item.id !== current.id).id);
+}
+
+function renderSpeedChoices(ctx, list) {
+  if (!ctx.speed) return closePickerSheet();
+  const { choices, current, supported } = ctx.speed;
+  if (!supported) {
+    const entry = findModelEntry(ctx.provider, ctx.modelId, ctx.profileId);
+    const note = Array.isArray(entry?.serviceTiers) ? "当前模型或账号没有可切换的加速档位。" :
+      "电脑端尚未返回速度选项。请在后台更新后重新读取。";
+    list.innerHTML = '<div class="speed-unavailable">' + note + '</div>' +
+      '<button type="button" class="secondary-full-btn" data-reload-speeds>重新读取</button>';
+    return;
+  }
+  list.innerHTML = choices.map(item => pickerOption(item.id, item.name,
+    item.note, item.id === current.id, item.id === "default" ? "clock" : "lightning")).join("");
+  list.insertAdjacentHTML("beforeend", '<div class="speed-unavailable">从下一轮开始生效，当前任务继续运行。</div>');
+}
+
+async function openPickerSheet(mode, force = false) {
   if (state.pickerMode) closePickerSheet(false);
   const [scope, type] = mode.split("-");
   let ctx = controlContext(scope);
@@ -7151,7 +7330,8 @@ async function openPickerSheet(mode) {
   const permission = type === "perm";
   sub.hidden = links.hidden = type === "effort";
   if (type !== "effort") {
-    title.textContent = permission ? "执行权限" : "选择模型";
+    frame.classList.toggle("is-speed", type === "speed");
+    title.textContent = permission ? "执行权限" : type === "speed" ? "模型速度" : "选择模型";
     sub.innerHTML = pickerSummary(ctx, permission);
     links.innerHTML = pickerLinks(ctx, type);
     frame.hidden = false;
@@ -7164,8 +7344,8 @@ async function openPickerSheet(mode) {
       opt.id === "workspace" ? "推荐" : "")).join("");
     return;
   }
-  if (type === "model") list.innerHTML = '<div class="empty-state">正在读取模型…</div>';
-  const models = await ensureModelsLoaded(provider, { profileId });
+  if (type === "model" || type === "speed") list.innerHTML = '<div class="empty-state">正在读取模型…</div>';
+  const models = await ensureModelsLoaded(provider, { profileId, force });
   if (version !== pickerVersion) return;
   if (!contextStillOpen(ctx)) return closePickerSheet();
   ctx = pickerOwner = controlContext(scope);
@@ -7174,6 +7354,7 @@ async function openPickerSheet(mode) {
     return;
   }
   links.innerHTML = pickerLinks(ctx, type);
+  if (type === "speed") return renderSpeedChoices(ctx, list);
   list.innerHTML = models.map(m => {
     const levels = effortChoices(m).levels;
     const note = levels.length ? "思考 · " + levels.map(effortShortLabel).join(" / ") : m.description || "";
@@ -7189,7 +7370,7 @@ function closePickerSheet(restore = true) {
   const mode = state.pickerMode;
   pickerOwner = null;
   $("pickerSheetBackdrop").hidden = true;
-  $("pickerSheetBackdrop").classList.remove("is-effort");
+  $("pickerSheetBackdrop").classList.remove("is-effort", "is-speed");
   state.pickerMode = "";
   const dispose = unmountEffort;
   unmountEffort = null;
@@ -7204,7 +7385,7 @@ function closePickerSheet(restore = true) {
     delete chip.dataset.preview;
     paintChips(controlContext(ctx.scope));
   }
-  if (restore && ctx) document.querySelector('.composer-controls [data-pick-mode="' + mode + '"]')?.focus({ preventScroll: true });
+  if (restore && ctx) document.querySelector('[data-pick-mode="' + mode + '"]')?.focus({ preventScroll: true });
 }
 
 function confirmPermission(value, ctx) {
@@ -7231,26 +7412,35 @@ async function applyPickerValue(value, confirmed = false) {
   const type = mode.split("-")[1];
   const now = controlContext(scope);
   if (now.modelId !== ctx.modelId || now.permission !== ctx.permission ||
-      now.choices.current !== ctx.choices.current || preferenceSaves.has(threadId)) {
+      now.choices.current !== ctx.choices.current || now.speed?.current.id !== ctx.speed?.current.id || preferenceSaves.has(threadId)) {
     closePickerSheet();
     showToast("会话配置已变化，请重新选择");
     return;
   }
+  if (type === "speed" && (!now.speed?.supported || !now.speed.choices.some(s => s.id === value))) return closePickerSheet();
   if (type === "perm" && !PERMISSION_OPTIONS.some(p => p.id === value)) return;
   if (type === "perm" && !confirmed && ["full", "turbo"].includes(value) && value !== ctx.permission) {
     confirmPermission(value, ctx);
     return;
   }
   closePickerSheet();
-  if ((type === "perm" && value === ctx.permission) || (type === "effort" && value === ctx.choices.current)) return;
+  if ((type === "perm" && value === ctx.permission) || (type === "effort" && value === ctx.choices.current) ||
+      (type === "speed" && value === ctx.speed.current.id)) return;
   const entry = findModelEntry(provider, type === "model" ? value : ctx.modelId, profileId);
   if (type === "model" && !entry) return showToast("该模型已不可用，请重新选择");
   const t = scope === "chat" ? state.activeThread : { reasoningEffort: state.newEffort };
-  const change = preferenceChange(type, value, t, entry);
+  const change = type === "speed"
+    ? { serviceTier: value, model: ctx.modelId }
+    : preferenceChange(type, value, t, entry);
+  const speedMsg = type === "speed" ? (value === "default" ?
+    "已恢复标准速度" : "已选择" + ctx.speed.choices.find(s => s.id === value).badge + "加速，会消耗更多额度") : "";
   if (!change) return showToast("此档位不可用，请重新选择");
   if (scope === "new") {
+    if (change.model && change.model !== state.newModel) state.newServiceTier = "";
+    if (change.serviceTier) state.newServiceTier = change.serviceTier;
+    if (speedMsg) showToast(speedMsg);
     if (change.model) state.newModel = change.model;
-    state.newEffort = change.effort;
+    if (change.effort !== undefined) state.newEffort = change.effort;
     if (change.permissionMode) state.newPermissionMode = change.permissionMode;
     renderNewControlChips();
     return;
@@ -7265,11 +7455,15 @@ async function applyPickerValue(value, confirmed = false) {
     const res = await apiPost("/api/thread/prefs", { threadId, ...change });
     invalidateSnapshot(threadId);
     const saved = res?.prefs || {};
+    if (change.serviceTier && saved.serviceTier !== change.serviceTier) throw new Error("电脑端没有确认速度更改");
     if (state.activeThread?.id === threadId) {
       const current = state.activeThread;
+      if (change.model && change.model !== current.model) current.serviceTier = "";
+      if (saved.serviceTier !== undefined) current.serviceTier = saved.serviceTier;
+      if (speedMsg) showToast(speedMsg);
       if (change.model) current.model = saved.model || change.model;
       if (change.permissionMode) current.permissionMode = saved.permissionMode || change.permissionMode;
-      current.reasoningEffort = saved.reasoningEffort ?? change.effort;
+      current.reasoningEffort = saved.reasoningEffort ?? change.effort ?? current.reasoningEffort;
       if (res?.autoApprovedCount > 0) showToast(`已切换并自动放行 ${res.autoApprovedCount} 项待审批`);
     }
   } catch (err) {
@@ -8131,11 +8325,12 @@ async function submitNewTask() {
   const provider = state.newProvider;
   const model = state.newModel;
   const effort = state.newEffort;
+  const serviceTier = state.newServiceTier;
   const permission = state.newPermissionMode;
   const draft = { text: rawPrompt, attachments: attachSnapshot };
   const unchanged = () => version === newTaskVersion && view === viewVersion &&
     provider === state.newProvider && !$("newSheetBackdrop").hidden &&
-    model === state.newModel && effort === state.newEffort && permission === state.newPermissionMode &&
+    model === state.newModel && effort === state.newEffort && serviceTier === state.newServiceTier && permission === state.newPermissionMode &&
     cwd === $("newCwdInput").value.trim() &&
     sameDraft(draft, $("newPromptInput").value.trim(), state.newAttachments);
 
@@ -8161,6 +8356,7 @@ async function submitNewTask() {
       images,
       model: model || "",
       effort: effort || "",
+      ...(provider === "codex" && serviceTier ? { serviceTier } : {}),
       permissionMode: permission || "workspace",
     });
     if (!unchanged()) {
@@ -8171,6 +8367,7 @@ async function submitNewTask() {
     const newThread = res?.thread || null;
     const newId = newThread?.id || res?.threadId || res?.id || "";
     $("newPromptInput").value = "";
+    state.newServiceTier = "";
     clearAttachments("new");
     closeNewSheet();
     void refreshThreads();
@@ -8203,6 +8400,7 @@ async function submitNewTask() {
           name: prompt.slice(0, 42),
           model: model || "",
           reasoningEffort: effort || "",
+          ...(serviceTier ? { serviceTier } : {}),
           permissionMode: permission || "workspace",
           live: true,
           turns: [],
@@ -10389,6 +10587,8 @@ function bindSseEvents(listen) {
       applyThreadFlags(threadId, prefs);
       invalidateSnapshot(threadId);
       if (state.activeThread?.id === threadId && prefs) {
+        if (prefs.model && prefs.model !== state.activeThread.model) state.activeThread.serviceTier = "";
+        if (prefs.serviceTier !== undefined) state.activeThread.serviceTier = prefs.serviceTier;
         if (prefs.model !== undefined) state.activeThread.model = prefs.model;
         if (prefs.reasoningEffort !== undefined) state.activeThread.reasoningEffort = prefs.reasoningEffort;
         if (prefs.permissionMode) state.activeThread.permissionMode = prefs.permissionMode;
@@ -11148,6 +11348,7 @@ function bindEvents() {
     openQuotaSheet();
   });
   $("pickerOptionsList")?.addEventListener("click", (e) => {
+    if (e.target.closest("[data-reload-speeds]") && pickerOwner) return void openPickerSheet(pickerOwner.scope + "-speed", true);
     const confirm = e.target.closest("[data-confirm-permission]");
     if (confirm) return void applyPickerValue(confirm.dataset.confirmPermission, true);
     const opt = e.target.closest("[data-pick-val]");
@@ -11554,6 +11755,7 @@ function bindEvents() {
     state.newProvider = btn.dataset.provider || "codex";
     state.newModel = "";
     state.newEffort = "";
+    state.newServiceTier = "";
     renderNewControlChips();
     $("newProviderSeg").querySelectorAll(".seg-btn").forEach((el) => {
       el.setAttribute("aria-pressed", String(el.dataset.provider === state.newProvider));
@@ -11930,9 +12132,11 @@ function bindEvents() {
           .catch(() => {});
       }
       ensureMobiusLoaderLoop();
+      if ($("liveTurnBox")?.querySelector(".agent-cube-canvas")) ensureAgentCubeLoop();
     } else {
       pauseMediaElements(document);
       stopMobiusLoaderLoop();
+      stopAgentCubeLoop();
     }
   });
 

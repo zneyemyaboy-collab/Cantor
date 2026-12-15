@@ -17,7 +17,7 @@ Object.assign(first, {name:"山谷晨雾 · 两版选图", cwd:"C:/workspace/山
       {type:"agentMessage",phase:"final_answer",id:"final",text:"两版都准备好了。清晨版的远山更淡，黄昏版的湖面多了一层暖光。\n\n建议用第一张做封面，标题放在左上角。"}
     ]}]});
 const now = Math.floor(Date.now()/1000);
-Object.assign(second,{name:"秋日画册 · 导出印刷版",cwd:first.cwd,live:true,startedAt:now-263,updatedAt:now-34});
+Object.assign(second,{name:"秋日画册 · 导出印刷版",model:"model-a",reasoningEffort:"persistent",cwd:first.cwd,live:true,startedAt:now-263,updatedAt:now-34});
 const sample = (provider, name, workspace, age, live=false)=>({
   id:provider+":"+age, provider, profileId:provider, cwd:"C:/workspace/"+workspace, live,
   startedAt:now-age, name, lastTurnStatus:live?"inProgress":"completed", updatedAt:now-age, turns:[]
@@ -49,7 +49,8 @@ const ds={provider:"deepseek",profileId:"deepseek",credits:{formatted:"¥26.80",
   source:"dsh-snapshot",canRefreshBalance:true,stale:true,planLabel:"按量计费",statusTone:"ok"};
 quotas.push(ds);
 const defaults=[
- {id:"model-a",displayName:"GPT-6.3-Astra",isDefault:true,supportedReasoningEfforts:["low","medium","high","xhigh","persistent"],defaultReasoningEffort:"high"},
+ {id:"model-a",displayName:"GPT-6.3-Astra",isDefault:true,supportedReasoningEfforts:["low","medium","high","xhigh","max","ultra","persistent"],defaultReasoningEffort:"high",
+  serviceTiers:[{id:"priority",name:"Fast",description:"2x speed, increased usage"}]},
  {id:"lite",displayName:"GPT Mini",supportedReasoningEfforts:["low","medium"],defaultReasoningEffort:"medium"},
  {id:"fixed",displayName:"Studio",description:"使用内置配置"},
 ];
@@ -77,7 +78,7 @@ window.fetch=async (path,opt={})=>{
   }
   if(api==="/api/thread/file" && opt.method==="HEAD")
     return new Response(null,{headers:{"content-length":"5260"}});
-  if(api==="/api/thread/activity" && url.searchParams.get("threadId")===second.id)
+  if(api==="/api/thread/activity" && url.searchParams.get("id")===second.id)
     return ok({live:true,changed:false,queuedTurns:[]});
   if(api==="/api/threads" && url.searchParams.get("archived")==="1")return ok({threads:[{...arch,archived:true}]});
   if(api==="/api/notifications/config")return ok({config:{enabled:true,...body},recentNotices:inbox});
@@ -87,9 +88,11 @@ window.fetch=async (path,opt={})=>{
     const t=f.threads.find(x=>x.id===body.threadId);
     if(!t)return ok({},404);
     if(body.permissionMode)t.permissionMode=body.permissionMode;
+    if(body.model && body.model!==t.model) delete t.serviceTier;
     if(body.model)t.model=body.model;
-    t.reasoningEffort=body.effort;
-    return ok({ok:true,prefs:{model:t.model,permissionMode:t.permissionMode,reasoningEffort:t.reasoningEffort}});
+    if(body.serviceTier)t.serviceTier=body.serviceTier;
+    if("effort" in body)t.reasoningEffort=body.effort;
+    return ok({ok:true,prefs:{model:t.model,serviceTier:t.serviceTier,permissionMode:t.permissionMode,reasoningEffort:t.reasoningEffort}});
   }
   return fallback(path,opt);
 };
@@ -119,7 +122,7 @@ def check_dusk(page, width, dark, prefix, errors, screens):
         assert not errors, (name, errors[:3])
         if screens:
             page.wait_for_timeout(110)
-            page.screenshot(path=str(screens / f"Cantor_暮色实装_{theme}_{name}_v1.png"), animations="disabled")
+            page.screenshot(path=str(screens / f"Cantor_思考与速度_{theme}_{name}_v2.png"), animations="disabled")
 
     def prefs(n):
         wait(f"fixture.prefWrites.length>={n}")
@@ -210,11 +213,15 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     slider.press("End")
     wait("document.querySelector('#newEffortLabel').textContent==='持续'")
     click("#newEffortChip")
+    assert slider.get_attribute("max") == "6"
+    assert loc(".effort-track b svg").is_visible()
+    assert loc(".effort-track").bounding_box()["height"] == 30
     click(".effort-reset")
     assert loc("#newEffortLabel").inner_text() == "高"
     click('#newProviderSeg [data-provider="deepseek"]')
     wait("document.querySelector('#newModelLabel').textContent==='DeepSeek V4'")
     click("#newEffortChip")
+    assert not loc(".effort-fast").count() and loc("#newSpeedChip").is_hidden()
     assert slider.get_attribute("max") == "3"
     slider.press("Home")
     assert loc("#newEffortLabel").inner_text() == "关闭"
@@ -226,7 +233,7 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     click(".effort-name")
     click("[data-pick-val=gemini]")
     click('#newProviderSeg [data-provider="codex"]')
-    wait("document.querySelector('#newModelLabel').textContent==='GPT-6.3-Astra'")
+    wait("document.querySelector('#newModelLabel').textContent==='GPT-6.3 Astra'")
     assert loc("#newEffortLabel").inner_text() == "高"
     click("#newSettingsBtn")
     snap("15_会话设置")
@@ -261,11 +268,20 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     ev("delete window.HarmonyBridge")
     click("#backBtn")
     click('[data-open-thread="codex:b:sample"]')
-    loc(".activity-wave").first.wait_for()
-    assert loc(".activity-wave").count()==1
+    cube = loc("#liveTurnBox .agent-cube-canvas")
+    cube.wait_for()
+    assert cube.count()==1 and not loc(".activity-wave").count()
+    assert cube.bounding_box()["width"]==20
+    assert cube.evaluate("""async el => {
+      const first=el.toDataURL();
+      await new Promise(done=>setTimeout(done,180));
+      return el.isConnected && first!==el.toDataURL() &&
+        el.getContext('2d').getImageData(0,0,el.width,el.height).data.some(v=>v>0)
+    }""")
     if screens:
         loc("#toast").wait_for(state="hidden")
     snap("31_运行中")
+    assert cube.is_visible() and loc("#stopBtn").is_visible()
     click("#backBtn")
     click("#wechatImportBtn")
     click('[data-wx-selection="record"]')
@@ -362,23 +378,52 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     page.mouse.up()
     assert prefs(1)["effort"] == "persistent"
     cdp.detach()
+    click("#chatEffortChip")
+    assert loc(".effort-name em").inner_text() == "GPT-6.3 Astra"
+    assert loc(".effort-name strong").inner_text() == "持续"
+    assert loc(".effort-track b svg").is_visible()
+    assert slider.get_attribute("max") == "6"
+    panel = loc("#pickerSheetBackdrop .sheet-panel").bounding_box()
+    assert panel["height"] == 122 and panel["width"] == min(width-20,320), panel
+    thumb = loc(".effort-track b").bounding_box()
+    assert abs(thumb["x"] + 17.5 - panel["x"] - panel["width"] + 34) < 1
+    assert abs(thumb["y"] + 17.5 - panel["y"] - 91) < 1
+    assert loc(".effort-fill canvas").evaluate("""async el => {
+      const old = el.toDataURL();
+      await new Promise(done=>setTimeout(done,180));
+      return el.toDataURL()!==old;
+    }""")
+    snap("32_持续")
+    click(".effort-fast")
+    fast = prefs(2)
+    assert fast["serviceTier"]=="priority" and "effort" not in fast and "permissionMode" not in fast
+    assert loc("#chatEffortLabel").inner_text()=="持续"
+    assert loc("#chatSpeedLabel").inner_text()=="2×"
+    if screens:
+        loc("#toast").wait_for(state="hidden")
+    click("#chatSpeedChip")
+    loc('[data-pick-val="default"]').wait_for()
+    snap("33_速度")
+    click('[data-pick-val="default"]')
+    assert prefs(3)["serviceTier"]=="default"
+    assert loc("#chatSpeedLabel").inner_text()=="1×"
     click("#chatPermChip")
     click('[data-pick-val="safe"]')
-    assert prefs(2)["effort"] == "persistent"
+    assert prefs(4)["effort"] == "persistent"
     click("#chatEffortChip")
     click(".effort-name")
     click('[data-pick-val="lite"]')
-    assert prefs(3)["effort"] == "medium"
+    assert prefs(5)["effort"] == "medium"
     click("#chatEffortChip")
     assert slider.get_attribute("max") == "1"
     ev("fixture.rejectPrefs=true")
     slider.tap(position={"x": 3, "y": 18})
-    assert prefs(4)["effort"] == "low"
+    assert prefs(6)["effort"] == "low"
     assert loc("#chatEffortLabel").inner_text() == "中"
     ev("fixture.rejectPrefs=false")
     click("#chatModelChip")
     click('[data-pick-val="fixed"]')
-    assert prefs(5)["effort"] == ""
+    assert prefs(7)["effort"] == ""
     assert loc("#chatEffortChip").is_hidden()
     click("#chatMore")
     click("#renameThread")
@@ -405,4 +450,4 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     assert ev("!fixture.errors.length")
     assert not errors, errors
     print(json.dumps({"dusk":True, "width":width, "relay":bool(prefix), "views":len(views),
-                      "prefWrites":5, "errors":errors, "ok":True}), flush=True)
+                      "prefWrites":len(ev("fixture.prefWrites")), "errors":errors, "ok":True}), flush=True)

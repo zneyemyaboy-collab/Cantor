@@ -336,6 +336,12 @@ rl.on("line", (line) => {
   }
 
   const { id, method, params = {} } = msg;
+  if (method === "turn/start" || method === "turn/steer") {
+    const log = resolve(process.env.CODEX_HOME || "", ".mock-tier-trace");
+    if (existsSync(log)) appendFileSync(log, JSON.stringify({
+      method, tier: params.serviceTierForTurn, persistent: params.serviceTier, effort: params.effort,
+    }) + "\n");
+  }
   if (method === "initialized") return;
 
   if (method === "initialize") {
@@ -362,6 +368,7 @@ rl.on("line", (line) => {
             id: "gpt-5.4",
             model: "gpt-5.4",
             displayName: "gpt-5.4",
+            serviceTiers: [{ id: "priority", name: "Fast", description: "2x speed, increased usage" }],
             isDefault: true,
             defaultReasoningEffort: "medium",
             supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "medium" }, { reasoningEffort: "high" }],

@@ -6,6 +6,7 @@
 
 ### Added
 
+- Check model speed at the top right of a Codex conversation or use the lightning button in the reasoning picker. Faster speeds use more of your allowance and apply from the next turn.
 - The Dusk mobile interface adds conversation search, collapsible groups, side-by-side image review and a preview of merged WeChat records before import.
 - Copy your messages on mobile. A single copy button below each final assistant reply preserves line breaks, code and tables. Tap the conversation title or the list’s “…” menu to rename, pin within a group, flag for follow-up, archive or restore a conversation.
 - The mobile home screen separates conversations awaiting a reply from running and completed ones. Queued, failed and interrupted tasks are labeled. Tasks started directly in DeepSeek Harness on your computer now show their status on mobile while you review progress or write a draft.
@@ -22,6 +23,7 @@
 
 ### Improved
 
+- Restored the animated dot cube while a model is working. The reasoning slider follows the model’s supported levels, shows violet particles and ∞ on Persistent, and has a reset button at the top right.
 - Tap the reasoning level below the composer and drag to adjust it. Changes are saved on release. Model, permission, notification, usage, connection and appearance settings now share a consistent layout.
 - Landscape and portrait images placed side by side now share the same height. In a group of three, the larger image lines up with the two smaller ones. All images keep their original proportions.
 - Codex and Antigravity share the same expandable activity summaries. The latest message appears without a progress label or update count. Intermediate images appear below the summary as results arrive. Paired views use thumbnails, open larger previews on tap and preserve the originals for download. Long timelines load on demand. Final answers, questions and attachments stay separate.

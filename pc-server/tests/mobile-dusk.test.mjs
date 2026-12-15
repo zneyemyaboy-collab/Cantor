@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
-import { effortChoices, preferenceChange, matchesThread, icon } from "../public/mobile-dusk.js";
+import { effortChoices, effortTone, speedChoices, preferenceChange, matchesThread, icon } from "../public/mobile-dusk.js";
 import { balanceTime } from "../public/mobile-balance.js";
 
 const options = { supportedReasoningEfforts: [
@@ -83,4 +83,20 @@ test("notification clicks never activate a different instance, similar path or o
   assert.equal(new URL(newWindow).pathname, "/i/line-1/m");
   assert.equal(new URL(newWindow).searchParams.get("thread"), id);
   assert.deepEqual(await clicked(origin + "/", [target], ""), [origin + "/m"]);
+});
+
+test("model speeds reflect catalog capabilities without inventing rates or inheriting unavailable tiers", () => {
+  assert.equal(effortTone("persistent"), "persistent");
+  assert.equal(speedChoices(null).supported, false);
+  const catalog = { serviceTiers: [
+    { id: "priority", description: "2x speed, increased usage" }, { id: "priority" },
+    { id: "ultrafast" }, { id: "unknown" },
+  ] };
+  const speed = speedChoices(catalog, "priority");
+  assert.equal(speed.current.badge, "2×");
+  assert.deepEqual(speed.choices.map(c => c.id), ["default", "priority", "ultrafast"]);
+  assert.equal(speedChoices(catalog, "ultrafast").current.badge, "极速");
+  assert.equal(speedChoices({ serviceTiers: [] }, "priority").current.id, "default");
+  assert.equal(speedChoices({ ...catalog, defaultServiceTier: "priority" }).current.id, "priority");
+  assert.equal(speedChoices({ ...catalog, defaultServiceTier: "priority" }, "default").current.id, "default");
 });
