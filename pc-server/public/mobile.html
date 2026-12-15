@@ -26,8 +26,8 @@
   </script>
   <link rel="stylesheet" href="./fonts/antigravity-fonts.css?v=20261212m20" />
   <link rel="stylesheet" href="./mobile.css?v=20261215m91" />
-  <link rel="stylesheet" href="./mobile-dusk.css?v=20261215e2" />
-  <link rel="modulepreload" href="./mobile-dusk.js?v=20261215e2" />
+  <link rel="stylesheet" href="./mobile-dusk.css?v=20261215e3" />
+  <link rel="modulepreload" href="./mobile-dusk.js?v=20261215e3" />
 </head>
 <body>
   <div id="app" class="app">
@@ -97,7 +97,6 @@
           </span>
         </button>
         <div class="chat-header-right">
-            <button type="button" id="chatSpeedChip" class="model-speed" data-pick-mode="chat-speed" aria-label="模型速度" aria-haspopup="dialog" hidden><span data-icon="lightning" data-size="15"></span><span id="chatSpeedLabel"></span></button>
           <button type="button" id="chatQuotaBtn" class="chat-quota-btn" aria-label="额度与余额" title="额度与余额">
             <span class="quota-ring" aria-hidden="true"></span>
             <span id="chatQuotaLabel" class="chat-quota-label">额度</span>
@@ -204,10 +203,7 @@
         <div class="page-title">
           <button type="button" class="icon-btn" id="closeNewSheetBtn" aria-label="返回" title="返回" data-icon="back"></button>
           <h2>新会话</h2>
-          <div class="new-actions">
-            <button type="button" id="newSpeedChip" class="model-speed" data-pick-mode="new-speed" aria-label="模型速度" aria-haspopup="dialog" hidden><span data-icon="lightning" data-size="15"></span><span id="newSpeedLabel"></span></button>
-            <button type="button" class="icon-btn" id="newSettingsBtn" aria-label="会话设置" title="会话设置" data-icon="settings"></button>
-          </div>
+          <button type="button" class="icon-btn" id="newSettingsBtn" aria-label="会话设置" title="会话设置" data-icon="settings"></button>
         </div>
         <div class="new-center">
           <div class="new-start">
@@ -715,6 +711,6 @@
 
     <div id="toast" class="toast" role="status" hidden></div>
   </div>
-  <script type="module" src="./mobile.js?v=20261215e2"></script>
+  <script type="module" src="./mobile.js?v=20261215e3"></script>
 </body>
 </html>

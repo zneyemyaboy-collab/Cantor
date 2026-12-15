@@ -204,7 +204,9 @@ export function mountEffort(root, { choices, model, label, onModel, preview, com
   const reset = root.querySelector(".effort-reset");
   const fast = root.querySelector(".effort-fast");
   if (fast) {
-    fast.title = "模型速度 · " + speed.current.name + " " + speed.current.badge;
+    fast.title = speed.supported
+      ? "闪电加速 · " + speed.current.name + " " + speed.current.badge
+      : "闪电加速 · 查看可用速度";
     fast.setAttribute("aria-label", fast.title);
     fast.setAttribute("aria-pressed", String(speed.current.id !== "default"));
     fast.onclick = onSpeed;

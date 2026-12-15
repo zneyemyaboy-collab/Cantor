@@ -1,4 +1,4 @@
-import { icon, effortChoices, effortTone, speedChoices, preferenceChange, matchesThread, renderIcons, mountEffort, bindSheetNavigation } from "./mobile-dusk.js?v=20261215e2";
+import { icon, effortChoices, effortTone, speedChoices, preferenceChange, matchesThread, renderIcons, mountEffort, bindSheetNavigation } from "./mobile-dusk.js?v=20261215e3";
 import { createSessionState } from "./session-state.js";
 import { bindThreadMenu, groupConversations, copyMobileText, createThreadTitles } from "./mobile-conversation.js";
 import { createMobileBalance, balanceTime, readQuotaSnapshot } from "./mobile-balance.js?v=20261215d1";
@@ -5603,16 +5603,6 @@ function paintChips(ctx) {
   const controls = $(scope + "ControlsRow");
   controls.toggleAttribute("data-joined", provider === "codex" && !effort.hidden);
   controls.dataset.tone = effortTone(pending || choices.current);
-  const speed = $(scope + "SpeedChip");
-  speed.hidden = !ctx.speed;
-  speed.disabled = busy;
-  if (ctx.speed) {
-    const { current, supported } = ctx.speed;
-    $(scope + "SpeedLabel").textContent = supported ? current.badge : "速度";
-    speed.toggleAttribute("data-active", supported && current.id !== "default");
-    speed.title = supported ? "模型速度 · " + current.name + " " + current.badge : "查看模型速度";
-    speed.setAttribute("aria-label", speed.title);
-  }
   $(scope + "EffortLabel").textContent = display;
   effort.setAttribute("aria-label", "思考强度 · " + display);
   const perm = $(scope + "PermChip");
@@ -7385,7 +7375,10 @@ function closePickerSheet(restore = true) {
     delete chip.dataset.preview;
     paintChips(controlContext(ctx.scope));
   }
-  if (restore && ctx) document.querySelector('[data-pick-mode="' + mode + '"]')?.focus({ preventScroll: true });
+  if (restore && ctx) {
+    const target = mode.endsWith("-speed") ? ctx.scope + "-effort" : mode;
+    document.querySelector('.composer-controls [data-pick-mode="' + target + '"]')?.focus({ preventScroll: true });
+  }
 }
 
 function confirmPermission(value, ctx) {

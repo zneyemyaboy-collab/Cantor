@@ -6,7 +6,7 @@
 
 ### Added
 
-- Check model speed at the top right of a Codex conversation or use the lightning button in the reasoning picker. Faster speeds use more of your allowance and apply from the next turn.
+- In the Codex reasoning picker, tap the lightning bolt at the top left to change speed, or reset at the top right to restore the default reasoning level. Faster speeds use more of your allowance and apply from the next turn.
 - The Dusk mobile interface adds conversation search, collapsible groups, side-by-side image review and a preview of merged WeChat records before import.
 - Copy your messages on mobile. A single copy button below each final assistant reply preserves line breaks, code and tables. Tap the conversation title or the list’s “…” menu to rename, pin within a group, flag for follow-up, archive or restore a conversation.
 - The mobile home screen separates conversations awaiting a reply from running and completed ones. Queued, failed and interrupted tasks are labeled. Tasks started directly in DeepSeek Harness on your computer now show their status on mobile while you review progress or write a draft.

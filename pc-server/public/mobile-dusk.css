@@ -410,23 +410,9 @@ input, textarea { color: var(--text); }
 [data-tone="persistent"] .effort-meter, [data-tone]:not([data-tone="persistent"]) .effort-track b > svg { display: none; }
 @media (prefers-reduced-motion: reduce) { .effort-track b { transition: none; } }
 
-.model-speed {
-  display: flex; align-items: center; justify-content: center; flex: none; min-width: 40px; height: 40px;
-  padding: 0 5px; gap: 3px; border: 0; background: none; border-radius: 14px; color: var(--text-secondary);
-  font-size: 13px; font-weight: 550; font-variant-numeric: tabular-nums;
-}
-.model-speed[data-active] { color: var(--accent); }
-.model-speed[data-active] svg { fill: currentColor; }
-.model-speed:active { background: var(--surface-subtle); }
-.new-actions { display: flex; justify-self: end; align-items: center; }
 .speed-unavailable { padding: 9px 14px 14px; color: var(--text-secondary); font-size: 14px; line-height: 1.65; }
 #pickerSheetBackdrop.is-speed .picker-links { display: flex; flex-wrap: wrap; }
 #pickerSheetBackdrop.is-speed .picker-links button { padding-inline: 12px; }
-@media (max-width: 360px) {
-  .model-speed { font-size: 12px; padding-inline: 3px; }
-  .model-speed svg { display: none; }
-  .chat-header .chat-quota-btn { padding-inline: 3px; }
-}
 
 /* Multi-image review retains the gallery's intrinsic, measured thumbnails. */
 .gallery-review { display: flex; justify-content: flex-end; margin-bottom: -6px; }

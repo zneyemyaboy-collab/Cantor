@@ -122,7 +122,7 @@ def check_dusk(page, width, dark, prefix, errors, screens):
         assert not errors, (name, errors[:3])
         if screens:
             page.wait_for_timeout(110)
-            page.screenshot(path=str(screens / f"Cantor_思考与速度_{theme}_{name}_v2.png"), animations="disabled")
+            page.screenshot(path=str(screens / f"Cantor_闪电与复位_{theme}_{name}_v4.png"), animations="disabled")
 
     def prefs(n):
         wait(f"fixture.prefWrites.length>={n}")
@@ -132,6 +132,7 @@ def check_dusk(page, width, dark, prefix, errors, screens):
 
     page.set_default_timeout(7000)
     loc(".thread-row").first.wait_for()
+    assert loc(".model-speed, #chatSpeedChip, #newSpeedChip, [data-pick-mode$='-speed']").count() == 0
     snap("01_会话")
     click("#searchBtn")
     page.fill("#threadQuery", "山野 晨雾")
@@ -221,7 +222,7 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     click('#newProviderSeg [data-provider="deepseek"]')
     wait("document.querySelector('#newModelLabel').textContent==='DeepSeek V4'")
     click("#newEffortChip")
-    assert not loc(".effort-fast").count() and loc("#newSpeedChip").is_hidden()
+    assert not loc(".effort-fast").count()
     assert slider.get_attribute("max") == "3"
     slider.press("Home")
     assert loc("#newEffortLabel").inner_text() == "关闭"
@@ -393,20 +394,29 @@ def check_dusk(page, width, dark, prefix, errors, screens):
       await new Promise(done=>setTimeout(done,180));
       return el.toDataURL()!==old;
     }""")
+    bolt, reset = loc(".effort-fast"), loc(".effort-reset")
+    for btn, side in [(bolt,"left"),(reset,"right")]:
+        r = btn.bounding_box()
+        gap = r["x"]-panel["x"] if side=="left" else panel["x"]+panel["width"]-r["x"]-r["width"]
+        assert 0<=gap<=6 and 0<=r["y"]-panel["y"]<=6
+    assert bolt.get_attribute("aria-pressed")=="false"
     snap("32_持续")
     click(".effort-fast")
     fast = prefs(2)
     assert fast["serviceTier"]=="priority" and "effort" not in fast and "permissionMode" not in fast
     assert loc("#chatEffortLabel").inner_text()=="持续"
-    assert loc("#chatSpeedLabel").inner_text()=="2×"
     if screens:
         loc("#toast").wait_for(state="hidden")
-    click("#chatSpeedChip")
-    loc('[data-pick-val="default"]').wait_for()
-    snap("33_速度")
-    click('[data-pick-val="default"]')
+    click("#chatEffortChip")
+    assert bolt.get_attribute("aria-pressed")=="true"
+    assert "2×" in bolt.get_attribute("aria-label")
+    snap("33_闪电加速")
+    click(".effort-fast")
     assert prefs(3)["serviceTier"]=="default"
-    assert loc("#chatSpeedLabel").inner_text()=="1×"
+    click("#chatEffortChip")
+    assert bolt.get_attribute("aria-pressed")=="false"
+    assert loc(".effort-name strong").inner_text()=="持续"
+    escape()
     click("#chatPermChip")
     click('[data-pick-val="safe"]')
     assert prefs(4)["effort"] == "persistent"
