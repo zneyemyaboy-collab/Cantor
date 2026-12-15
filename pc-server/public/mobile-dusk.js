@@ -22,6 +22,7 @@ const paths={
  back:'<path d="m14.7 5-7 7 7 7"/>',right:'<path d="m9 5.5 6.5 6.5L9 18.5"/>',down:'<path d="m5.5 9 6.5 6.5L18.5 9"/>',arrow:'<path d="M12 20V4m-7 7 7-7 7 7"/>',next:'<path d="M4 12h16m-7-7 7 7-7 7"/>',
  menu:'<path d="M3.5 7.5h17m-17 9H16"/>',more:'<circle cx="4.8" cy="12" r="1.58" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.58" fill="currentColor" stroke="none"/><circle cx="19.2" cy="12" r="1.58" fill="currentColor" stroke="none"/>',
  find:'<circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/>',plus:'<path d="M12 4.5v15m-7.5-7.5h15"/>',close:'<path d="m5.5 5.5 13 13m-13 0 13-13"/>',
+ mic:'<rect x="8.5" y="2" width="7" height="13" rx="3.5"/><path d="M5 11a7 7 0 0 0 14 0m-7 7v4"/>',
  wait:'<path d="M18 17.5c2.2-.7 3.4-2.4 3.4-4.9v-4c0-3-2-5.2-5.3-5.2H8c-3.4 0-5.5 2-5.5 5.2v4c0 2.9 1.5 4.7 4.5 5.1l-.4 3.6 5-3.5h4.8z"/><path d="M8 10.8h.2m3.7 0h.2m3.7 0h.2" stroke-width="2.6"/>',
  run:'<path d="M3 11v3m4.5-7v11M12 4v16m4.5-12v8m4.5-6v4" stroke-width="2.15"/>',
  done:'<circle cx="12" cy="12" r="9.1"/><path d="m8 12.2 2.8 2.8 5.4-5.9"/>',check:'<path d="m4.3 12.4 5.2 5.2L20 6.7"/>',
@@ -30,7 +31,6 @@ const paths={
  grid:'<rect x="3.4" y="3.4" width="6.7" height="6.7" rx="1.3"/><rect x="13.9" y="3.4" width="6.7" height="6.7" rx="1.3"/><rect x="3.4" y="13.9" width="6.7" height="6.7" rx="1.3"/><rect x="13.9" y="13.9" width="6.7" height="6.7" rx="1.3"/>',
  settings:'<path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="2.7"/><circle cx="15" cy="17" r="2.7"/>',
  tools:'<path d="m4.2 5.8 6.2 6.2-6.2 6.2m8-.3h7.6"/>',
- compare:'<path d="M12 2v20M8.5 4H6c-2 0-3 1.4-3 3v10c0 1.7 1 3 3 3h2.5m7-16H18c2 0 3 1 3 3v10c0 2-1 3-3 3h-2.5"/>',
  photo:'<rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="15.7" cy="8" r="1.6"/><path d="m3.3 15 4.2-4.2q1.2-1.2 2.5 0l4.4 4.4q1.1.9 2.2-.2l1-1q1.1-1.1 2.2 0l1.1 1.1"/>',
  expand:'<path d="M4 9V4h5M15 4h5v5m0 6v5h-5M9 20H4v-5"/>',
  stack:'<rect x="3" y="3" width="18" height="7.4" rx="1.8"/><rect x="3" y="13.7" width="18" height="7.4" rx="1.8"/>',
@@ -48,7 +48,6 @@ const paths={
  scan:'<path d="M3 8V5a2 2 0 0 1 2-2h3m8 0h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3m8 0h3a2 2 0 0 0 2-2v-3M3 12h18"/>',
  stop:'<rect x="6.6" y="6.6" width="10.8" height="10.8" rx="1.4" fill="currentColor" stroke="none"/>',
  layers:'<path d="M2 8 12 3 22 8 12 13ZM3 12l9 4.6 9-4.6m-18 4 9 5 9-5"/>',
- swap:'<path d="m3 7 4-4 4 4M7 4v15m6-2 4 4 4-4m-4 3V5"/>',
 };
 export const icon=(name,size=20,cls='')=>'<svg class="ic '+cls+'" width="'+size+'" height="'+size+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.72" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">'+(paths[name] || '')+'</svg>';
 

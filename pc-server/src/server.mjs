@@ -3789,7 +3789,8 @@ export async function createAgentControlServer({
 
       if ((pathname === "/api/approval" || pathname === "/api/server-request") && request.method === "POST") {
         const body = await readJsonBody(request);
-        const result = await hub.respondToRequest(body.requestId, body);
+        context.threadId = body.threadId || "";
+        const result = await receipts.run(pathname, body, () => hub.respondToRequest(body.requestId, body));
         sendJson(response, 200, result, { requestId });
         return;
       }

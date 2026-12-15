@@ -15,6 +15,11 @@ async function instance(t) {
       disableRelay: true, disableTunnel: true, disableUpdateCheck: true, writeErrorLog: () => {},
       env: { HOME: root, USERPROFILE: root, AGENT_CONTROL_DISABLE_SEARCH_INDEX: "1", AGENT_CONTROL_DISABLE_AUTOMATIONS: "1" } });
     await srv.start();
+    srv.hub.respondToRequest = async (id, body) => {
+      calls.push(id);
+      await new Promise(done => setTimeout(done, 15));
+      return { ok: true, queued: true, followUpText: body.answers.choice.answers[0] };
+    };
     for (const name of ["sendTurn", "startThread", "queueTurn"]) {
       srv.hub[name] = async (input) => {
         calls.push(input.text);
@@ -77,4 +82,24 @@ test("uncertain execution is never automatically replayed, old clients remain co
   await post("/api/turn", { text: "legacy" });
   await post("/api/turn", { text: "legacy" });
   assert.equal(calls.length, 3);
+});
+
+test("an answer or permission is delivered once and status keeps only the outcome", async (t) => {
+  const { post, calls, start } = await instance(t);
+  const threadId = "codex:default:fixture";
+  for (const route of ["/api/server-request", "/api/approval"]) {
+    const clientRequestId = route.endsWith("approval") ? "decision-01" : "question-01";
+    const body = { threadId, clientRequestId, requestId: "request", requestVersion: "v1",
+      decision: "accept", answers: { choice: { answers: ["fixture-only private text"] } } };
+    const before = calls.length;
+    const responses = await Promise.all([post(route, body), post(route, body)]);
+    assert.equal(calls.length, before + 1);
+    assert.ok(responses.every(r => r.status === 200 && r.json.queued));
+    await start();
+    const receipt = await post("/api/delivery/status", { clientRequestId });
+    assert.deepEqual(receipt.json, { state: "accepted", result: { ok: true, threadId, queued: true } });
+    assert.equal((await post(route, body)).json.replayed, true);
+    assert.equal((await post(route, { ...body, requestVersion: "v2" })).status, 409);
+    assert.equal(calls.length, before + 1);
+  }
 });

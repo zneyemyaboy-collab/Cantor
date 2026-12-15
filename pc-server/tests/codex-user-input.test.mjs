@@ -1200,7 +1200,7 @@ test("ProviderHub.sendTurn auto-declines blocking userInput for Codex but never 
 
   const resolvedEvents = [];
   hub.subscribe((ev, payload) => {
-    if (ev === "server_request_resolved") resolvedEvents.push(payload.requestId);
+    if (ev === "server_request_resolved") resolvedEvents.push(payload);
   });
 
   const threadId = "codex:default:t-1";
@@ -1229,6 +1229,8 @@ test("ProviderHub.sendTurn auto-declines blocking userInput for Codex but never 
   });
   assert.equal(hub.pendingRequestsForThread(threadId).length, 2);
 
+  const version = hub.pendingRequestsForThread(threadId).find(r => r.kind === "userInput").requestVersion;
+  assert.ok(version);
   await hub.sendTurn({ threadId, text: "先忽略提问继续其它步骤" });
   assert.equal(sentTurns.length, 1);
   assert.deepEqual(respondedCalls, [{
@@ -1237,7 +1239,7 @@ test("ProviderHub.sendTurn auto-declines blocking userInput for Codex but never 
     kind: "userInput",
     input: { decision: "decline" },
   }]);
-  assert.deepEqual(resolvedEvents, ["codex:default:ui-blk-1"]);
+  assert.deepEqual(resolvedEvents, [{ requestId: "codex:default:ui-blk-1", threadId, requestVersion: version }]);
   const remaining = hub.pendingRequestsForThread(threadId);
   assert.equal(remaining.length, 1);
   assert.equal(remaining[0].kind, "command");

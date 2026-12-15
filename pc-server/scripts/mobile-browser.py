@@ -100,7 +100,7 @@ window.fetch=async (path, opt={})=>{
       content: isVid ? "" : "mock file",
     });
   }
-  if(route==="/api/thread/activity") return ok({live:f.running,changed:false,queuedTurns:[]});
+  if(route==="/api/thread/activity") return ok({live:f.running,changed:false,queuedTurns:f.queue||[]});
   if(route==="/api/models") return ok({data:[{id:"model-"+req.modelProfile,displayName:"GPT 模拟 "+req.modelProfile}]});
   if(route==="/api/thread/upload") {
     if (f.uploadGate) await f.uploadGate;
@@ -318,7 +318,7 @@ def check_portrait_strip(page, provider, width):
         }];
         fixture.growStrip = n => {
             a4Item.media = Array.from({ length: n }, (_, i) => ({ kind: "image", path: "C:/workspace/a4-" + (i + 1) + "-a4.png" }));
-            const payload = t.provider === "antigravity"
+            const payload = t.provider !== "codex"
                 ? { type: "acp_tool_update", update: { title: "generate_image", status: "completed" } }
                 : { type: "codex_notification", method: "item/completed", params: { threadId: t.id, turnId: "strip", item: a4Item } };
             fixture.source.fire("provider_event", { threadId: t.id, provider: t.provider, ...payload });
@@ -476,12 +476,12 @@ def check_portrait_strip(page, provider, width):
 
 def check_gallery(page, prefix, provider, width, errors):
     ev,wait=page.evaluate,page.wait_for_function
-    name="Antigravity" if provider=="antigravity" else "Codex"
+    name={"antigravity":"Antigravity","codex":"Codex","deepseek":"DeepSeek"}[provider]
     def shot(kind):
         if args.screens:
             page.screenshot(path=str(args.screens / f"Cantor_会话对照_{name}_{width}_{kind}_v5.png"))
     ev("""provider => {
-        const f=fixture, a=provider==='antigravity';
+        const f=fixture, a=provider!=="codex";
         const image=i=>({kind:"image",path:"C:/workspace/valley-study-"+i+".png"});
         const t=f.threads[0];
         t.name="山谷晨雾 · 光线对照";
@@ -568,7 +568,7 @@ def check_gallery(page, prefix, provider, width, errors):
         f.grow=n=>{
           item.media=Array.from({length:n},(_,i)=>({kind:"image",path:"C:/workspace/series-"+(i+1)+".png"}));
           item.media.push(item.media[0]);
-          if(t.provider==="antigravity") f.fire("acp_tool_update",{update:{title:"generate_image",status:"completed"}});
+          if(t.provider!=="codex") f.fire("acp_tool_update",{update:{title:"generate_image",status:"completed"}});
           else f.fire("item/completed",{item});
         };
         f.grow(3);
@@ -814,9 +814,20 @@ def check(browser, prefix, width, dark, provider=None):
         start=start.replace("Cantor 额度与会话切换验证","山谷晨雾 · 光线对照")
         if provider=="antigravity":
             start=start.replace("GPT 模拟 ","Gemini 模拟 ")
+        elif provider=="deepseek":
+            start=start.replace("GPT 模拟 ","DeepSeek 模拟 ")
     if args.dusk:
         from mobile_dusk_checks import dusk_fixture, check_dusk
         start += dusk_fixture
+        if width in (320,430):
+            # Exercise the ArkWeb fallback independently of the installed Chrome.
+            start += """
+            const originalSupports=CSS.supports.bind(CSS);
+            CSS.supports=(...args)=>args[0]==="field-sizing" ? false : originalSupports(...args);
+            document.addEventListener("DOMContentLoaded", () => {
+              for(const el of document.querySelectorAll(".composer-input")) el.style.fieldSizing="fixed";
+            });
+            """
     page.add_init_script(start)
     ev = page.evaluate
     wait = page.wait_for_function
@@ -977,6 +988,11 @@ def check(browser, prefix, width, dark, provider=None):
         assert text.count("最终答复单独展示")==1 and "最后核验附件" not in text
         ev("""fixture.queue=[{id:"q",needsReview:true,reviewId:"q1",text:"核对结果",imageCount:1}];
           fixture.source.fire("queued_turn_event",{threadId:fixture.threads[0].id,queuedTurns:fixture.queue,eventType:"retry_blocked"})""")
+        ev("""() => {
+          const before=document.querySelector(".queued-review summary");
+          fixture.source.fire("queued_turn_event",{threadId:fixture.threads[0].id,queuedTurns:fixture.queue,eventType:"retry_blocked"});
+          if (!before || before!==document.querySelector(".queued-review summary")) throw Error("queue target replaced");
+        }""")
         click(".queued-review summary")
         assert "避免重复" in page.inner_text("#queuedStrip")
         assert count("/api/thread/queue/update")==0
@@ -1080,6 +1096,6 @@ with sync_playwright() as tool:
                 continue
             if not args.gallery_only:
                 check(browser,*settings)
-            for provider in ("codex","antigravity"):
+            for provider in ("codex","antigravity","deepseek"):
                 check(browser,*settings,provider=provider)
     finally: browser.close()

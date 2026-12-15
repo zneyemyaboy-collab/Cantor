@@ -479,7 +479,8 @@ test("discovers dual Cockpit Claude instances and Codex Cockpit labels with isol
     assert.equal(qHotmailRolled.windows.weekly.remainingPercent, 28);
     assert.equal(qHotmailRolled.summaryText, "余 28%");
   } finally {
-    await rm(root, { recursive: true, force: true });
+    // Windows may still be releasing the temporary profile index.
+    await rm(root, { recursive: true, force: true, maxRetries: 3 });
   }
 });
 

@@ -7,7 +7,7 @@
 ### Added
 
 - In the Codex reasoning picker, tap the lightning bolt at the top left to change speed, or reset at the top right to restore the default reasoning level. Faster speeds use more of your allowance and apply from the next turn.
-- The Dusk mobile interface adds conversation search, collapsible groups, side-by-side image review and a preview of merged WeChat records before import.
+- The Dusk mobile interface adds conversation search, collapsible groups, swipeable galleries and a preview of merged WeChat records before import.
 - Copy your messages on mobile. A single copy button below each final assistant reply preserves line breaks, code and tables. Tap the conversation title or the list’s “…” menu to rename, pin within a group, flag for follow-up, archive or restore a conversation.
 - The mobile home screen separates conversations awaiting a reply from running and completed ones. Queued, failed and interrupted tasks are labeled. Tasks started directly in DeepSeek Harness on your computer now show their status on mobile while you review progress or write a draft.
 - Checking quotas no longer sends a test message to Claude. Use observed rate-limit events and local records instead.
@@ -22,6 +22,10 @@
 - Load earlier messages from the top of a chat and expand steps on demand without losing your reading position.
 
 ### Improved
+
+- Codex, Antigravity and DeepSeek share a composer that grows as you type. Model and reasoning level share one control. Permissions are under +. Tap the computer icon on the home screen for connection status.
+- Images appear directly in the conversation without a comparison button. Tap to zoom, browse, see all or download. The HarmonyOS connection panel follows your theme and keeps long addresses separate from the active line indicator.
+- Replies and approvals show immediate feedback. After a disconnect the phone checks delivery, and a failed submission keeps your answers. The lightning button checks again and explains missing speed options on older hosts.
 
 - Restored the animated dot cube while a model is working. The reasoning slider follows the model’s supported levels, shows violet particles and ∞ on Persistent, and has a reset button at the top right.
 - Tap the reasoning level below the composer and drag to adjust it. Changes are saved on release. Model, permission, notification, usage, connection and appearance settings now share a consistent layout.

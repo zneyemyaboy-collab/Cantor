@@ -26,8 +26,8 @@
   </script>
   <link rel="stylesheet" href="./fonts/antigravity-fonts.css?v=20261212m20" />
   <link rel="stylesheet" href="./mobile.css?v=20261215m91" />
-  <link rel="stylesheet" href="./mobile-dusk.css?v=20261215e3" />
-  <link rel="modulepreload" href="./mobile-dusk.js?v=20261215e3" />
+  <link rel="stylesheet" href="./mobile-dusk.css?v=20261215f5" />
+  <link rel="modulepreload" href="./mobile-dusk.js?v=20261215f5" />
 </head>
 <body>
   <div id="app" class="app">
@@ -36,10 +36,19 @@
       <header class="top-header">
         <div class="header-left">
           <button hidden type="button" class="icon-btn" id="archiveBack" aria-label="返回会话" title="返回会话" data-icon="back"></button>
-          <img class="cantor-mark" src="./icon-192.png?v=20261212c4" width="30" height="30" alt="" />
+          <svg width="0" height="0" aria-hidden="true" style="position:absolute">
+            <defs>
+              <!-- Drop the warm paper matte from this header only. -->
+              <filter id="cantor-paper" color-interpolation-filters="sRGB">
+                <feColorMatrix type="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  20 0 -20 0 -0.8"/>
+              </filter>
+            </defs>
+          </svg>
+          <img class="cantor-mark" src="./icon-192.png?v=20261212c4" width="32" height="32" alt="" />
           <h1 class="header-title" id="conversationHeading">Cantor</h1>
-          <button type="button" id="connectBtn" class="device-link" aria-label="设备与连接">
-            <span id="connDot" class="conn-dot" title="连接状态"></span><span id="deviceLabel">工作电脑</span><span data-icon="down" data-size="12"></span>
+          <button type="button" id="connectBtn" class="device-link" aria-label="工作电脑，设备与连接">
+            <span data-icon="desktop" data-size="20" aria-hidden="true"></span>
+            <span id="connDot" class="conn-dot" aria-hidden="true"></span>
           </button>
         </div>
         <div class="header-right">
@@ -115,7 +124,7 @@
       </main>
 
       <div id="taskPlanDock" class="task-plan-dock" hidden></div>
-      <button type="button" id="approvalReopen" class="attention-bar" hidden></button>
+      <button type="button" id="approvalReopen" class="attention-bar" aria-live="polite" hidden></button>
       <div id="approvalSheet" class="sheet-backdrop" hidden>
         <div class="sheet-panel sheet-scrollable" role="dialog" aria-modal="true" aria-labelledby="approvalHeading">
           <div class="sheet-handle"></div>
@@ -139,25 +148,20 @@
           <div class="composer-box">
             <button type="button" class="action-btn is-attach" id="chatAttachBtn" aria-label="添加到对话" title="添加到对话" data-icon="plus"></button>
             <div class="composer-controls" id="chatControlsRow">
-              <button type="button" id="chatModelChip" class="ctrl-chip model-chip" data-pick-mode="chat-model" aria-haspopup="dialog">
-                <span class="brand-icon is-xs" id="chatModelBrandIcon" aria-hidden="true"></span>
+              <span class="context-ring" id="chatContextRing" role="img" hidden></span>
+              <button type="button" id="chatModelChip" class="ctrl-chip model-chip" data-pick-mode="chat-model" aria-haspopup="dialog" aria-expanded="false">
                 <span class="ctrl-chip-text" id="chatModelLabel">默认模型</span>
-                <span data-icon="down" data-size="13"></span>
-              </button>
-              <button type="button" id="chatEffortChip" class="ctrl-chip effort-chip" data-pick-mode="chat-effort" aria-haspopup="dialog" hidden>
-                <span data-icon="think" data-size="17"></span><span class="ctrl-chip-text" id="chatEffortLabel">思考</span>
-              </button>
-              <button type="button" id="chatPermChip" class="ctrl-chip perm-chip" data-pick-mode="chat-perm" aria-haspopup="dialog">
-                <span data-permission-icon data-icon="shield" data-size="18"></span><span class="visually-hidden" id="chatPermLabel">工作区</span>
+                <span class="effort-chip" id="chatEffortChip" hidden><span id="chatEffortLabel"></span></span>
               </button>
             </div>
             <div class="composer-actions">
-            <button type="button" id="stopBtn" class="action-btn is-stop" aria-label="停止运行" title="停止" hidden>
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>
-            </button>
-            <button type="button" id="sendBtn" class="action-btn is-send" aria-label="发送" title="发送" disabled>
-              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
-            </button>
+              <button type="button" id="chatMicBtn" class="action-btn is-mic" data-icon="mic" data-size="19" aria-label="语音输入" aria-pressed="false" hidden></button>
+              <button type="button" id="stopBtn" class="action-btn is-stop" aria-label="停止运行" title="停止" hidden>
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>
+              </button>
+              <button type="button" id="sendBtn" class="action-btn is-send" aria-label="发送" title="发送" disabled>
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+              </button>
             </div>
           </div>
         </div>
@@ -180,7 +184,6 @@
           <hr />
           <button type="button" data-thread-action="settings"><span data-icon="settings"></span>会话设置<small></small><span data-icon="right"></span></button>
           <button type="button" data-thread-action="notices"><span data-icon="bell"></span>通知中心<small></small><span data-icon="right"></span></button>
-          <button type="button" data-thread-action="quota"><span data-icon="quota"></span>额度与余额<small></small><span data-icon="right"></span></button>
           <button type="button" data-thread-action="theme"></button>
           <hr />
           <button type="button" id="toggleThreadArchive"><svg class="menu-icon icon-archive" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v4H3zM5 8v12h14V8m-10 5h6"/></svg><svg class="menu-icon icon-restore" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h13a4 4 0 0 1 4 4v3a4 4 0 0 1-4 4H9M9 2 4 7l5 5"/></svg><span id="archiveLabel">归档会话</span></button>
@@ -227,19 +230,13 @@
           <div class="composer-box">
             <button type="button" class="action-btn is-attach" id="newAttachBtn" aria-label="添加到对话" title="添加到对话" data-icon="plus"></button>
             <div class="composer-controls" id="newControlsRow">
-              <button type="button" id="newModelChip" class="ctrl-chip model-chip" data-pick-mode="new-model" aria-haspopup="dialog">
-                <span class="brand-icon is-xs" id="newModelBrandIcon" aria-hidden="true"></span>
+              <button type="button" id="newModelChip" class="ctrl-chip model-chip" data-pick-mode="new-model" aria-haspopup="dialog" aria-expanded="false">
                 <span class="ctrl-chip-text" id="newModelLabel">默认模型</span>
-                <span data-icon="down" data-size="13"></span>
-              </button>
-              <button type="button" id="newEffortChip" class="ctrl-chip effort-chip" data-pick-mode="new-effort" aria-haspopup="dialog" hidden>
-                <span data-icon="think" data-size="17"></span><span class="ctrl-chip-text" id="newEffortLabel">思考</span>
-              </button>
-              <button type="button" id="newPermChip" class="ctrl-chip perm-chip" data-pick-mode="new-perm" aria-haspopup="dialog">
-                <span data-permission-icon data-icon="shield" data-size="18"></span><span class="visually-hidden" id="newPermLabel">工作区</span>
+                <span class="effort-chip" id="newEffortChip" hidden><span id="newEffortLabel"></span></span>
               </button>
             </div>
             <div class="composer-actions">
+              <button type="button" id="newMicBtn" class="action-btn is-mic" data-icon="mic" data-size="19" aria-label="语音输入" aria-pressed="false" hidden></button>
               <button type="button" class="action-btn is-send" id="submitNewTaskBtn" aria-label="开始任务" title="开始任务" data-icon="arrow"></button>
             </div>
           </div>
@@ -269,6 +266,7 @@
             <button type="button" id="chatWechatImportChip"><span data-icon="wx" data-size="25"></span>微信导入</button>
             <button type="button" id="newWechatImportBtn"><span data-icon="wx" data-size="25"></span>微信导入</button>
           </div>
+          <button type="button" id="choosePermission" aria-haspopup="dialog"><span data-icon="shield"></span>执行权限<small></small><span data-icon="right"></span></button>
           <button type="button" id="pasteText"><span data-icon="write"></span>粘贴文字<small></small><span data-icon="right"></span></button>
         </div>
         <div id="workspaceActions" hidden>
@@ -300,7 +298,6 @@
         </div>
         <div id="pickerSheetSub" class="picker-sub" hidden></div>
         <div id="pickerOptionsList" class="picker-options"></div>
-        <div id="pickerLinks" class="picker-links" hidden></div>
       </div>
     </div>
 
@@ -652,7 +649,6 @@
         <button type="button" id="lightboxCloseBtn" class="icon-btn" data-icon="back" aria-label="关闭图片"></button>
         <div class="album-tabs" id="albumTabs" role="group" aria-label="查看方式" hidden>
           <button type="button" data-album="single">单张</button>
-          <button type="button" data-album="compare">对比</button>
           <button type="button" data-album="all">全部</button>
         </div>
         <button type="button" id="lightboxDownloadBtn" class="icon-btn" data-icon="save" aria-label="下载当前图片"></button>
@@ -661,16 +657,10 @@
         <span id="lightboxTitle" class="lightbox-title"></span>
         <button type="button" id="albumZoom"><span data-icon="expand" data-size="14"></span><span>放大查看</span></button>
       </div>
-      <div id="albumCompare" class="album-compare" hidden></div>
-      <div id="albumTools" class="album-tools" hidden>
-        <div><span id="albumChoice"></span><button type="button" id="albumSwap"><span data-icon="swap" data-size="16"></span>交换位置</button></div>
-        <div id="albumReel"></div>
-      </div>
       <div class="lightbox-stage" id="lightboxStage">
         <img id="lightboxImg" class="lightbox-img" alt="预览图片" />
       </div>
       <div id="lightboxGrid" class="lightbox-grid" hidden></div>
-      <div id="albumFoot" hidden><button type="button" class="primary-full-btn" id="albumCommit"></button></div>
       <div id="lightboxNav" class="lightbox-nav" hidden>
         <button type="button" class="lightbox-btn" id="lightboxPrev" aria-label="上一张">‹</button>
         <span id="lightboxCounter" aria-live="polite"></span>
@@ -711,6 +701,6 @@
 
     <div id="toast" class="toast" role="status" hidden></div>
   </div>
-  <script type="module" src="./mobile.js?v=20261215e3"></script>
+  <script type="module" src="./mobile.js?v=20261215f5"></script>
 </body>
 </html>

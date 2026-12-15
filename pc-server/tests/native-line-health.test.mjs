@@ -142,3 +142,28 @@ test("Harmony health probe uses only the selected relay path, no redirects, and 
   assert.equal(calls.length, 20);
   assert.ok(calls.every(u => u === endpoint));
 });
+
+test("Harmony accepts web palette colors as a set and supports older paired pages", async () => {
+  const source = await readFile(new URL("model/LinePalette.ets", ets), "utf8");
+  const code = source.replace(/\bexport /g, "").replace(/: (?:string|number|boolean)\b/g, "");
+  const { LinePalette, lineTitle, lineDescription } = vm.runInNewContext(code + "\n;({LinePalette,lineTitle,lineDescription})");
+  const dark = new LinePalette(true, "#171816,#222320,#2B2C29,#30312E,#2DD4BF,#091A18");
+  assert.equal(dark.accent, "#2DD4BF");
+  assert.equal(dark.accentText, "#091A18");
+  const light = new LinePalette(false, "#FAF9F5,#FFFFFF,#F3F2ED,#E9E8E2,#abcd41,#141413");
+  assert.equal(light.accent, "#abcd41");
+  assert.notEqual(light.muted, dark.muted);
+  for (const bad of ["", "transparent", "#171816,#222320,#2B2C29,#30312E,#2DD4BF,#zzzzzz"]) {
+    assert.equal(new LinePalette(false, bad).accent, "#B94D23");
+  }
+  assert.equal(lineTitle("https://example.invalid:1234/path?value=hidden"), "example.invalid:1234");
+  assert.equal(lineTitle("http://[::1]:8030"), "[::1]:8030");
+  assert.equal(lineDescription("中继", "https://example.invalid", "中继 · example.invalid · abc123", 1695),
+    "中继 · abc123 · HTTPS · 1695 ms");
+  assert.equal(lineDescription("局域网", "http://example.invalid", "", -1), "局域网 · HTTP");
+  assert.match(index, /'syncTheme',\s*'syncPalette'/);
+  const manager = index.slice(index.indexOf("  ConnectionManagerModal() {"));
+  assert.doesNotMatch(manager, /#E08B6C|\.maxHeight\(220\)|maxHeight: 220/);
+  assert.match(manager, /Text\(lineTitle\(item\.origin\)\)[\s\S]*?\.width\('100%'\)[\s\S]*?\.maxLines\(2\)/);
+  assert.match(manager, /Text\('当前'\)[\s\S]*?\.backgroundColor\(this\.palette\.accent\)/);
+});

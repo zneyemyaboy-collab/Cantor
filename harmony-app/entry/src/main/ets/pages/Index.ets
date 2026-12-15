@@ -9,6 +9,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { ConnectionProfile, ConnectionStore, matchesProfile, profileBase } from '../model/ConnectionStore';
 import { Downloads } from '../model/Downloads';
+import { LinePalette, lineDescription, lineTitle } from '../model/LinePalette';
 import { findHealthyAlternate, lineKind, probeLine } from '../model/LineHealth';
 
 const WEB_LOG_DOMAIN = 0x0000;
@@ -30,7 +31,7 @@ class HarmonyBridgeProxy {
   private onLines: () => void;
   private onReload: () => void;
   private onLabel: () => string;
-  private onTheme: (isDark: boolean) => void;
+  private onTheme: (isDark: boolean, colors: string) => void;
   private onDownload: (url: string, fileName: string) => void;
   private onRequestNotifyPerm: () => void;
   private onGetNotifyPerm: () => string;
@@ -44,7 +45,7 @@ class HarmonyBridgeProxy {
     onLines: () => void,
     onReload: () => void,
     onLabel: () => string,
-    onTheme: (isDark: boolean) => void,
+    onTheme: (isDark: boolean, colors: string) => void,
     onDownload: (url: string, fileName: string) => void,
     onRequestNotifyPerm: () => void,
     onGetNotifyPerm: () => string,
@@ -84,7 +85,11 @@ class HarmonyBridgeProxy {
   }
 
   syncTheme(isDark: boolean): void {
-    this.onTheme(isDark);
+    this.onTheme(isDark, '');
+  }
+
+  syncPalette(isDark: boolean, colors: string): void {
+    this.onTheme(isDark, colors);
   }
 
   downloadFile(url: string, fileName: string): void {
@@ -167,6 +172,7 @@ struct Index {
   @State showManagerSheet: boolean = false;
   @State manualUrlInput: string = '';
   @State isDarkTheme: boolean = false;
+  @State palette: LinePalette = new LinePalette(false);
   @State showSplash: boolean = true;
   @State splashOpacity: number = 1;
   @State splashScale: number = 1;
@@ -186,7 +192,10 @@ struct Index {
       const latency = this.lineLatencyMs >= 0 ? ' · ' + this.lineLatencyMs.toString() + ' ms' : '';
       return lineKind(profile) + latency;
     },
-    (isDark: boolean) => { this.applySystemTheme(isDark); },
+    (isDark: boolean, colors: string) => {
+      this.palette = new LinePalette(isDark, colors);
+      this.applySystemTheme(isDark);
+    },
     (url: string, fileName: string) => { this.startMediaDownload(url, fileName); },
     () => { this.requestNotificationEnable(); },
     () => { return this.getNotificationPermissionState(); },
@@ -213,8 +222,8 @@ struct Index {
     if (this.showSplash && !force) {
       return;
     }
-    const bgHex = isDark ? '#141413' : '#FAF9F5';
-    const contentHex = isDark ? '#ECEAE4' : '#1F1E1C';
+    const bgHex = this.palette.bg;
+    const contentHex = this.palette.text;
     try {
       const win = AppStorage.get<window.Window>('mainWindowRef');
       if (win) {
@@ -784,16 +793,6 @@ struct Index {
     return true;
   }
 
-  private kindBadgeColor(kind: string): string {
-    if (kind === 'lan') {
-      return '#52B788';
-    }
-    if (kind === 'tunnel') {
-      return '#E08B6C';
-    }
-    return '#A19D94';
-  }
-
   private loadIntoWeb(targetUrl: string): void {
     const headers: Array<webview.WebHeader> = [
       { headerKey: 'X-Pinggy-No-Screen', headerValue: '1' },
@@ -1058,14 +1057,14 @@ struct Index {
             Progress({ value: this.loadProgress, total: 100, type: ProgressType.Linear })
               .width('100%')
               .height(2)
-              .color('#E08B6C')
-              .backgroundColor(this.isDarkTheme ? '#141413' : '#FAF9F5')
+              .color(this.palette.accent)
+              .backgroundColor(this.palette.bg)
           }
           Stack() {
             Web({ src: this.initialWebUrl, controller: this.webController })
               .width('100%')
               .height('100%')
-              .backgroundColor(this.isDarkTheme ? '#141413' : '#FAF9F5')
+              .backgroundColor(this.palette.bg)
               .javaScriptAccess(true)
               .domStorageAccess(true)
               .databaseAccess(true)
@@ -1083,6 +1082,7 @@ struct Index {
                   'reloadPage',
                   'getActiveLabel',
                   'syncTheme',
+                  'syncPalette',
                   'downloadFile',
                   'requestNotificationPermission',
                   'getNotificationPermission',
@@ -1264,7 +1264,7 @@ struct Index {
       }
       .width('100%')
       .height('100%')
-      .backgroundColor(this.isDarkTheme ? '#141413' : '#FAF9F5')
+      .backgroundColor(this.palette.bg)
       .padding({
         top: this.topRectHeight,
         bottom: this.bottomRectHeight
@@ -1291,7 +1291,7 @@ struct Index {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(this.isDarkTheme ? '#141413' : '#FAF9F5')
+    .backgroundColor(this.palette.bg)
   }
 
   @Builder
@@ -1356,10 +1356,10 @@ struct Index {
         Text('Cantor')
           .fontSize(28)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#ECEAE4')
+          .fontColor(this.palette.text)
         Text('Codex · Antigravity · DeepSeek 任务跟进')
           .fontSize(14)
-          .fontColor('#A19D94')
+          .fontColor(this.palette.muted)
       }
 
       Column({ space: 12 }) {
@@ -1368,8 +1368,8 @@ struct Index {
           .height(50)
           .fontSize(16)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#141413')
-          .backgroundColor('#E08B6C')
+          .fontColor(this.palette.accentText)
+          .backgroundColor(this.palette.accent)
           .borderRadius(14)
           .onClick(() => {
             this.startQrScan();
@@ -1377,7 +1377,7 @@ struct Index {
 
         Text('在电脑端运行 start-remote.bat 后扫码即可连接')
           .fontSize(13)
-          .fontColor('#76726A')
+          .fontColor(this.palette.muted)
           .textAlign(TextAlign.Center)
       }
       .width('100%')
@@ -1387,9 +1387,9 @@ struct Index {
           .width('100%')
           .height(44)
           .fontSize(14)
-          .fontColor('#ECEAE4')
-          .placeholderColor('#76726A')
-          .backgroundColor('#1D1C1A')
+          .fontColor(this.palette.text)
+          .placeholderColor(this.palette.muted)
+          .backgroundColor(this.palette.surface)
           .borderRadius(12)
           .onChange((val: string) => {
             this.manualUrlInput = val;
@@ -1400,8 +1400,8 @@ struct Index {
             .width('100%')
             .height(42)
             .fontSize(14)
-            .fontColor('#ECEAE4')
-            .backgroundColor('#2A2825')
+            .fontColor(this.palette.text)
+            .backgroundColor(this.palette.subtle)
             .borderRadius(12)
             .onClick(() => {
               this.handleNewEndpoint(this.manualUrlInput);
@@ -1424,7 +1424,7 @@ struct Index {
         Text('连接中断')
           .fontSize(18)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#ECEAE4')
+          .fontColor(this.palette.text)
 
         Text(this.loadErrorMessage)
           .fontSize(13)
@@ -1435,8 +1435,8 @@ struct Index {
           .width('100%')
           .height(44)
           .fontSize(15)
-          .fontColor('#141413')
-          .backgroundColor('#E08B6C')
+          .fontColor(this.palette.accentText)
+          .backgroundColor(this.palette.accent)
           .borderRadius(12)
           .onClick(() => {
             if (this.activeProfile !== null) {
@@ -1449,8 +1449,8 @@ struct Index {
             .width('100%')
             .height(42)
             .fontSize(14)
-            .fontColor('#ECEAE4')
-            .backgroundColor('#2A2825')
+            .fontColor(this.palette.text)
+            .backgroundColor(this.palette.subtle)
             .borderRadius(12)
             .onClick(() => {
               const alt = this.findAlternateProfile();
@@ -1465,8 +1465,8 @@ struct Index {
           .width('100%')
           .height(42)
           .fontSize(14)
-          .fontColor('#ECEAE4')
-          .backgroundColor('#262421')
+          .fontColor(this.palette.text)
+          .backgroundColor(this.palette.subtle)
           .borderRadius(12)
           .onClick(() => {
             this.startQrScan();
@@ -1476,8 +1476,8 @@ struct Index {
           .width('100%')
           .height(40)
           .fontSize(13)
-          .fontColor('#A19D94')
-          .backgroundColor('#141413')
+          .fontColor(this.palette.muted)
+          .backgroundColor(this.palette.bg)
           .borderRadius(12)
           .onClick(() => {
             this.showManagerSheet = true;
@@ -1485,18 +1485,18 @@ struct Index {
 
         Text('任何页面下双击顶部状态栏也可随时呼出线路管理')
           .fontSize(11)
-          .fontColor('#76726A')
+          .fontColor(this.palette.muted)
           .textAlign(TextAlign.Center)
       }
       .width('84%')
       .padding(22)
-      .backgroundColor('#1D1C1A')
+      .backgroundColor(this.palette.surface)
       .borderRadius(18)
-      .border({ width: 1, color: '#2C2A27' })
+      .border({ width: 1, color: this.palette.border })
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(this.isDarkTheme ? '#EB141413' : '#EBFAF9F5')
+    .backgroundColor('#EB' + this.palette.bg.substring(1))
   }
 
   @Builder
@@ -1510,110 +1510,107 @@ struct Index {
           this.showManagerSheet = false;
         })
 
-      Column({ space: 14 }) {
-        Row() {
-          Text('连接线路')
-            .fontSize(17)
-            .fontWeight(FontWeight.Medium)
-            .fontColor('#ECEAE4')
-          Blank()
-          Button('关闭')
-            .height(30)
-            .fontSize(13)
-            .fontColor('#A19D94')
-            .backgroundColor('#2A2825')
-            .borderRadius(8)
+      Scroll() {
+        Column({ space: 12 }) {
+          Row() {
+            Text('连接线路')
+              .fontSize(19)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.palette.text)
+              .layoutWeight(1)
+            Button('关闭')
+              .height(40)
+              .fontSize(14)
+              .fontColor(this.palette.muted)
+              .backgroundColor(Color.Transparent)
+              .onClick(() => { this.showManagerSheet = false; })
+          }
+          .width('100%')
+
+          Button('扫码配对新线路')
+            .width('100%')
+            .height(44)
+            .fontSize(15)
+            .fontColor(this.palette.accentText)
+            .backgroundColor(this.palette.accent)
+            .borderRadius(12)
             .onClick(() => {
               this.showManagerSheet = false;
+              this.startQrScan();
             })
-        }
-        .width('100%')
 
-        Button('扫码配对新线路')
+          Row({ space: 8 }) {
+            TextInput({ placeholder: '或粘贴配对链接', text: this.manualUrlInput })
+              .layoutWeight(1)
+              .height(42)
+              .fontSize(13)
+              .fontColor(this.palette.text)
+              .placeholderColor(this.palette.muted)
+              .backgroundColor(this.palette.bg)
+              .borderRadius(10)
+              .onChange((val: string) => {
+                this.manualUrlInput = val;
+              })
+
+            Button('连接')
+              .height(42)
+              .fontSize(13)
+              .fontColor(this.palette.text)
+              .backgroundColor(this.palette.subtle)
+              .borderRadius(10)
+              .onClick(() => {
+                this.handleNewEndpoint(this.manualUrlInput);
+              })
+          }
           .width('100%')
-          .height(44)
-          .fontSize(15)
-          .fontColor('#141413')
-          .backgroundColor('#E08B6C')
-          .borderRadius(12)
-          .onClick(() => {
-            this.showManagerSheet = false;
-            this.startQrScan();
-          })
 
-        Row({ space: 8 }) {
-          TextInput({ placeholder: '或粘贴配对链接', text: this.manualUrlInput })
-            .layoutWeight(1)
-            .height(42)
-            .fontSize(13)
-            .fontColor('#ECEAE4')
-            .placeholderColor('#76726A')
-            .backgroundColor('#141413')
-            .borderRadius(10)
-            .onChange((val: string) => {
-              this.manualUrlInput = val;
-            })
-
-          Button('连接')
-            .height(42)
-            .fontSize(13)
-            .fontColor('#ECEAE4')
-            .backgroundColor('#2A2825')
-            .borderRadius(10)
-            .onClick(() => {
-              this.handleNewEndpoint(this.manualUrlInput);
-            })
-        }
-        .width('100%')
-
-        if (this.profiles.length > 0) {
-          Scroll() {
+          if (this.profiles.length > 0) {
             Column({ space: 8 }) {
               ForEach(this.profiles, (item: ConnectionProfile) => {
                 Row({ space: 8 }) {
-                  Column({ space: 4 }) {
-                    Row({ space: 6 }) {
-                      Text(lineKind(item))
-                        .fontSize(10)
-                        .fontColor('#141413')
-                        .backgroundColor(this.kindBadgeColor(item.kind))
-                        .borderRadius(4)
-                        .padding({ left: 5, right: 5, top: 1, bottom: 1 })
-                      Text(item.label)
-                        .fontSize(14)
-                        .fontWeight(FontWeight.Medium)
-                        .fontColor('#ECEAE4')
-                        .maxLines(1)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    }
-                    Text(item.origin + (this.activeProfile?.id === item.id && this.lineLatencyMs >= 0
-                      ? ' · ' + this.lineLatencyMs.toString() + ' ms' : ''))
-                      .fontSize(11)
-                      .fontColor('#76726A')
-                      .maxLines(1)
+                  Column({ space: 6 }) {
+                    Text(lineTitle(item.origin))
+                      .fontSize(14)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(this.palette.text)
+                      .width('100%')
+                      .maxLines(2)
+                      .wordBreak(WordBreak.BREAK_ALL)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    Row({ space: 6 }) {
+                      if (this.activeProfile?.id === item.id) {
+                        Text('当前')
+                          .fontSize(11)
+                          .fontWeight(FontWeight.Medium)
+                          .fontColor(this.palette.accentText)
+                          .backgroundColor(this.palette.accent)
+                          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                          .borderRadius(5)
+                      }
+                      Text(lineDescription(lineKind(item), item.origin, item.label,
+                        this.activeProfile?.id === item.id ? this.lineLatencyMs : -1))
+                        .fontSize(12)
+                        .fontColor(this.palette.muted)
+                        .layoutWeight(1)
+                    }
+                    .width('100%')
                   }
                   .alignItems(HorizontalAlign.Start)
                   .layoutWeight(1)
+                  .clip(true)
                   .onClick(() => {
                     this.store.setActiveProfile(item.id);
                     this.connectToProfile(item, false);
                   })
 
-                  if (this.activeProfile?.id === item.id) {
-                    Text('当前')
-                      .fontSize(11)
-                      .fontColor('#E08B6C')
-                      .padding({ left: 4, right: 4 })
-                  }
-
                   Button('删除')
-                    .height(28)
-                    .fontSize(11)
-                    .fontColor('#EF6F6C')
-                    .backgroundColor('#2B1D1C')
-                    .borderRadius(6)
-                    .padding({ left: 8, right: 8 })
+                    .width(52)
+                    .height(44)
+                    .fontSize(13)
+                    .fontColor(this.palette.danger)
+                    .backgroundColor(Color.Transparent)
+                    .padding({ left: 4, right: 4 })
+                    .accessibilityText('删除线路 ' + lineTitle(item.origin))
                     .onClick(() => {
                       const nextList = this.store.removeProfile(item.id);
                       this.profiles = nextList;
@@ -1629,29 +1626,28 @@ struct Index {
                     })
                 }
                 .width('100%')
-                .padding(12)
-                .backgroundColor(this.activeProfile?.id === item.id ? '#262420' : '#141413')
-                .borderRadius(12)
+                .padding({ left: 12, right: 4, top: 11, bottom: 11 })
+                .backgroundColor(this.activeProfile?.id === item.id ? this.palette.subtle : this.palette.bg)
+                .borderRadius(14)
                 .border({
                   width: 1,
-                  color: this.activeProfile?.id === item.id ? '#E08B6C' : '#2C2A27'
+                  color: this.activeProfile?.id === item.id ? this.palette.accent : this.palette.border
                 })
               }, (item: ConnectionProfile) => item.id)
             }
+            .width('100%')
           }
-          .constraintSize({ maxHeight: 220 })
         }
+        .width('100%')
+        .padding({ left: 18, right: 18, top: 12, bottom: this.bottomRectHeight + 18 })
       }
       .width('100%')
-      .padding({
-        left: 18,
-        right: 18,
-        top: 18,
-        bottom: this.bottomRectHeight + 18
-      })
-      .backgroundColor('#1D1C1A')
-      .borderRadius({ topLeft: 20, topRight: 20 })
-      .border({ width: { top: 1 }, color: '#2C2A27' })
+      .constraintSize({ maxHeight: '86%' })
+      .scrollBar(BarState.Auto)
+      .backgroundColor(this.palette.surface)
+      .borderRadius({ topLeft: 22, topRight: 22 })
+      .clip(true)
+      .border({ width: { top: 1 }, color: this.palette.border })
     }
     .width('100%')
     .height('100%')

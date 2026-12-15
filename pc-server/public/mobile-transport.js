@@ -4,7 +4,8 @@ export function mobileBase(pathname = globalThis.location?.pathname || "") {
   return pathname.match(/^\/i\/[^/]+(?=\/|$)/)?.[0] || "";
 }
 
-const deliveryRoutes = new Set(["/api/turn", "/api/thread/new", "/api/thread/queue"]);
+const replyRoutes = new Set(["/api/server-request", "/api/approval"]);
+const deliveryRoutes = new Set(["/api/turn", "/api/thread/new", "/api/thread/queue", ...replyRoutes]);
 const etagSnapshotRoute = /^\/api\/(?:threads(?:\/search)?|thread(?:\/(?:turn|file))?|providers|quotas)(?:\?|$)/;
 const MAX_ETAG_CACHE_ENTRIES = 48;
 const MAX_ETAG_CACHE_CHARS = 1_000_000;
@@ -62,6 +63,7 @@ export function createMobileTransport({
     try {
       const fetchOpts = {
         credentials: "same-origin", signal: controller.signal, cache: "no-store",
+        ...(replyRoutes.has(path) || path === "/api/delivery/status" || path === "/api/thread/prefs" ? { priority: "high" } : {}),
         ...(body === undefined
           ? (cachedEtag?.etag ? { headers: { "If-None-Match": cachedEtag.etag } } : {})
           : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
@@ -127,7 +129,8 @@ export function createMobileTransport({
 
   async function post(path, body = {}) {
     if (!deliveryRoutes.has(path)) {
-      const timeout = path === "/api/thread/upload" ? 120_000 : path === "/api/wechat/capture" ? 600_000 : 30_000;
+      const timeout = path === "/api/thread/upload" ? 120_000 : path === "/api/wechat/capture" ? 600_000
+        : path === "/api/voice/transcribe" ? 45_000 : 30_000;
       return request(path, body, timeout);
     }
     const id = makeId();
@@ -139,7 +142,7 @@ export function createMobileTransport({
         ...body,
         images: body.images.map(img => img?.uploadRef ? { name: img.name, uploadRef: img.uploadRef } : img),
       } : body;
-      const result = await request(path, { ...wire, clientRequestId: id }, 40_000);
+      const result = await request(path, { ...wire, clientRequestId: id }, replyRoutes.has(path) ? 12_000 : 40_000);
       forget(id);
       return result;
     } catch (error) {
@@ -154,6 +157,12 @@ export function createMobileTransport({
         const receipt = await lookup(id).catch(() => null);
         if (receipt?.state === "accepted") return { ...receipt.result, recovered: true };
         if (receipt?.state === "rejected") throw error;
+        // Old hosts accept answers without recording a receipt. A missing
+        // receipt is not permission to repeat a choice or an approval.
+        if (replyRoutes.has(path) && receipt?.state === "missing") {
+          forget(id);
+          break;
+        }
         if (receipt?.state === "uncertain") break;
       }
       throw Object.assign(new Error("暂时无法确认电脑是否收到，请先核对会话，避免重复发送"), {

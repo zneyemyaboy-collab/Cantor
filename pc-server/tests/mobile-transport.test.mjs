@@ -32,7 +32,7 @@ test("direct and relayed mobile reads, posts and status queries keep the selecte
 });
 
 test("dropped POST responses and transient gateways only retry status, never the command", async () => {
-  for (const route of ["/api/thread/new", "/api/turn", "/api/thread/queue"]) {
+  for (const route of ["/api/thread/new", "/api/turn", "/api/thread/queue", "/api/server-request", "/api/approval"]) {
     for (const status of [0, 408, 502, 503, 504, 530]) {
       let count = 0;
       const t = harness(() => {
@@ -77,7 +77,7 @@ test("rejected commands, rate limits and HTML responses do not turn into success
 });
 
 test("only a committed image reference travels over the wire while the pending UI keeps its preview", async () => {
-  for (const route of ["/api/thread/new", "/api/turn", "/api/thread/queue"]) {
+  for (const route of ["/api/thread/new", "/api/turn", "/api/thread/queue", "/api/server-request", "/api/approval"]) {
     const t = harness(() => ok({ ok: true }));
     const uploadRef = { id: "fixture", index: 1 };
     const preview = { name: "图.png", dataUrl: "data:image/png;base64,YQ==", uploadRef };
@@ -101,5 +101,30 @@ test("transient 502 retries only a read snapshot on the same route, bounded to t
     const other = harness(() => ok({ error: { code } }, status));
     await assert.rejects(other.api.get(path), { status });
     assert.equal(other.requests.length, attempts);
+  }
+});
+
+test("answers and permissions use high priority, recover a dropped acknowledgement and never repeat a decision", async () => {
+  for (const route of ["/api/server-request", "/api/approval"]) {
+    for (const state of ["accepted", "missing", "pending", "uncertain"]) {
+      const seen = [];
+      const api = createMobileTransport({
+        base: "/i/demo", wait: async () => {}, storage: () => null, makeId: () => "reply-id",
+        fetchImpl: async (path, opt) => {
+          const body = JSON.parse(opt.body);
+          assert.equal(body.clientRequestId, "reply-id");
+          assert.equal(opt.priority, "high");
+          seen.push(path);
+          if (path.endsWith(route)) return new Response("", { status: 502 });
+          assert.deepEqual(body, { clientRequestId: "reply-id" });
+          return ok({ state, result: { queued: true } });
+        }
+      });
+      const result = api.post(route, { requestId: "id", requestVersion: "v1", decision: "accept" });
+      if (state === "accepted") assert.deepEqual(await result, { queued: true, recovered: true });
+      else await assert.rejects(result, { uncertain: true });
+      assert.equal(seen[0], "/i/demo" + route);
+      assert.ok(seen.length > 1 && seen.slice(1).every(path => path === "/i/demo/api/delivery/status"));
+    }
   }
 });

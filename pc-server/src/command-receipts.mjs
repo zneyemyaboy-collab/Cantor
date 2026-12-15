@@ -74,6 +74,8 @@ export function createCommandReceipts(dataDir) {
         ...(result?.turn?.id ? { turn: { id: result.turn.id } } : {}),
         ...(result?.entry?.id ? { entry: { id: result.entry.id } } : {}),
         ...(result?.steered ? { steered: true } : {}),
+        ...(result?.queued ? { queued: true } : {}),
+        ...(result?.skipped ? { skipped: true } : {}),
         ...(result?.native ? { native: true } : {}),
       };
       if (!closed) conn.prepare("UPDATE receipts SET state = 'accepted', receipt = ? WHERE id = ?")

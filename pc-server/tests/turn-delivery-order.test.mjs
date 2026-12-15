@@ -189,6 +189,25 @@ test("ambiguous legacy approval keys must not choose an arbitrary profile", asyn
   assert.equal(hub.allPendingRequests().length, 2);
 });
 
+test("stopping a pending command declines only this thread and resolves its original request version", async (t) => {
+  const { hub, provider, ask, notify } = await fixture(t);
+  const resolved = [];
+  const decisions = [];
+  hub.subscribe((name, event) => { if (name === "server_request_resolved") resolved.push(event); });
+  provider.respondServerRequest = async (_profile, _req, input) => { decisions.push(input); };
+  provider.interrupt = async () => ({ ok: true, turnId: "one" });
+  notify("one", "started");
+  const req = { provider: "codex", profileId: "default", threadId: tid, id: "17", kind: "command" };
+  ask(req);
+  ask({ ...req, threadId: "codex:default:other", id: "18" });
+  const first = hub.pendingRequestsForThread(tid)[0];
+  await hub.interrupt({ threadId: tid, turnId: "one" });
+  assert.deepEqual(decisions, [{ decision: "decline" }]);
+  assert.deepEqual(resolved, [{ threadId: tid, requestId: first.id, requestVersion: first.requestVersion }]);
+  assert.equal(hub.pendingRequestsForThread(tid).length, 0);
+  assert.equal(hub.pendingRequestsForThread("codex:default:other").length, 1);
+});
+
 test("two taps accept only once and a late reply cannot resolve a reused approval ID", async (t) => {
   const { hub, provider, ask } = await fixture(t);
   const work = Promise.withResolvers();

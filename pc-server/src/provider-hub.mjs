@@ -1981,8 +1981,7 @@ export class ProviderHub {
         if (existingId === publicId || (req.askSignature && entry.publicRequest?.askSignature === req.askSignature)) {
           return;
         }
-        this.#pendingRequests.delete(existingId);
-        this.#broadcast("server_request_resolved", { requestId: existingId, threadId });
+        this.#resolvePending(entry);
       }
     }
     const record = {
@@ -2016,17 +2015,16 @@ export class ProviderHub {
   }
 
   #clearPendingRequestsForThread(threadId, { keepFollowUp = false } = {}) {
-    for (const [reqId, entry] of [...this.#pendingRequests.entries()]) {
+    for (const entry of [...this.#pendingRequests.values()]) {
       if (entry.threadId !== threadId) continue;
       if (keepFollowUp && entry.publicRequest?.isPromptFollowUp) continue;
-      this.#pendingRequests.delete(reqId);
-      this.#broadcast("server_request_resolved", { requestId: reqId, threadId });
+      this.#resolvePending(entry);
     }
   }
 
   #clearFollowUpUserInputRequestsForThread(threadId, { markResolved = false } = {}) {
     if (!threadId) return;
-    for (const [reqId, entry] of [...this.#pendingRequests.entries()]) {
+    for (const entry of [...this.#pendingRequests.values()]) {
       if (entry.threadId !== threadId) continue;
       if (entry.publicRequest?.kind !== "userInput" || !entry.publicRequest?.isPromptFollowUp) continue;
       if (markResolved) {
@@ -2037,8 +2035,7 @@ export class ProviderHub {
           // Ignore provider lookup errors.
         }
       }
-      this.#pendingRequests.delete(reqId);
-      this.#broadcast("server_request_resolved", { requestId: reqId, threadId });
+      this.#resolvePending(entry);
     }
   }
 
@@ -2118,9 +2115,8 @@ export class ProviderHub {
       const { method, params } = evt;
       if (method === "serverRequest/resolved") {
         const requestId = `${evt.provider}:${evt.profileId}:${params?.requestId}`;
-        if (this.#pendingRequests.delete(requestId)) {
-          this.#broadcast("server_request_resolved", { requestId, threadId });
-        }
+        const entry = this.#pendingRequests.get(requestId);
+        if (entry && (!threadId || entry.threadId === threadId)) this.#resolvePending(entry);
       } else if (threadId && method === "turn/started") {
         this.#activeTurns.set(threadId, { turnId: incoming || "", startedAt: Date.now() });
         this.#threadLastErrors.delete(threadId);
@@ -2464,6 +2460,7 @@ export class ProviderHub {
             threadId: entry.threadId,
             text: result.followUpText,
             preferNative: true,
+            includeItems: false,
           });
           delivery = { queued: true };
         } else {
@@ -2487,6 +2484,7 @@ export class ProviderHub {
                 threadId: entry.threadId,
                 text: result.followUpText,
                 preferNative: true,
+                includeItems: false,
               });
               delivery = { queued: true };
             } else {
@@ -5068,11 +5066,16 @@ export class ProviderHub {
     // A phone with an old snapshot may still submit the previous directory.
     const boundCwd = this.#metaStore.workspaceFor?.(threadId);
     const effectiveCwd = boundCwd || String(cwd || "").trim() || savedPrefs?.cwd || cachedCtx?.cwd || "";
-    await this.#metaStore.setThreadPrefs(threadId, {
-      ...(effectiveModel ? { model: effectiveModel } : {}),
-      ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
-      permissionMode: cleanPerm,
-    });
+    // A live steer inherits the acknowledged preferences. Do not serialize
+    // the whole metadata store again to persist identical values.
+    if (!steer || !target || savedPrefs?.permissionMode !== cleanPerm ||
+        effectiveModel !== (savedPrefs?.model || "") || effectiveEffort !== (savedPrefs?.reasoningEffort || "")) {
+      await this.#metaStore.setThreadPrefs(threadId, {
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+        ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
+        permissionMode: cleanPerm,
+      });
+    }
     if (!isSystemResume && cleanText) {
       await this.#metaStore.recordUserTurnForTitle(threadId);
     }
@@ -5196,6 +5199,7 @@ export class ProviderHub {
     permissionMode = "workspace",
     goalMode = false,
     preferNative = false,
+    includeItems = true,
   } = {}) {
     const parsed = parseCompositeThreadId(threadId);
     if (preferNative && parsed.provider === "codex" && !(images && images.length)) {
@@ -5206,7 +5210,7 @@ export class ProviderHub {
         text,
       });
       if (native?.supported) {
-        return { ...native, threadId, native: true, items: await this.listQueuedTurns(threadId) };
+        return { ...native, threadId, native: true, ...(includeItems ? { items: await this.listQueuedTurns(threadId) } : {}) };
       }
     }
     const entry = this.#queue.enqueue(threadId, {
@@ -5235,7 +5239,9 @@ export class ProviderHub {
         sourceLabel: "控制端队列",
         canCancel: true,
       }),
-      items: await this.listQueuedTurns(threadId),
+      // A submitted answer only needs the durable enqueue confirmation.
+      // Avoid waiting on the native transcript index before returning it.
+      ...(includeItems ? { items: await this.listQueuedTurns(threadId) } : {}),
     };
   }
 

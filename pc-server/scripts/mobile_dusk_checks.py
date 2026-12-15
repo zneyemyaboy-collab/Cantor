@@ -122,7 +122,7 @@ def check_dusk(page, width, dark, prefix, errors, screens):
         assert not errors, (name, errors[:3])
         if screens:
             page.wait_for_timeout(110)
-            page.screenshot(path=str(screens / f"Cantor_闪电与复位_{theme}_{name}_v4.png"), animations="disabled")
+            page.screenshot(path=str(screens / f"Cantor_简洁输入与回执_{theme}_{name}_v5.png"), animations="disabled")
 
     def prefs(n):
         wait(f"fixture.prefWrites.length>={n}")
@@ -131,8 +131,27 @@ def check_dusk(page, width, dark, prefix, errors, screens):
         return ev("fixture.prefWrites.at(-1)")
 
     page.set_default_timeout(7000)
+    def check_editor(selector, label):
+        field = loc(selector)
+        field.fill("一行")
+        small = field.bounding_box()["height"]
+        field.fill("第一行\n第二行\n第三行")
+        assert field.evaluate("el=>el.clientHeight>=80 && el.scrollHeight<=el.clientHeight+1"), label
+        field.fill("输入的文字应该随可用宽度自然换行，同时下方按钮始终可以点按。")
+        assert field.evaluate("el=>el.clientHeight>40 && el.scrollHeight<=el.clientHeight+1")
+        assert field.evaluate("""el=>el.getBoundingClientRect().bottom <=
+          el.parentElement.querySelector('.composer-box').getBoundingClientRect().top""")
+        if label: snap(label)
+        field.fill("长段落"*100)
+        assert field.evaluate("el=>el.scrollHeight>el.clientHeight && el.clientHeight<=176 && el.scrollWidth<=el.clientWidth+1")
+        field.fill("")
+        assert field.bounding_box()["height"] <= small+1
     loc(".thread-row").first.wait_for()
     assert loc(".model-speed, #chatSpeedChip, #newSpeedChip, [data-pick-mode$='-speed']").count() == 0
+    assert not loc("#connectBtn").inner_text().strip() and loc("#connectBtn svg").count()==1
+    assert "工作电脑" in loc("#connectBtn").get_attribute("aria-label")
+    assert ev("parseFloat(getComputedStyle(document.querySelector('#conversationHeading')).fontSize)<=25")
+    assert ev("getComputedStyle(document.querySelector('.cantor-mark')).filter!=='none'")
     snap("01_会话")
     click("#searchBtn")
     page.fill("#threadQuery", "山野 晨雾")
@@ -146,6 +165,28 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     click("#themeBtn")
     assert loc("#skinSheetBackdrop .sheet-panel").bounding_box()["height"] >= page.viewport_size["height"] - 1
     snap("03_外观")
+    ev("""() => {
+      fixture.palette = [];
+      window.HarmonyBridge = {syncPalette:(mode,colors)=>fixture.palette.push([mode,...colors.split(",")])};
+    }""")
+    click("[data-skin-accent=teal]")
+    current = ev("fixture.palette.at(-1)")
+    assert current[0] == dark and len(current) == 7
+    assert current[5] == ("#2DD4BF" if dark else "#0D9488"), current
+    ev("""() => {
+      const field = document.querySelector("#skinCustomAccentInput");
+      field.value = "#123abc";
+      field.dispatchEvent(new Event("input",{bubbles:true}));
+    }""")
+    assert ev("fixture.palette.at(-1)[5].toLowerCase()") == "#123abc"
+    click("[data-skin-mode="+("light" if dark else "dark")+"]")
+    assert ev("fixture.palette.at(-1)[0]") != dark
+    click("[data-skin-mode=system]")
+    assert ev("fixture.palette.at(-1)[0]") == dark
+    ev("window.HarmonyBridge={syncTheme:mode=>{fixture.legacyTheme=mode}}")
+    click("[data-skin-accent=terracotta]")
+    assert ev("fixture.legacyTheme") == dark
+    ev("delete window.HarmonyBridge")
     click("#skinBack")
     click("#connectBtn")
     loc("#connSheetBackdrop").wait_for()
@@ -239,6 +280,7 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     click("#newSettingsBtn")
     snap("15_会话设置")
     click("#closeAction")
+    check_editor("#newPromptInput","")
     page.fill("#newPromptInput", "保留草稿")
     click("#newEffortChip")
     page.go_back()
@@ -283,6 +325,18 @@ def check_dusk(page, width, dark, prefix, errors, screens):
         loc("#toast").wait_for(state="hidden")
     snap("31_运行中")
     assert cube.is_visible() and loc("#stopBtn").is_visible()
+    assert loc("#sendBtn").is_hidden()
+    page.fill("#promptInput","把前两段保留，标题改小一些。\n请同时确认右边按钮的位置。")
+    assert loc("#stopBtn").is_visible() and loc("#sendBtn").is_visible()
+    both = ev("""() => {
+      const rect=id=>document.getElementById(id).getBoundingClientRect();
+      return rect("promptInput").bottom <= rect("chatModelChip").top &&
+        rect("chatModelChip").right <= rect("chatMicBtn").left + 1 &&
+        rect("stopBtn").right <= rect("sendBtn").left && rect("sendBtn").right<=innerWidth;
+    }""")
+    assert both
+    snap("40_运行时输入")
+    page.fill("#promptInput","")
     click("#backBtn")
     click("#wechatImportBtn")
     click('[data-wx-selection="record"]')
@@ -310,22 +364,36 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     if screens:
         loc("#toast").wait_for(state="hidden")
     snap("18_会话正文")
-    click("[data-gallery-compare]")
-    loc("#albumCompare").wait_for()
-    snap("19_对比")
-    src = loc("#albumCompare img").first.get_attribute("src")
-    click("#albumSwap")
-    assert src != loc("#albumCompare img").first.get_attribute("src")
+    check_editor("#promptInput","39_多行输入")
+    assert not loc("[data-gallery-compare],.gallery-review,[data-album=compare],#albumCommit").count()
+    assert not loc("#chatStream .gallery-tools").count()
+    page.fill("#promptInput","保留这段草稿")
+    click("#chatStream .gallery .media-card:nth-child(2) .media-img-btn")
+    loc("#lightboxImg").wait_for()
+    assert loc("#lightboxCounter").inner_text()=="2 / 2"
+    click("#albumZoom")
+    assert loc("#lightboxStage.is-zoomed").count()
+    snap("19_放大查看")
     click('[data-album="all"]')
+    assert loc("#lightboxGrid .album-entry").count()==2
     snap("20_全部图片")
-    click('[data-album="compare"]')
-    click("#albumCommit")
-    assert loc("#promptInput").input_value()
-    page.fill("#promptInput","")
+    click('[data-album="single"]')
+    assert loc("#lightboxCounter").inner_text()=="2 / 2"
+    click('[data-album="all"]')
+    click('[data-view-index="0"]')
+    assert loc("#lightboxCounter").inner_text()=="1 / 2"
+    assert loc("#lightboxDownloadBtn").is_enabled()
+    click("#lightboxCloseBtn")
+    assert loc("#promptInput").input_value()=="保留这段草稿"
+    page.fill("#promptInput","保留草稿第一行\n第二行\n第三行")
     click("#backBtn")
     loc(".home-preview img").first.wait_for()
     snap("27_选图预览")
     click('[data-open-thread="codex:a:sample"]')
+    loc("#promptInput").wait_for()
+    assert loc("#promptInput").input_value()=="保留草稿第一行\n第二行\n第三行"
+    assert loc("#promptInput").evaluate("el=>el.clientHeight>=80 && el.scrollHeight<=el.clientHeight+1")
+    page.fill("#promptInput","")
     wait("document.querySelector('#chatEffortLabel').textContent==='高'")
     click("#chatMore")
     snap("21_会话操作")
@@ -336,10 +404,15 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     click('[data-thread-action="notices"]')
     loc("#notifySheetBackdrop").wait_for()
     click("#closeNotifySheetBtn")
+    assert not loc(".perm-chip, .picker-links, #pickerLinks, #sessionActions [data-pick-mode]").count()
+    assert loc("#chatControlsRow button").count() == 1
     click("#chatModelChip")
+    click(".effort-name")
     loc('[data-pick-val="model-a"]').wait_for()
     snap("22_模型")
-    click('#pickerLinks [data-pick-mode="chat-perm"]')
+    click("#closePickerSheetBtn")
+    click("#chatAttachBtn")
+    click("#choosePermission")
     loc('[data-pick-val="turbo"]').wait_for()
     snap("23_权限")
     click('[data-pick-val="turbo"]')
@@ -357,6 +430,7 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     assert loc("#chatView").is_visible() and "thread=" in page.url
     click("#chatEffortChip")
     slider.wait_for()
+    wait("document.querySelector('#pickerSheetBackdrop .sheet-panel').getAnimations().length===0")
     box = slider.bounding_box()
     y = box["y"] + box["height"]/2
     x = box["x"] + box["width"] - 3
@@ -379,11 +453,23 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     page.mouse.up()
     assert prefs(1)["effort"] == "persistent"
     cdp.detach()
+    ev("""() => {
+      const t=fixture.threads[0];
+      t.pendingCount=0;
+      fixture.source.fire("server_request_resolved",{threadId:t.id,requestId:"old"});
+      fixture.source.fire("provider_event",{type:"codex_notification",threadId:t.id,provider:"codex",
+        method:"thread/tokenUsage/updated",params:{tokenUsage:{last:{totalTokens:16000},modelContextWindow:100000}}});
+    }""")
+    assert loc("#chatContextRing").is_visible()
+    page.fill("#promptInput","把清晨的薄雾再调淡一些。")
+    assert loc("#sendBtn").is_enabled()
+    snap("38_输入框")
     click("#chatEffortChip")
     assert loc(".effort-name em").inner_text() == "GPT-6.3 Astra"
     assert loc(".effort-name strong").inner_text() == "持续"
     assert loc(".effort-track b svg").is_visible()
     assert slider.get_attribute("max") == "6"
+    wait("document.querySelector('#pickerSheetBackdrop .sheet-panel').getAnimations().length===0")
     panel = loc("#pickerSheetBackdrop .sheet-panel").bounding_box()
     assert panel["height"] == 122 and panel["width"] == min(width-20,320), panel
     thumb = loc(".effort-track b").bounding_box()
@@ -413,11 +499,50 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     snap("33_闪电加速")
     click(".effort-fast")
     assert prefs(3)["serviceTier"]=="default"
+    page.fill("#promptInput","")
     click("#chatEffortChip")
     assert bolt.get_attribute("aria-pressed")=="false"
     assert loc(".effort-name strong").inner_text()=="持续"
     escape()
-    click("#chatPermChip")
+    # Simulate a pre-upgrade desktop and then a host restart. An unsupported
+    # host must not be sent a preference or re-open a dead-end speed screen.
+    ev("""() => {
+      const f=fixture, baseFetch=window.fetch;
+      f.tiers=undefined;
+      f.reloads=0;
+      window.fetch=async(path,opt={})=>{
+        if(path.startsWith(f.base+"/api/models?")){
+          f.reloads++;
+          const body=await (await baseFetch(path,opt)).json();
+          for(const entry of body.data)entry.serviceTiers=f.tiers;
+          return Response.json(body);
+        }
+        return baseFetch(path,opt);
+      };
+      f.source.fire("ready",{bootId:"legacy",pendingRequests:[]});
+    }""")
+    wait("fixture.reloads>0")
+    click("#chatModelChip")
+    click(".effort-fast")
+    wait("document.querySelector('#toast').textContent.includes('空闲')")
+    assert not loc("[data-reload-speeds], #pickerLinks").count()
+    assert loc(".effort-bar").is_visible() and ev("fixture.prefWrites.length===3")
+    escape()
+    ev("""() => {
+       fixture.tiers=[{id:"priority",description:"2x speed"},{id:"ultrafast",description:"3x speed"}];
+       fixture.source.fire("ready",{bootId:"replacement",pendingRequests:[]});
+    }""")
+    wait("fixture.reloads>=3 && !document.querySelector('#chatEffortChip').hidden")
+    click("#chatModelChip")
+    click(".effort-fast")
+    loc('[data-pick-val="ultrafast"]').wait_for()
+    assert loc("#pickerOptionsList .picker-opt").count()==3
+    if screens:
+        loc("#toast").wait_for(state="hidden")
+    snap("37_多档速度")
+    escape()
+    click("#chatAttachBtn")
+    click("#choosePermission")
     click('[data-pick-val="safe"]')
     assert prefs(4)["effort"] == "persistent"
     click("#chatEffortChip")
@@ -432,6 +557,7 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     assert loc("#chatEffortLabel").inner_text() == "中"
     ev("fixture.rejectPrefs=false")
     click("#chatModelChip")
+    click(".effort-name")
     click('[data-pick-val="fixed"]')
     assert prefs(7)["effort"] == ""
     assert loc("#chatEffortChip").is_hidden()
@@ -457,6 +583,136 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     click("#approvalNote")
     assert ev("document.activeElement.id==='promptInput'")
     assert not ev("fixture.requests.some(r=>['/api/approval','/api/turn','/api/notifications/test','/api/server-request'].includes(r.route))")
+    # Exercise the real form while a simulated legacy or new host withholds,
+    # drops or rejects the acknowledgement. No engine, microphone or network.
+    ev("""() => {
+      const f=fixture, threadId=f.threads[0].id;
+      document.activeElement?.blur();
+      f.pending=[];
+      f.source.fire("server_request_resolved",{threadId,requestId:"one",requestVersion:"v1"});
+      f.ask=(version,id="question")=>{
+        const req={id,requestVersion:version,threadId,kind:"userInput",title:"确认选图",
+          questions:[{id:"cover",question:"这次印刷用哪一版封面？",options:["清晨版","黄昏版"]}]};
+        f.pending=f.pending.filter(x=>x.id!==id).concat(req);
+        f.source.fire("server_request",{request:req});
+      };
+      f.answers=[]; f.receiptCount=0;
+      const original=window.fetch;
+      window.fetch=async(path,opt={})=>{
+        if (path===f.base+"/api/server-request") {
+          const body=JSON.parse(opt.body);
+          f.answers.push({...body,priority:opt.priority});
+          if(f.answerMode==="hold")await new Promise(done=>f.release=done);
+          if(f.answerMode==="reject")return Response.json({error:{message:"请重新核对"}},{status:400});
+          if(f.answerMode==="missing")return new Response("",{status:502});
+          f.pending=f.pending.filter(x=>x.requestVersion!==body.requestVersion);
+          if(f.answerMode==="drop")return new Response("",{status:502});
+          return Response.json({ok:true,queued:f.answerMode==="queued",steered:f.answerMode==="steer"});
+        }
+        if (path===f.base+"/api/delivery/status") {
+          f.receiptCount++;
+          return Response.json({state:f.answerMode==="missing"?"missing":"accepted",result:{threadId,steered:true}});
+        }
+        return original(path,opt);
+      };
+      f.answerMode="hold";
+      f.ask("first");
+    }""")
+    submit = '#approvalDock [type="submit"]'
+    loc(submit).wait_for()
+    click(".q-opt")
+    page.fill(".q-free-input","请保留原图")
+    snap("34_提问")
+    # Measure on the page clock, not from the Python driver. The update
+    # must be visible in the task of the click, before the server unblocks.
+    first_feedback = ev("""async () => {
+      const form=document.querySelector("#approvalDock form");
+      const start=performance.now();
+      form.requestSubmit();
+      form.dispatchEvent(new Event("submit",{bubbles:true,cancelable:true}));
+      const bar=document.querySelector("#approvalReopen");
+      const sync=document.querySelector("#approvalSheet").hidden && !bar.hidden && bar.disabled &&
+        bar.textContent.includes("正在发送") && [...form.elements].every(el=>el.disabled);
+      await new Promise(requestAnimationFrame);
+      return {sync, frameMs:Math.round(performance.now()-start)};
+    }""")
+    assert first_feedback["sync"], first_feedback
+    assert ev("fixture.answers.length===1 && fixture.answers[0].priority==='high'")
+    assert ev("fixture.answers[0].answers.cover.answers")==["清晨版","请保留原图"]
+    assert loc("#approvalReopen").is_visible()
+    snap("35_发送中")
+    if width==390:
+        wait("document.querySelector('#approvalReopen').innerText.includes('等待电脑确认')")
+    ev("fixture.answerMode='reject';fixture.release()")
+    loc(".reply-error").wait_for()
+    assert loc(".q-free-input").input_value()=="请保留原图" and loc(".q-opt input").first.is_checked()
+    assert loc(submit).is_enabled()
+    snap("36_保留回答")
+    ev("fixture.ask('other','second')")
+    assert loc(".q-free-input").first.input_value()=="请保留原图"
+    assert loc(".q-free-input").last.input_value()==""
+    ev("fixture.answerMode='queued'")
+    click(submit)
+    wait("document.querySelector('#toast').textContent.includes('已排队')")
+    assert loc('#approvalDock form').count()==1
+    ev("fixture.answerMode='drop'")
+    click(".q-opt")
+    click(submit)
+    wait("document.querySelector('#toast').textContent.includes('已追加')")
+    assert ev("fixture.answers.length===3 && fixture.receiptCount===1")
+    assert loc("#approvalSheet").is_hidden()
+    ev("fixture.answerMode='hold';fixture.ask('old')")
+    page.fill(".q-free-input","旧选项")
+    click(submit)
+    ev("fixture.ask('latest')")
+    assert loc(".q-free-input").input_value()==""
+    page.fill(".q-free-input","新选项")
+    ev("fixture.answerMode='steer';fixture.release()")
+    page.wait_for_timeout(90)
+    assert loc(".q-free-input").input_value()=="新选项" and loc(submit).is_enabled()
+    ev("fixture.answerMode='missing'")
+    click(submit)
+    loc(".reply-error").wait_for()
+    assert "未确认" in loc(".reply-error").inner_text()
+    assert ev("fixture.answers.length===5 && fixture.receiptCount===2")
+    ev("fixture.answerMode='steer'")
+    loc(submit).tap()
+    loc("#approvalSheet").wait_for(state="hidden")
+    assert ev("fixture.answers.length===6")
+    # Use only simulated audio and a mock transcript. Voice never sends a message.
+    ev("""() => {
+      const f=fixture, previous=window.fetch;
+      f.stopped=0; f.clips=0;
+      navigator.mediaDevices.getUserMedia=async()=>({getTracks:()=>[{stop(){f.stopped++}}]});
+      window.MediaRecorder=class {
+        mimeType="audio/webm";
+        start(){this.state="recording";}
+        stop(){
+          this.state="inactive";
+          this.ondataavailable({data:new Blob(["demo"],{type:this.mimeType})});
+          queueMicrotask(()=>this.onstop());
+        }
+      };
+      window.fetch=async (path,opt)=>{
+        if(new URL(path,location.href).pathname===f.base+"/api/voice/transcribe"){
+          f.clips++;
+          f.clip=JSON.parse(opt.body);
+          return Response.json({text:"口述内容"});
+        }
+        return previous(path,opt);
+      };
+    }""")
+    page.fill("#promptInput","草稿")
+    click("#chatMicBtn")
+    wait("document.querySelector('#chatMicBtn').getAttribute('aria-pressed')==='true'")
+    click("#chatMicBtn")
+    wait("document.querySelector('#promptInput').value==='草稿 口述内容'")
+    assert ev("fixture.clips===1 && fixture.clip.audioBase64==='ZGVtbw==' && fixture.clip.audioMimeType==='audio/webm'")
+    click("#chatMicBtn")
+    wait("document.querySelector('#chatMicBtn').getAttribute('aria-pressed')==='true'")
+    ev("window.dispatchEvent(new Event('pagehide'))")
+    assert ev("fixture.clips===1 && fixture.stopped===2 && !fixture.requests.some(r=>r.route==='/api/turn')")
+    print(json.dumps({"width": width, "answerFeedback": first_feedback,"answers":6,"receiptReads":2}),flush=True)
     assert ev("!fixture.errors.length")
     assert not errors, errors
     print(json.dumps({"dusk":True, "width":width, "relay":bool(prefix), "views":len(views),
