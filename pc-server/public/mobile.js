@@ -5394,6 +5394,27 @@ function reconcilePendingUserMessages(thread, turns) {
   return kept;
 }
 
+// Pick one settled answer per turn. Some providers mark several messages
+// as final; others (including Harness) omit phase entirely. In the latter
+// case only the trailing reply after tool work is eligible.
+function summaryReplyIndex(turn, items, live, prepared) {
+  if (turn.status && !/^(completed|done|finished|succeeded|success)$/i.test(turn.status)) return -1;
+  if (live && !turn.status) return -1;
+  let fallback = -1;
+  let atTail = !live;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.type === "userMessage") break;
+    if (item.type === "agentMessage") {
+      if (!prepared.has(item)) continue;
+      if (item.phase === "final_answer") return i;
+      if (atTail && !item.phase && !item.questions?.length) fallback = i;
+    }
+    atTail = false;
+  }
+  return fallback;
+}
+
 function messageCopyButton(key) {
   const label = key === "user" ? "复制我的消息" : "复制回复";
   return `<button type="button" class="message-copy" data-copy-message="${key}" title="${label}" aria-label="${label}">${MD_COPY_ICON_SVG}${MD_CHECK_ICON_SVG}</button>`;
@@ -5406,7 +5427,6 @@ function userBubbleHtml(text) {
 function copyMessage(btn) {
   const key = btn.dataset.copyMessage;
   const text = key === "user" ? btn.closest(".msg-user")?.querySelector(".msg-user-text")?.textContent
-    : key === "live" ? $("liveTurnBox")?.__replyText
     : $("chatStream")?.__replyTexts?.[Number(key)];
   void copyMobileText(text).then(() => {
     btn.classList.add("is-copied");
@@ -5821,6 +5841,8 @@ function renderChatStream({ forceDom = false } = {}) {
     const items = Array.isArray(turn.items) ? turn.items : [];
     const prepared = new Map();
     const surfacedTraceVisualKeys = collectTurnAgentVisualKeys(items, t.id, prepared);
+    const isTrailingLiveTurn = turnIdx === turns.length - 1 && isThreadRunning(t);
+    const summaryIndex = summaryReplyIndex(turn, items, isTrailingLiveTurn, prepared);
     let pendingTraces = [];
     let lastAgentNorm = "";
     let lastNote = -1;
@@ -5843,7 +5865,6 @@ function renderChatStream({ forceDom = false } = {}) {
       // Running steps of the active live turn are surfaced exclusively in the
       // single bottom-left live status indicator (.live-working-slot) so the
       // user never sees stacked duplicate spinning rows.
-      const isTrailingLiveTurn = isThreadRunning(t) && turnIdx === turns.length - 1;
       const settled = [];
       for (const row of pendingTraces) {
         if (row === latest) continue;
@@ -5894,7 +5915,7 @@ function renderChatStream({ forceDom = false } = {}) {
         const renderedMd = renderMarkdown(aText, { isStreaming: false, promotedPaths });
         if (!renderedMd && !mediaItems.length) continue;
         const progress = item.phase === "commentary" && !item.questions?.length && !item.delivery && !mediaItems.length;
-        const copy = renderedMd ? messageCopyButton(replies.push(aText) - 1) : "";
+        const copy = i === summaryIndex && renderedMd ? messageCopyButton(replies.push(aText) - 1) : "";
         const html = `<div class="msg-agent${progress ? " progress-update" : ""}">${renderedMd ? `<div class="msg-agent-body">${renderedMd}</div>` : ""}${renderMediaCardsHtml(mediaItems, item.id || turn.id)}${copy}</div>`;
         if (progress) {
           if (hasVisual) flushTraces();
@@ -5967,7 +5988,6 @@ function clearLiveTurnBox() {
   const box = $("liveTurnBox");
   if (!box) return;
   box.hidden = true;
-  box.__replyText = "";
   box.innerHTML = "";
 }
 
@@ -6088,19 +6108,16 @@ function renderLiveTurn() {
     ? renderMarkdown(textTrim, { isStreaming: running, promotedPaths: buildPromotedMediaPathSet(liveMediaItems) })
     : "";
   const liveMediaHtml = liveMediaItems.length ? renderMediaCardsHtml(liveMediaItems) : "";
-  box.__replyText = liveRenderedMd ? textTrim : "";
   if (liveRenderedMd || liveMediaHtml) {
     let mdSlot = textSlot.querySelector(":scope > .msg-agent > .live-md-slot");
     let mediaSlot = textSlot.querySelector(":scope > .msg-agent > .live-media-slot");
     if (!mdSlot || !mediaSlot) {
-      textSlot.innerHTML = `<div class="msg-agent"><div class="live-md-slot"></div><div class="live-media-slot"></div>${messageCopyButton("live")}</div>`;
+      textSlot.innerHTML = `<div class="msg-agent"><div class="live-md-slot"></div><div class="live-media-slot"></div></div>`;
       mdSlot = textSlot.querySelector(":scope > .msg-agent > .live-md-slot");
       mediaSlot = textSlot.querySelector(":scope > .msg-agent > .live-media-slot");
       state.lastLiveMdHtml = "";
       state.lastLiveMediaHtml = "";
     }
-    const liveCopy = textSlot.querySelector(".message-copy");
-    if (liveCopy) liveCopy.hidden = !liveRenderedMd;
     const wrappedMd = liveRenderedMd ? `<div class="msg-agent-body">${liveRenderedMd}</div>` : "";
     if (wrappedMd !== state.lastLiveMdHtml) {
       mdSlot.innerHTML = wrappedMd;

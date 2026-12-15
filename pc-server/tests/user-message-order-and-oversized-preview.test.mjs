@@ -146,6 +146,7 @@ test("mobile.js renders non-steer pending user messages before their target turn
   const src = await readFile(mobilePath, "utf8");
 
   let renderedParts = [];
+  const stream = { innerHTML: "" };
   const sandbox = {
     chatHistory: createHistory(),
     Date,
@@ -166,10 +167,15 @@ test("mobile.js renders non-steer pending user messages before their target turn
       lastRenderedStreamKey: "",
       lastRenderedStreamThreadId: "",
     },
-    $: (id) => (id === "chatStream" ? { innerHTML: "" } : null),
+    $: (id) => (id === "chatStream" ? stream : null),
     isThreadRunning: (t) => Boolean(t?.live),
     dedupeSyntheticTrailingTurns: (turns) => turns,
-    collectTurnAgentVisualKeys: () => new Set(),
+    collectTurnAgentVisualKeys: (items, _id, prepared) => {
+      for (const item of items) {
+        if (item.type === "agentMessage" && item.text?.trim()) prepared.set(item, { text: item.text });
+      }
+      return new Set();
+    },
     collectUniqueTraceVisualMedia: () => [],
     renderClaudeTraceGroupHtml: (traces) => `<div class="trace-group">${traces.length}</div>`,
     renderClaudeStepRowHtml: (tr) => `<div class="step">${tr.id}</div>`,
@@ -211,6 +217,7 @@ test("mobile.js renders non-steer pending user messages before their target turn
       extractTopLevelFunction(src, "matchesPendingUserItem"),
       extractTopLevelFunction(src, "reconcilePendingUserMessages"),
       'const MD_COPY_ICON_SVG = "", MD_CHECK_ICON_SVG = "";',
+      extractTopLevelFunction(src, "summaryReplyIndex"),
       extractTopLevelFunction(src, "messageCopyButton"),
       extractTopLevelFunction(src, "userBubbleHtml"),
       extractTopLevelFunction(src, "renderOptimisticBubbleHtml"),
@@ -245,7 +252,7 @@ test("mobile.js renders non-steer pending user messages before their target turn
   assert.match(renderedParts[0], /is-optimistic/, "pending user message for turn 0 must render BEFORE turn 0 agentMessage");
   assert.match(renderedParts[1], /我会先读完方案和提示词/);
   assert.match(renderedParts[2], /trace-group/);
-  assert.match(renderedParts[1], /data-copy-message="0"/);
+  assert.doesNotMatch(renderedParts[1], /data-copy-message/, "no copy action for work in progress");
   assert.doesNotMatch(renderedParts[2], /data-copy-message/);
 
   // Once server turn 0 includes the real userMessage with attachments, optimistic bubble reconciles cleanly
@@ -285,7 +292,7 @@ test("mobile.js renders non-steer pending user messages before their target turn
   assert.equal(renderedParts.some((h) => h.includes("is-optimistic")), false, "short prompt with injected suffix must reconcile");
 
   assert.match(renderedParts[0], /data-copy-message="user"/);
-  assert.match(renderedParts[1], /data-copy-message="0"/);
+  assert.doesNotMatch(renderedParts[1], /data-copy-message/, "no copy action for work in progress");
 
   // Case 3: Steer message renders AFTER the active turn and does NOT falsely match turn 0's original userMessage
   const tid3 = "codex:default:steer-case";
@@ -393,4 +400,35 @@ test("mobile.js renders non-steer pending user messages before their target turn
   assert.match(userOrder[1], /改名为cantor/);
   assert.match(userOrder[2], /修复重复气泡/);
   assert.match(userOrder[3], /检查顺序/);
+
+  // The assistant has a single action at the end of a settled reply. The
+  // clipboard contains the original Markdown, not progress notes or a DOM dump.
+  const agent = (text, phase) => ({ type: "agentMessage", text, phase });
+  const user = { type: "userMessage", content: [{ type: "text", text: "比较方案" }] };
+  const command = { type: "commandExecution", id: "cmd" };
+  const summary = "## 结论\n\n选 **第二种**。\n\n- 理由一\n- 理由二";
+  const turns = [
+    { status: "completed", items: [user, agent("检查中", "commentary"), command,
+      agent("早期版本", "final_answer"), agent("校对中", "commentary"), agent(summary, "final_answer")] },
+    { status: "completed", items: [user, agent("未标记的进度"), command, agent("无阶段的汇总")] },
+    { status: "completed", items: [agent("只有进度", "commentary")] },
+    { status: "failed", items: [agent("中断的片段")] },
+    { status: "interrupted", items: [agent("尚未生成完成", "final_answer")] },
+    { status: "completed", items: [agent("还在操作"), command] },
+    { status: "inProgress", items: [agent("仍在输出", "final_answer")] },
+  ];
+  sandbox.state.activeThread = { id: "codex:default:copy", turns, live: true };
+  sandbox.renderChatStream({ forceDom: true });
+  const copied = () => renderedParts.filter((part) => /data-copy-message="\d+"/.test(part));
+  assert.equal(copied().length, 2);
+  assert.match(copied()[0], /理由二[\s\S]+data-copy-message="0"/);
+  assert.match(copied()[1], /无阶段的汇总[\s\S]+data-copy-message="1"/);
+  assert.deepEqual(Array.from(stream.__replyTexts), [summary, "无阶段的汇总"]);
+  assert.equal(renderedParts.filter((part) => part.includes('data-copy-message="user"')).length, 2);
+  sandbox.state.activeThread.live = false;
+  turns.at(-1).status = "completed";
+  turns.at(-1).items.push(agent("定稿", "final_answer"));
+  sandbox.renderChatStream({ forceDom: true });
+  assert.equal(copied().length, 3);
+  assert.deepEqual(Array.from(stream.__replyTexts), [summary, "无阶段的汇总", "定稿"]);
 });

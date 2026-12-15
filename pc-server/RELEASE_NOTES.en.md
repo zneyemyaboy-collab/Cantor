@@ -6,7 +6,7 @@
 
 ### Added
 
-- Copy your messages and assistant replies on mobile, including line breaks, code and tables. Tap the conversation title or the list’s “…” menu to rename, pin within a group, flag for follow-up, archive or restore a conversation.
+- Copy your messages on mobile. A single copy button below each final assistant reply preserves line breaks, code and tables. Tap the conversation title or the list’s “…” menu to rename, pin within a group, flag for follow-up, archive or restore a conversation.
 - The mobile home screen separates conversations awaiting a reply from running and completed ones. Queued, failed and interrupted tasks are labeled. Tasks started directly in DeepSeek Harness on your computer now show their status on mobile while you review progress or write a draft.
 - Checking quotas no longer sends a test message to Claude. Use observed rate-limit events and local records instead.
 - Refresh DeepSeek in parallel with other providers. Discard earlier balances on account changes, disabled profiles, and switches to custom endpoints.
