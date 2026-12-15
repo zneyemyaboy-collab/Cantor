@@ -16,7 +16,7 @@ function createHarness() {
   let health = null;
   let probes = 0;
 
-  bindMobileRealtime({
+  const control = bindMobileRealtime({
     document,
     window,
     now: () => time,
@@ -51,7 +51,7 @@ function createHarness() {
   });
 
   return {
-    created, states, notices, syncs, document, window, flush,
+    created, states, notices, syncs, document, window, flush, control,
     setHealth: (result) => { health = result; },
     get probes() { return probes; },
     async advance(ms) {
@@ -70,6 +70,23 @@ function createHarness() {
     },
   };
 }
+
+test("manual reconnect coalesces taps and leaves a healthy stream alone", async () => {
+  const t = createHarness();
+  t.created[0].emit("ready", { bootId: "A" });
+  t.setHealth({ bootId: "A" });
+  await Promise.all([t.control.resume(), t.control.resume(), t.control.resume()]);
+  assert.equal(t.probes, 1);
+  assert.equal(t.created.length, 1);
+  assert.equal(t.syncs.length, 1);
+  t.created[0].emit("error");
+  await t.control.resume();
+  assert.equal(t.created.length, 2);
+  t.created[1].emit("ready", { bootId: "A" });
+  await t.advance(1500);
+  assert.equal(t.created.length, 2);
+  assert.equal(t.states.at(-1), "online");
+});
 
 test("SSE activity extends the 35 s watchdog and a stale stream is replaced", async () => {
   const t = createHarness();

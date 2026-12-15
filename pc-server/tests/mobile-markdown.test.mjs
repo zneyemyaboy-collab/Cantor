@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 import { resolve } from "node:path";
+import { icon } from "../public/mobile-dusk.js";
 
 function loadMobileMarkdownHelpers(connectionBase = "") {
   const mobileJsPath = resolve(process.cwd(), "public", "mobile.js");
@@ -20,7 +21,7 @@ function loadMobileMarkdownHelpers(connectionBase = "") {
     "globalThis.__exports = { renderMarkdown, renderInlineMarkdown, formatBreakableCodeHtml, hasLongUnbrokenToken, splitMdTableCells, parseMdTableAlignments, extractMediaFromText, buildPromotedMediaPathSet, renderMediaCardsHtml, renderUserMediaGridHtml, extractUserMessageParts, getFileTypeMeta, parseDelimitedTableRows };",
   ].join("\n");
 
-  const sandbox = { globalThis: {}, connectionBase };
+  const sandbox = { globalThis: {}, connectionBase, icon };
   sandbox.globalThis = sandbox;
   vm.runInNewContext(snippet, sandbox);
   return sandbox.__exports;
@@ -137,6 +138,7 @@ test("mobile extracts and renders all-format attachments (PPTX, PDF, DOCX, ZIP, 
   const html = renderMediaCardsHtml(items);
   assert.ok(html.includes('<audio class="media-audio"'), "renders inline audio player");
   assert.ok(html.includes('class="file-card"'), "renders all-format attachment cards");
+  assert.ok(html.includes('<span class="doc-glyph">' + icon("file", 22)), "renders the Dusk attachment icon");
   assert.ok(html.includes("PPTX") && html.includes("PDF") && html.includes("ZIP") && html.includes("HTML"), "renders format badges");
   assert.ok(html.includes("data-file-preview-path=") && html.includes("data-dl-url="), "provides both preview and download actions");
 

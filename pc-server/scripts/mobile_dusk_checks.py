@@ -1,0 +1,408 @@
+"""Interaction checks for the real mobile assets with the local browser fixture.
+
+Run via python scripts/mobile-browser.py --dusk. The fixture has no live endpoints.
+"""
+import json
+
+
+dusk_fixture = r"""
+const [first, second] = f.threads;
+Object.assign(first, {name:"山谷晨雾 · 两版选图", cwd:"C:/workspace/山野画册", reasoningEffort:"high",
+  permissionMode:"workspace", pendingCount:1, preview:"清晨和黄昏两版都准备好了。", turns:[{
+    id:"album", status:"completed", items:[
+      {type:"userMessage",id:"brief",content:[{type:"text",text:"用同一构图，试试清晨和黄昏两种光线。"}]},
+      {type:"agentMessage",phase:"commentary",id:"intro",text:"我保留了山脊和水面的层次，只调整光线与雾气。"},
+      {type:"commandExecution",command:"echo preview",status:"completed",id:"create",aggregatedOutput:"ok",
+        media:[1,2].map(i=>({kind:"image",path:"C:/workspace/valley-study-"+i+".png"}))},
+      {type:"agentMessage",phase:"final_answer",id:"final",text:"两版都准备好了。清晨版的远山更淡，黄昏版的湖面多了一层暖光。\n\n建议用第一张做封面，标题放在左上角。"}
+    ]}]});
+const now = Math.floor(Date.now()/1000);
+Object.assign(second,{name:"秋日画册 · 导出印刷版",cwd:first.cwd,live:true,startedAt:now-263,updatedAt:now-34});
+const sample = (provider, name, workspace, age, live=false)=>({
+  id:provider+":"+age, provider, profileId:provider, cwd:"C:/workspace/"+workspace, live,
+  startedAt:now-age, name, lastTurnStatus:live?"inProgress":"completed", updatedAt:now-age, turns:[]
+});
+f.threads.push(sample("deepseek","整理访谈中的修改意见","城市漫游",400,true),
+  sample("antigravity","移动端目录与阅读动效","山野画册",900),
+  sample("deepseek","汇总校对清单","城市漫游",2400),
+  sample("antigravity","换一组暖色封面","印刷样稿",4400));
+f.wxItems=[];
+second.pinned=true;
+second.preview="正在检查第 16 页的图文间距";
+f.threads[2].desktopLive=true;
+const arch=sample("deepseek","整理往期封面","山野画册",86500);
+second.turns=[{id:"running-turn",status:"inProgress",startedAt:now-263,items:[
+  {type:"userMessage",id:"new-brief",content:[{type:"text",text:"导出印刷版，特别留意第 16 页的图文间距。"}]},
+  {type:"agentMessage",phase:"commentary",id:"progress",text:"前 15 页已检查完，页脚统一留出 3 毫米出血。"},
+  {type:"commandExecution",id:"work",command:"echo layout",status:"completed"},
+  {type:"agentMessage",phase:"commentary",id:"next",text:"正在复核第 16 页，检查图片边缘和标题的位置。"}
+]}];
+f.threads[3].turns=[{id:"doc",status:"completed",items:[
+  {type:"userMessage",id:"task",content:[{type:"text",text:"把目录和动效的检查结果整理成一份清单。"}]},
+  {type:"agentMessage",phase:"final_answer",id:"done",text:"已整理好检查清单。重点标出了目录跳转、返回位置和弱网下的图片加载。\n\n[下载阅读体验检查清单](file:///C:/workspace/阅读体验检查清单.md)"}
+]}];
+const ag=["Gemini 5h","Gemini 周","Claude / GPT 5h","Claude / GPT 周"].map((label,i)=>({
+  label,windowKind:i%2?"weekly":"five_hour", remainingPercent:[76,46,100,80][i],
+  resetsAt:now+(i%2?235000:9300)}));
+quotas.push({provider:"antigravity",profileId:"antigravity",buckets:ag,primary:ag[1],statusTone:"ok"});
+const ds={provider:"deepseek",profileId:"deepseek",credits:{formatted:"¥26.80",updatedAt:Date.now()-740000},
+  source:"dsh-snapshot",canRefreshBalance:true,stale:true,planLabel:"按量计费",statusTone:"ok"};
+quotas.push(ds);
+const defaults=[
+ {id:"model-a",displayName:"GPT-6.3-Astra",isDefault:true,supportedReasoningEfforts:["low","medium","high","xhigh","persistent"],defaultReasoningEffort:"high"},
+ {id:"lite",displayName:"GPT Mini",supportedReasoningEfforts:["low","medium"],defaultReasoningEffort:"medium"},
+ {id:"fixed",displayName:"Studio",description:"使用内置配置"},
+];
+const inbox=[
+  ["approval_required","选出画册封面","请确认清晨版是否可以交付。",0,80],
+  ["task_completed","移动端目录与阅读动效","动效与目录都已更新。",3,900],
+  ["task_completed","汇总校对清单","整理了 6 处修改建议。",4,2400]
+].map(([kind,title,body,index,age],i)=>({id:"note"+i,kind,title,body,provider:f.threads[index].provider,
+ threadId:f.threads[index].id,createdAtMs:(now-age)*1000}));
+const fallback = window.fetch;
+f.prefWrites=[];
+window.fetch=async (path,opt={})=>{
+  const url=new URL(path,location.href);
+  if (url.origin!==location.origin || !url.pathname.startsWith(base+"/")) return fallback(path,opt);
+  const api=url.pathname.slice(base.length);
+  const body=opt.body?JSON.parse(opt.body):{};
+  if(api==="/api/models") {
+    if(url.searchParams.get("provider")==="antigravity")return ok({data:[{
+      id:"gemini", displayName:"Gemini Pro", supportedReasoningEfforts:["low","high"], defaultReasoningEffort:"high"
+    }]});
+    if(url.searchParams.get("provider")==="deepseek")return ok({data:[{
+      id:"deepseek", displayName:"DeepSeek V4", supportedReasoningEfforts:["off","low","high","max"], defaultReasoningEffort:"high"
+    }]});
+    return ok({data:defaults});
+  }
+  if(api==="/api/thread/file" && opt.method==="HEAD")
+    return new Response(null,{headers:{"content-length":"5260"}});
+  if(api==="/api/thread/activity" && url.searchParams.get("threadId")===second.id)
+    return ok({live:true,changed:false,queuedTurns:[]});
+  if(api==="/api/threads" && url.searchParams.get("archived")==="1")return ok({threads:[{...arch,archived:true}]});
+  if(api==="/api/notifications/config")return ok({config:{enabled:true,...body},recentNotices:inbox});
+  if(api==="/api/thread/prefs"){
+    f.prefWrites.push(body);
+    if(f.rejectPrefs)return ok({error:{message:"模拟写入失败"}},400);
+    const t=f.threads.find(x=>x.id===body.threadId);
+    if(!t)return ok({},404);
+    if(body.permissionMode)t.permissionMode=body.permissionMode;
+    if(body.model)t.model=body.model;
+    t.reasoningEffort=body.effort;
+    return ok({ok:true,prefs:{model:t.model,permissionMode:t.permissionMode,reasoningEffort:t.reasoningEffort}});
+  }
+  return fallback(path,opt);
+};
+"""
+
+
+def check_dusk(page, width, dark, prefix, errors, screens):
+    ev = page.evaluate
+    wait = page.wait_for_function
+    loc = page.locator
+    theme = "深色" if dark else "浅色"
+    views = []
+
+    def click(selector):
+        loc(selector).first.click()
+
+    def escape():
+        page.keyboard.press("Escape")
+
+    def snap(name):
+        views.append(name)
+        assert ev("document.body.scrollWidth<=innerWidth+1"), name
+        overflow = ev("""() => Array.from(document.querySelectorAll(
+            '.sheet-panel, .page-body, .compose-card, .thread-dialog, .home-footer, .thread-list-root, .chat-header, .chat-stream'
+        )).filter(el=>el.clientWidth && el.scrollWidth > el.clientWidth+2).map(el=>el.id||el.className)""")
+        assert not overflow, (name, overflow)
+        assert not errors, (name, errors[:3])
+        if screens:
+            page.wait_for_timeout(110)
+            page.screenshot(path=str(screens / f"Cantor_暮色实装_{theme}_{name}_v1.png"), animations="disabled")
+
+    def prefs(n):
+        wait(f"fixture.prefWrites.length>={n}")
+        wait("!document.querySelector('#chatModelChip').disabled")
+        assert ev("fixture.prefWrites.length") == n
+        return ev("fixture.prefWrites.at(-1)")
+
+    page.set_default_timeout(7000)
+    loc(".thread-row").first.wait_for()
+    snap("01_会话")
+    click("#searchBtn")
+    page.fill("#threadQuery", "山野 晨雾")
+    assert loc(".thread-row").count() == 1
+    click("#cancelSearch")
+    click('[data-collapse="running"]')
+    assert loc('[data-collapse="running"]').get_attribute("aria-expanded") == "false"
+    click('[data-collapse="running"]')
+    click("#homeMenuBtn")
+    snap("02_菜单")
+    click("#themeBtn")
+    assert loc("#skinSheetBackdrop .sheet-panel").bounding_box()["height"] >= page.viewport_size["height"] - 1
+    snap("03_外观")
+    click("#skinBack")
+    click("#connectBtn")
+    loc("#connSheetBackdrop").wait_for()
+    snap("04_设备连接")
+    ev("fixture.source.fire('host_offline',{})")
+    wait("document.getElementById('refreshAllBtn').innerText.includes('重新连接')")
+    snap("28_断线重连")
+    click("#refreshAllBtn")
+    wait("document.getElementById('connDot').classList.contains('is-online')")
+    click("#closeConnSheetBtn")
+    click("#homeMenuBtn")
+    click("#archiveViewBtn")
+    loc("#archiveBack").wait_for()
+    page.get_by_text("整理往期封面", exact=True).first.wait_for()
+    snap("05_归档")
+    click("#archiveBack")
+    loc("#newTaskFab").wait_for()
+    click("#notifyBtn")
+    loc(".notice-entry").first.wait_for()
+    snap("06_通知中心")
+    click('[data-notice-filter="unread"]')
+    click('[data-notice-filter="all"]')
+    click("#noticeManage")
+    assert loc("#notifySoundChip").bounding_box()["width"]>=width*0.65
+    snap("07_通知设置")
+    click("#notifySoundChip")
+    assert loc("#notifySoundChip").get_attribute("aria-pressed")=="false"
+    click("#notifySoundChip")
+    click("label:has(#noticeQuota) .switch-slider")
+    assert not loc("#noticeQuota").is_checked()
+    assert loc("#noticeConnection").is_checked() and loc("#notifyModelIssueSwitch").is_checked()
+    click("label:has(#noticeQuota) .switch-slider")
+    click("#openWebhook")
+    snap("08_电脑端推送")
+    for _ in range(3):
+        click("#closeNotifySheetBtn")
+    loc("#notifySheetBackdrop").wait_for(state="hidden")
+    click("#homeMenuBtn")
+    click("#quotaBtn")
+    loc("[data-balance]").first.wait_for()
+    assert "26.80" in loc("#quotaCardsRoot").inner_text()
+    snap("09_额度与余额")
+    click('[data-balance="detail"]')
+    assert "26.80" in loc("#balanceReadout").inner_text()
+    assert ev("document.querySelector('#balanceReadout').innerText.includes('上次成功同步') && !/\\d{5,}\\//.test(document.querySelector('#balanceReadout').innerText)")
+    snap("10_余额详情")
+    page.go_back()
+    loc("#balanceBackdrop").wait_for(state="hidden")
+    assert loc("#quotaSheetBackdrop").is_visible()
+    click('[data-balance="qr"]')
+    loc("#balanceTopUp img").wait_for()
+    assert loc("#balanceTopUp img").evaluate("async el=>{await el.decode();return el.naturalWidth>16}")
+    snap("11_充值入口")
+    escape()
+    click("#closeQuotaSheetBtn")
+    click("#newTaskFab")
+    snap("12_新会话")
+    click("#chooseWorkspace")
+    snap("13_工作区")
+    click("#closeAction")
+    click("#newAttachBtn")
+    snap("14_附件")
+    click("#closeAction")
+    click("#newEffortChip")
+    slider = loc(".effort-bar input")
+    slider.press("End")
+    wait("document.querySelector('#newEffortLabel').textContent==='持续'")
+    click("#newEffortChip")
+    click(".effort-reset")
+    assert loc("#newEffortLabel").inner_text() == "高"
+    click('#newProviderSeg [data-provider="deepseek"]')
+    wait("document.querySelector('#newModelLabel').textContent==='DeepSeek V4'")
+    click("#newEffortChip")
+    assert slider.get_attribute("max") == "3"
+    slider.press("Home")
+    assert loc("#newEffortLabel").inner_text() == "关闭"
+    click('#newProviderSeg [data-provider="antigravity"]')
+    wait("document.querySelector('#newModelLabel').textContent==='Gemini Pro'")
+    click("#newEffortChip")
+    assert slider.get_attribute("max") == "1"
+    assert slider.get_attribute("aria-valuetext") == "高"
+    click(".effort-name")
+    click("[data-pick-val=gemini]")
+    click('#newProviderSeg [data-provider="codex"]')
+    wait("document.querySelector('#newModelLabel').textContent==='GPT-6.3-Astra'")
+    assert loc("#newEffortLabel").inner_text() == "高"
+    click("#newSettingsBtn")
+    snap("15_会话设置")
+    click("#closeAction")
+    page.fill("#newPromptInput", "保留草稿")
+    click("#newEffortChip")
+    page.go_back()
+    loc("#pickerSheetBackdrop").wait_for(state="hidden")
+    assert loc("#newPromptInput").input_value()=="保留草稿"
+    page.fill("#newPromptInput", "")
+    page.go_back()
+    loc("#newSheetBackdrop").wait_for(state="hidden")
+    assert ev("!fixture.prefWrites.length")
+    click('[data-open-thread="antigravity:900"]')
+    loc(".file-card-main").first.wait_for()
+    assert loc(".file-card-main").count() == 1
+    wait("document.querySelector('.file-card-meta').textContent.includes('KB')")
+    snap("30_文件交付")
+    click(".file-card-main")
+    loc("#filePreviewModal").wait_for()
+    wait("document.querySelector('#filePreviewBody').textContent.includes('mock file')")
+    page.go_back()
+    loc("#filePreviewModal").wait_for(state="hidden")
+    ev("window.HarmonyBridge={downloadFile:(url,name)=>{fixture.saved={url,name}}}")
+    click(".file-card .media-dl-btn")
+    assert ev("""() => {
+        const {url,name}=fixture.saved;
+        const link=new URL(url);
+        return name.endsWith(".md") && link.pathname===fixture.base+"/api/thread/file" &&
+          link.searchParams.get("threadId")==="antigravity:900" && link.searchParams.get("download")==="1";
+    }""")
+    ev("delete window.HarmonyBridge")
+    click("#backBtn")
+    click('[data-open-thread="codex:b:sample"]')
+    loc(".activity-wave").first.wait_for()
+    assert loc(".activity-wave").count()==1
+    if screens:
+        loc("#toast").wait_for(state="hidden")
+    snap("31_运行中")
+    click("#backBtn")
+    click("#wechatImportBtn")
+    click('[data-wx-selection="record"]')
+    snap("16_微信导入")
+    page.fill("#wxRawTextInput", "小林：\n画册选清晨那版。\n小禾：\n标题往左挪一点，保留湖面的倒影。\n小林：\n最后加一页制作说明。")
+    click("#wxReviewBtn")
+    assert loc("#wxReviewContent article").count() == 3
+    snap("17_合并记录")
+    page.go_back()
+    loc("#wxReview").wait_for(state="hidden")
+    assert loc("#wechatImportBackdrop").is_visible()
+    assert "倒影" in loc("#wxRawTextInput").input_value()
+    page.fill("#wxRawTextInput", "小林：\n<仅供审阅> & 校对\n小禾：\n先做封面。")
+    click("#wxReviewBtn")
+    assert "<仅供审阅> & 校对" in loc("#wxReviewContent").inner_text()
+    click("#wxReviewConfirm")
+    assert "先做封面" in loc("#newPromptInput").input_value()
+    click("#closeNewSheetBtn")
+    click('[data-open-thread="codex:a:sample"]')
+    loc("#chatStream .gallery img").first.wait_for()
+    wait("document.querySelector('#chatStream .gallery img').naturalWidth>0")
+    wait("document.querySelector('#chatEffortLabel').textContent==='高'")
+    assert loc("[data-copy-message=user]").count() == 1
+    assert loc("[data-copy-message]:not([data-copy-message=user])").count() == 1
+    if screens:
+        loc("#toast").wait_for(state="hidden")
+    snap("18_会话正文")
+    click("[data-gallery-compare]")
+    loc("#albumCompare").wait_for()
+    snap("19_对比")
+    src = loc("#albumCompare img").first.get_attribute("src")
+    click("#albumSwap")
+    assert src != loc("#albumCompare img").first.get_attribute("src")
+    click('[data-album="all"]')
+    snap("20_全部图片")
+    click('[data-album="compare"]')
+    click("#albumCommit")
+    assert loc("#promptInput").input_value()
+    page.fill("#promptInput","")
+    click("#backBtn")
+    loc(".home-preview img").first.wait_for()
+    snap("27_选图预览")
+    click('[data-open-thread="codex:a:sample"]')
+    wait("document.querySelector('#chatEffortLabel').textContent==='高'")
+    click("#chatMore")
+    snap("21_会话操作")
+    click('[data-thread-action="notifications"]')
+    assert "静音" in loc('[data-thread-action="notifications"]').inner_text()
+    click('[data-thread-action="notifications"]')
+    assert "跟随" in loc('[data-thread-action="notifications"]').inner_text()
+    click('[data-thread-action="notices"]')
+    loc("#notifySheetBackdrop").wait_for()
+    click("#closeNotifySheetBtn")
+    click("#chatModelChip")
+    loc('[data-pick-val="model-a"]').wait_for()
+    snap("22_模型")
+    click('#pickerLinks [data-pick-mode="chat-perm"]')
+    loc('[data-pick-val="turbo"]').wait_for()
+    snap("23_权限")
+    click('[data-pick-val="turbo"]')
+    loc("[data-confirm-permission]").wait_for()
+    snap("24_授权确认")
+    click(".permission-warning [data-pick-mode]")
+    assert not ev("fixture.prefWrites.length")
+    click("#closePickerSheetBtn")
+    click("#chatEffortChip")
+    slider.wait_for()
+    assert slider.get_attribute("aria-valuetext") == "高"
+    snap("25_方案B")
+    page.go_back()
+    loc("#pickerSheetBackdrop").wait_for(state="hidden")
+    assert loc("#chatView").is_visible() and "thread=" in page.url
+    click("#chatEffortChip")
+    slider.wait_for()
+    box = slider.bounding_box()
+    y = box["y"] + box["height"]/2
+    x = box["x"] + box["width"] - 3
+    # An OS gesture can take ownership mid-slide. A cancelled preview must
+    # neither submit a preference nor affect the next drag.
+    cdp = page.context.new_cdp_session(page)
+    def touch(phase, pos=None):
+        points = [] if pos is None else [{"x":pos, "y":y}]
+        cdp.send("Input.dispatchTouchEvent", {"type":phase, "touchPoints":points})
+    touch("touchStart", box["x"]+6)
+    touch("touchMove", x)
+    touch("touchCancel")
+    wait("document.querySelector('#chatEffortLabel').textContent==='高'")
+    assert not ev("fixture.prefWrites.length")
+    page.mouse.move(box["x"]+4,y)
+    page.mouse.down()
+    page.mouse.move(x,y,steps=9)
+    assert not ev("fixture.prefWrites.length")
+    assert slider.get_attribute("aria-valuetext") == "持续"
+    page.mouse.up()
+    assert prefs(1)["effort"] == "persistent"
+    cdp.detach()
+    click("#chatPermChip")
+    click('[data-pick-val="safe"]')
+    assert prefs(2)["effort"] == "persistent"
+    click("#chatEffortChip")
+    click(".effort-name")
+    click('[data-pick-val="lite"]')
+    assert prefs(3)["effort"] == "medium"
+    click("#chatEffortChip")
+    assert slider.get_attribute("max") == "1"
+    ev("fixture.rejectPrefs=true")
+    slider.tap(position={"x": 3, "y": 18})
+    assert prefs(4)["effort"] == "low"
+    assert loc("#chatEffortLabel").inner_text() == "中"
+    ev("fixture.rejectPrefs=false")
+    click("#chatModelChip")
+    click('[data-pick-val="fixed"]')
+    assert prefs(5)["effort"] == ""
+    assert loc("#chatEffortChip").is_hidden()
+    click("#chatMore")
+    click("#renameThread")
+    snap("29_会话改名")
+    click("#closeThreadMenu")
+    loc("#threadDialog").wait_for(state="hidden")
+    ev("""() => {
+       fixture.pending=[{id:"one",requestVersion:"v1",kind:"command",threadId:fixture.threads[0].id,
+       title:"导出印刷样张",command:"export-preview --format pdf", reason:"生成一份供你检查的印刷样张。"}];
+       fixture.source.fire("server_request",{request:fixture.pending[0]});
+    }""")
+    loc("#approvalSheet").wait_for()
+    if screens:
+        loc("#toast").wait_for(state="hidden")
+    snap("26_审批")
+    assert loc("#noticeBanner").is_hidden()
+    page.go_back()
+    loc("#approvalReopen").wait_for()
+    assert loc("#chatView").is_visible()
+    click("#approvalReopen")
+    click("#approvalNote")
+    assert ev("document.activeElement.id==='promptInput'")
+    assert not ev("fixture.requests.some(r=>['/api/approval','/api/turn','/api/notifications/test','/api/server-request'].includes(r.route))")
+    assert ev("!fixture.errors.length")
+    assert not errors, errors
+    print(json.dumps({"dusk":True, "width":width, "relay":bool(prefix), "views":len(views),
+                      "prefWrites":5, "errors":errors, "ok":True}), flush=True)

@@ -221,6 +221,8 @@ export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync
   });
   window.addEventListener("pageshow", resume);
   open();
+  // A manual retry uses the same health probe and single-flight guards.
+  return { resume };
 }
 
 const TRANSIENT_CAPTURE_STATUSES = new Set([502, 503, 504, 520, 522, 524, 530]);

@@ -103,8 +103,11 @@ export function createMobileBalance({ get, post, now = Date.now }) {
 }
 
 export function balanceTime(at, now = Date.now()) {
-  if (!(at > 0)) return "同步时间未知";
-  const time = new Date(at * 1000);
+  const value = Number(at);
+  if (!(value > 0)) return "同步时间未知";
+  // Legacy desktop snapshots use seconds, some balance readers use milliseconds.
+  const time = new Date(value >= 1e12 ? value : value * 1000);
+  if (!Number.isFinite(time.getTime())) return "同步时间未知";
   const short = time.toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
   return time.toDateString() === new Date(now).toDateString() ? short : time.toLocaleDateString("zh-CN") + " " + short;
 }

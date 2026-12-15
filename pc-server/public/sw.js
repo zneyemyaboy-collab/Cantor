@@ -12,12 +12,16 @@ globalThis.addEventListener("notificationclick", (event) => {
   event.notification?.close?.();
   const data = event.notification?.data || {};
   const threadId = typeof data.threadId === "string" ? data.threadId.trim() : "";
-  const targetUrl = threadId ? `/m?thread=${encodeURIComponent(threadId)}` : "/m";
+  const target = new URL("./m", globalThis.registration.scope);
+  if (threadId) target.searchParams.set("thread", threadId);
+  const targetUrl = target.href;
 
   event.waitUntil(
     globalThis.clients.matchAll({ type: "window", includeUncontrolled: true }).then((windowClients) => {
       for (const client of windowClients) {
-        if (client && typeof client.url === "string" && client.url.includes("/m")) {
+        if (!client?.url) continue;
+        const url = new URL(client.url);
+        if (url.origin === target.origin && url.pathname === target.pathname) {
           if (threadId) {
             try {
               client.postMessage({ type: "looma_open_thread", threadId });

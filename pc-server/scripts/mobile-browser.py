@@ -17,6 +17,7 @@ assets = Path(__file__).resolve().parents[1] / "public"
 parser = argparse.ArgumentParser()
 parser.add_argument("--screens", type=Path)
 parser.add_argument("--gallery-only", action="store_true")
+parser.add_argument("--dusk", action="store_true", help="Run the mobile controls and review flow suite")
 args = parser.parse_args()
 if args.screens:
     args.screens.mkdir(parents=True, exist_ok=True)
@@ -102,6 +103,7 @@ window.fetch=async (path, opt={})=>{
   if(route==="/api/thread/activity") return ok({live:f.running,changed:false,queuedTurns:[]});
   if(route==="/api/models") return ok({data:[{id:"model-"+req.modelProfile,displayName:"GPT 模拟 "+req.modelProfile}]});
   if(route==="/api/thread/upload") {
+    if (f.uploadGate) await f.uploadGate;
     if (!b.operation) return ok({ok:true,files:b.files.map(x=>({name:x.name,path:"C:/workspace/"+x.name,size:atob(x.dataBase64).length}))});
     if (b.operation==="begin") {
       f.upload={files:b.files,parts:{},id:"fixture-batch",retries:0};
@@ -454,6 +456,11 @@ def check_portrait_strip(page, provider, width):
     page.locator("#homeView").wait_for(state="visible")
     page.locator(f'[data-open-thread="{provider}:a:sample"]').first.click()
     wait('document.querySelector("#chatStream .media-video") !== null && document.querySelector("[data-file-preview-path]") !== null')
+    # This fixture deliberately returns an empty video, as when the browser
+    # cannot decode metadata. Do not lose the independent raw download action.
+    ev('document.querySelector("#chatStream .media-video").dispatchEvent(new Event("error"))')
+    page.locator("#chatStream [data-media-retry]").wait_for()
+    assert page.locator("#chatStream .media-card [data-dl-url*='sample-clip']").count() == 1
     page.locator("[data-file-preview-path]").first.click()
     wait('!document.querySelector("#filePreviewModal").hidden && document.querySelector("#filePreviewBody video") !== null')
     page.go_back()
@@ -761,13 +768,14 @@ def check_gallery(page, prefix, provider, width, errors):
     print(json.dumps(dict(provider=provider,width=width,relay=bool(prefix),paired=True,album=13,expanded=6,longTimeline=72,liveMs=appeared,scrollDrift=drift,ok=True)),flush=True)
 
 def check(browser, prefix, width, dark, provider=None):
-    ctx = browser.new_context(viewport={"width":width,"height":855}, is_mobile=True, has_touch=True,
-                              device_scale_factor=2 if provider and args.screens else 1,
+    height = {320:640, 430:932}.get(width, 855) if args.dusk else 855
+    ctx = browser.new_context(viewport={"width":width,"height":height}, is_mobile=True, has_touch=True,
+                              device_scale_factor=2 if (provider or args.dusk) and args.screens else 1,
                               color_scheme="dark" if dark else "light", service_workers="block")
     page = ctx.new_page()
     page.set_default_timeout(5500)
     errors = []
-    page.on("pageerror", lambda e: errors.append(str(e)[:180]))
+    page.on("pageerror", lambda e: errors.append((e.stack or str(e))[:450]))
     def respond(route):
         url = urlsplit(route.request.url)
         if url.hostname != "cantor.invalid" or not url.path.startswith(prefix + "/"):
@@ -776,7 +784,7 @@ def check(browser, prefix, width, dark, provider=None):
         name = unquote(url.path[len(prefix)+1:])
         if provider and name=="api/thread/file":
             return route.fulfill(status=200,body=b"",content_type="video/mp4")
-        if provider and name=="api/thread/image":
+        if (provider or args.dusk) and name=="api/thread/image":
             sizes={"wide":(640,360),"desktop":(640,400),"tall":(210,555),"portrait":(360,500),"a4":(600,848),"phone":(390,855)}
             size=next((dims for k,dims in sizes.items() if f"-{k}.png" in url.query),None)
             if size:
@@ -806,6 +814,9 @@ def check(browser, prefix, width, dark, provider=None):
         start=start.replace("Cantor 额度与会话切换验证","山谷晨雾 · 光线对照")
         if provider=="antigravity":
             start=start.replace("GPT 模拟 ","Gemini 模拟 ")
+    if args.dusk:
+        from mobile_dusk_checks import dusk_fixture, check_dusk
+        start += dusk_fixture
     page.add_init_script(start)
     ev = page.evaluate
     wait = page.wait_for_function
@@ -828,6 +839,9 @@ def check(browser, prefix, width, dark, provider=None):
         return ev('p => fixture.requests.filter(x=>x.route===p).length',path)
     try:
         page.goto("https://cantor.invalid"+prefix+"/m")
+        if args.dusk:
+            check_dusk(page, width, dark, prefix, errors, args.screens if width in (390,360) else None)
+            return
         if provider:
             check_gallery_edges(page,provider,width)
             page.locator("#backBtn").click()
@@ -854,16 +868,20 @@ def check(browser, prefix, width, dark, provider=None):
             page.screenshot(path=str(args.screens / ("Cantor_Team额度_模拟回归_v9_"+str(width)+".png")))
         click("#closeQuotaSheetBtn")
         page.fill("#promptInput","A 留在原会话")
+        # Upload can start during file selection. Hold the actual transport,
+        # independent of machine speed, until after the user switches threads.
+        ev('() => { fixture.uploadGate=new Promise(done => fixture.releaseUpload=done); }')
         page.set_input_files("#chatAttachInput",{"name":"样例.txt","mimeType":"text/plain","buffer":b"hello"})
         wait('!document.querySelector("#chatAttachStrip").hidden')
-        ev('fixture.delay["/api/thread/upload"]=900')
+        wait('fixture.requests.some(r=>r.route==="/api/thread/upload")')
         click("#sendBtn")
         back()
         open_chat("b")
         assert page.input_value("#promptInput") == ""
         assert page.is_hidden("#chatAttachStrip")
         page.fill("#promptInput","B")
-        page.wait_for_timeout(1000)
+        ev('fixture.releaseUpload();fixture.uploadGate=null')
+        wait('document.querySelector("#toast:not([hidden])")?.textContent.includes("未发送")')
         assert count("/api/turn")==0
         assert page.input_value("#promptInput")=="B"
         back()
@@ -1053,7 +1071,13 @@ with sync_playwright() as tool:
     try: browser=tool.chromium.launch(channel="chrome",headless=True)
     except Exception: browser=tool.chromium.launch(headless=True)
     try:
-        for settings in [("",390,True),("/i/line-02",360,False)]:
+        screensizes = [("",390,True),("/i/line-02",360,False)]
+        if args.dusk:
+            screensizes.extend([("",320,False),("/i/line-02",430,True)])
+        for settings in screensizes:
+            if args.dusk:
+                check(browser,*settings)
+                continue
             if not args.gallery_only:
                 check(browser,*settings)
             for provider in ("codex","antigravity"):

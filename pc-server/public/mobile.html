@@ -26,6 +26,8 @@
   </script>
   <link rel="stylesheet" href="./fonts/antigravity-fonts.css?v=20261212m20" />
   <link rel="stylesheet" href="./mobile.css?v=20261215m91" />
+  <link rel="stylesheet" href="./mobile-dusk.css?v=20261215d1" />
+  <link rel="modulepreload" href="./mobile-dusk.js?v=20261215d1" />
 </head>
 <body>
   <div id="app" class="app">
@@ -33,33 +35,28 @@
     <section id="homeView" class="view is-active" aria-label="会话列表">
       <header class="top-header">
         <div class="header-left">
-          <span id="connDot" class="conn-dot" title="连接状态"></span>
-          <h1 class="header-title" id="conversationHeading">会话</h1>
-          <button type="button" id="archiveViewBtn" title="已归档" aria-label="已归档" aria-pressed="false">
-            <svg class="menu-icon icon-archive" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v4H3zM5 8v12h14V8m-10 5h6"/></svg><svg class="menu-icon icon-restore" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h13a4 4 0 0 1 4 4v3a4 4 0 0 1-4 4H9M9 2 4 7l5 5"/></svg><span id="archiveViewLabel">已归档</span>
+          <button hidden type="button" class="icon-btn" id="archiveBack" aria-label="返回会话" title="返回会话" data-icon="back"></button>
+          <img class="cantor-mark" src="./icon-192.png?v=20261212c4" width="30" height="30" alt="" />
+          <h1 class="header-title" id="conversationHeading">Cantor</h1>
+          <button type="button" id="connectBtn" class="device-link" aria-label="设备与连接">
+            <span id="connDot" class="conn-dot" title="连接状态"></span><span id="deviceLabel">工作电脑</span><span data-icon="down" data-size="12"></span>
           </button>
         </div>
         <div class="header-right">
-          <button type="button" id="wechatImportBtn" class="icon-btn notify-icon-btn" aria-label="导入微信需求" title="导入微信需求">
-            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/><polyline points="12 8 15 11 12 14"/><line x1="9" y1="11" x2="15" y2="11"/></svg>
-            <span id="wxInboxBadgeDot" class="notify-badge-dot" hidden></span>
+          <button type="button" class="icon-btn" id="searchBtn" aria-label="搜索会话" title="搜索会话" data-icon="find"></button>
+          <button type="button" id="notifyBtn" class="icon-btn notify-icon-btn" aria-label="通知中心">
+            <span data-icon="bell"></span><span id="notifyBadgeDot" class="notify-badge-dot" hidden></span>
           </button>
-          <button type="button" id="notifyBtn" class="icon-btn notify-icon-btn" aria-label="手机通知设置" title="手机通知">
-            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
-            <span id="notifyBadgeDot" class="notify-badge-dot" hidden></span>
-          </button>
-          <button type="button" id="quotaBtn" class="icon-btn quota-icon-btn" aria-label="额度与余额" title="额度与余额">
-            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21a9 9 0 1 1 9-9"/><path d="M12 12l4-4"/><path d="M16 17h5M18.5 14.5v5"/></svg>
-            <span id="quotaAlertDot" class="quota-alert-dot" hidden></span>
-          </button>
-          <button type="button" id="themeBtn" class="icon-btn" aria-label="外观与皮肤" title="外观与皮肤">
-            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="13.5" cy="6.5" r=".8" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".8" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".8" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".8" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.5-.75 1.5-1.5 0-.39-.15-.74-.39-1.01-.23-.26-.38-.61-.38-.99 0-.83.67-1.5 1.5-1.5H16c3.31 0 6-2.69 6-6 0-4.96-4.49-9-10-9Z"/></svg>
-          </button>
-          <button type="button" id="connectBtn" class="icon-btn" aria-label="扫码与连接线路" title="扫码/线路">
-            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/><line x1="7" y1="12" x2="17" y2="12"/></svg>
+          <button type="button" id="homeMenuBtn" class="icon-btn" aria-label="常用操作" aria-haspopup="dialog">
+            <span data-icon="menu"></span><span id="quotaAlertDot" class="quota-alert-dot" hidden></span>
           </button>
         </div>
       </header>
+      <div class="home-search" id="homeSearch" hidden>
+        <span data-icon="find" data-size="18"></span>
+        <input type="search" id="threadQuery" aria-label="搜索会话" autocomplete="off" placeholder="搜索会话、工作区或摘要" />
+        <button type="button" id="cancelSearch" class="text-btn">取消</button>
+      </div>
 
       <nav class="filter-bar" role="tablist" aria-label="引擎筛选">
         <button type="button" class="filter-pill is-active" data-filter="all" role="tab" aria-selected="true">全部</button>
@@ -77,9 +74,14 @@
         </div>
       </main>
 
-      <button type="button" id="newTaskFab" class="fab-new" aria-label="新建任务" title="新建任务">
-        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-      </button>
+      <footer class="home-footer" id="homeFooter">
+        <button type="button" id="wechatImportBtn" class="home-wechat">
+          <span data-icon="wx" data-size="21"></span>微信导入<span id="wxInboxBadgeDot" class="notify-badge-dot" hidden></span>
+        </button>
+        <button type="button" id="newTaskFab" class="new-task" aria-label="新会话">
+          <span data-icon="plus" data-size="21"></span>新会话
+        </button>
+      </footer>
     </section>
 
     <!-- 页面 2：纯粹任务跟进对话流 -->
@@ -89,19 +91,19 @@
           <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
         </button>
         <button type="button" id="activeThreadMenu" class="chat-title-wrap" title="会话操作" aria-haspopup="dialog" aria-label="会话操作">
-          <span class="chat-title-line"><span id="chatTitle" class="chat-title">任务详情</span><svg class="menu-icon icon-arrow" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></span>
-          <span id="chatMeta" class="chat-meta"></span>
+          <span class="chat-title-line"><span id="chatTitle" class="chat-title">任务详情</span></span>
+          <span class="chat-byline"><span id="chatMeta" class="chat-meta"></span>
+            <span id="chatStateBadge" class="chat-state-badge" hidden></span>
+          </span>
         </button>
         <div class="chat-header-right">
-          <div id="chatStateBadge" class="chat-state-badge" hidden></div>
-          <button type="button" id="chatNotifyBtn" class="chat-notify-btn notify-icon-btn" aria-label="手机通知设置" title="手机通知">
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
-            <span id="chatNotifyBadgeDot" class="notify-badge-dot" hidden></span>
-          </button>
           <button type="button" id="chatQuotaBtn" class="chat-quota-btn" aria-label="额度与余额" title="额度与余额">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21a9 9 0 1 1 9-9"/><path d="M12 12l4-4"/><path d="M16 17h5M18.5 14.5v5"/></svg>
+            <span class="quota-ring" aria-hidden="true"></span>
             <span id="chatQuotaLabel" class="chat-quota-label">额度</span>
             <span id="chatQuotaAlertDot" class="chat-quota-dot" hidden></span>
+          </button>
+          <button type="button" class="icon-btn" id="chatMore" aria-label="会话菜单" aria-haspopup="dialog">
+            <span data-icon="more"></span><span id="chatNotifyBadgeDot" class="notify-badge-dot" hidden></span>
           </button>
         </div>
       </header>
@@ -113,44 +115,50 @@
       </main>
 
       <div id="taskPlanDock" class="task-plan-dock" hidden></div>
-      <div id="approvalDock" class="approval-dock" hidden></div>
+      <button type="button" id="approvalReopen" class="attention-bar" hidden></button>
+      <div id="approvalSheet" class="sheet-backdrop" hidden>
+        <div class="sheet-panel sheet-scrollable" role="dialog" aria-modal="true" aria-labelledby="approvalHeading">
+          <div class="sheet-handle"></div>
+          <div class="sheet-head"><h2 id="approvalHeading">请求确认</h2>
+            <button type="button" class="icon-btn" id="approvalLater" data-icon="close" aria-label="稍后处理"></button>
+          </div>
+          <div id="approvalContext"></div>
+          <div id="approvalDock" class="approval-dock" hidden></div>
+          <button type="button" id="approvalNote" class="supplement"><span data-icon="write"></span>补充修改要求<span data-icon="right"></span></button>
+        </div>
+      </div>
       <div id="lockConflictDock" class="approval-dock" hidden></div>
       <div id="queuedStrip" class="queued-strip" hidden></div>
 
       <footer class="composer-wrap">
         <button type="button" class="inline-retry-btn" id="recoverChatDraft" hidden>恢复待核对的草稿</button>
-        <div id="chatAttachStrip" class="attach-strip" hidden></div>
-        <div class="composer-controls" id="chatControlsRow">
-          <button type="button" id="chatModelChip" class="ctrl-chip" data-pick-mode="chat-model">
-            <span class="brand-icon is-xs" id="chatModelBrandIcon" aria-hidden="true"></span>
-            <span class="ctrl-chip-text" id="chatModelLabel">默认模型</span>
-            <span class="ctrl-chip-caret">▾</span>
-          </button>
-          <button type="button" id="chatEffortChip" class="ctrl-chip" data-pick-mode="chat-effort" hidden>
-            <span class="ctrl-chip-text" id="chatEffortLabel">思考</span>
-            <span class="ctrl-chip-caret">▾</span>
-          </button>
-          <button type="button" id="chatPermChip" class="ctrl-chip" data-pick-mode="chat-perm">
-            <span class="ctrl-chip-text" id="chatPermLabel">工作区</span>
-            <span class="ctrl-chip-caret">▾</span>
-          </button>
-          <button type="button" id="chatWechatImportChip" class="ctrl-chip is-wx-import" title="导入微信聊天记录与素材">
-            <span class="ctrl-chip-text">微信导入</span>
-          </button>
-        </div>
-        <input type="file" id="chatAttachInput" multiple hidden />
-        <div class="composer-box">
-          <button type="button" id="chatAttachBtn" class="action-btn is-attach" aria-label="上传图片、视频或文件" title="上传图片、视频或文件">
-            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
-          </button>
-          <textarea id="promptInput" class="composer-input" rows="1" placeholder="继续补充指令…" enterkeyhint="send"></textarea>
-          <div class="composer-actions">
+        <div class="compose-card">
+          <input type="file" id="chatAttachInput" multiple hidden />
+          <div id="chatAttachStrip" class="attach-strip" hidden></div>
+          <textarea id="promptInput" class="composer-input" rows="1" placeholder="继续对话…" aria-label="对话输入" enterkeyhint="send"></textarea>
+          <div class="composer-box">
+            <button type="button" class="action-btn is-attach" id="chatAttachBtn" aria-label="添加到对话" title="添加到对话" data-icon="plus"></button>
+            <div class="composer-controls" id="chatControlsRow">
+              <button type="button" id="chatModelChip" class="ctrl-chip model-chip" data-pick-mode="chat-model" aria-haspopup="dialog">
+                <span class="brand-icon is-xs" id="chatModelBrandIcon" aria-hidden="true"></span>
+                <span class="ctrl-chip-text" id="chatModelLabel">默认模型</span>
+                <span data-icon="down" data-size="13"></span>
+              </button>
+              <button type="button" id="chatEffortChip" class="ctrl-chip effort-chip" data-pick-mode="chat-effort" aria-haspopup="dialog" hidden>
+                <span data-icon="think" data-size="17"></span><span class="ctrl-chip-text" id="chatEffortLabel">思考</span>
+              </button>
+              <button type="button" id="chatPermChip" class="ctrl-chip perm-chip" data-pick-mode="chat-perm" aria-haspopup="dialog">
+                <span data-permission-icon data-icon="shield" data-size="18"></span><span class="visually-hidden" id="chatPermLabel">工作区</span>
+              </button>
+            </div>
+            <div class="composer-actions">
             <button type="button" id="stopBtn" class="action-btn is-stop" aria-label="停止运行" title="停止" hidden>
               <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>
             </button>
             <button type="button" id="sendBtn" class="action-btn is-send" aria-label="发送" title="发送" disabled>
               <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
             </button>
+            </div>
           </div>
         </div>
       </footer>
@@ -164,9 +172,17 @@
           <button type="button" class="text-btn" id="closeThreadMenu">关闭</button>
         </div>
         <div id="threadChoices">
+          <div id="threadOverview" class="thread-overview"></div>
           <button type="button" id="renameThread"><svg class="menu-icon icon-edit" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m15 5 4 4m-16 12 5-1L20.5 7.5a2.83 2.83 0 0 0-4-4L4 16l-1 5Z"/></svg><span>重命名</span></button>
           <button type="button" id="toggleThreadPin"><svg class="menu-icon icon-pin" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h6m-5 0v6l-4 5h12l-4-5V3m-2 11v7"/></svg><span id="pinLabel">置顶会话</span></button>
           <button type="button" id="toggleThreadFollow"><svg class="menu-icon icon-flag" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 21V4c4-3 10 3 14 0v11c-4 3-10-3-14 0"/></svg><span id="followLabel">标为待跟进</span></button>
+          <button type="button" data-thread-action="notifications"><span data-icon="bell"></span>会话通知<small></small></button>
+          <hr />
+          <button type="button" data-thread-action="settings"><span data-icon="settings"></span>会话设置<small></small><span data-icon="right"></span></button>
+          <button type="button" data-thread-action="notices"><span data-icon="bell"></span>通知中心<small></small><span data-icon="right"></span></button>
+          <button type="button" data-thread-action="quota"><span data-icon="quota"></span>额度与余额<small></small><span data-icon="right"></span></button>
+          <button type="button" data-thread-action="theme"></button>
+          <hr />
           <button type="button" id="toggleThreadArchive"><svg class="menu-icon icon-archive" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v4H3zM5 8v12h14V8m-10 5h6"/></svg><svg class="menu-icon icon-restore" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h13a4 4 0 0 1 4 4v3a4 4 0 0 1-4 4H9M9 2 4 7l5 5"/></svg><span id="archiveLabel">归档会话</span></button>
           <p class="sheet-desc" id="archiveHint" hidden>请等任务结束并处理待回复和排队消息后再归档。</p>
         </div>
@@ -182,47 +198,87 @@
       </div>
     </dialog>
 
-    <!-- 极简新建任务弹层 -->
-    <div id="newSheetBackdrop" class="sheet-backdrop" hidden>
-      <div class="sheet-panel sheet-scrollable" role="dialog" aria-modal="true" aria-label="新建任务">
-        <div class="sheet-handle"></div>
-        <div class="sheet-head">
-          <h2>新建任务</h2>
-          <button type="button" id="closeNewSheetBtn" class="text-btn">取消</button>
+    <div id="newSheetBackdrop" class="sheet-backdrop full-page" hidden>
+      <div class="sheet-panel" role="dialog" aria-modal="true" aria-label="新会话">
+        <div class="page-title">
+          <button type="button" class="icon-btn" id="closeNewSheetBtn" aria-label="返回" title="返回" data-icon="back"></button>
+          <h2>新会话</h2>
+          <button type="button" class="icon-btn" id="newSettingsBtn" aria-label="会话设置" title="会话设置" data-icon="settings"></button>
         </div>
-
-        <div class="sheet-field">
-          <label class="field-label">智能体</label>
-          <div id="newProviderSeg" class="seg-group seg-3">
+        <div class="new-center">
+          <div class="new-start">
+            <img src="./icon-192.png?v=20261212c4" width="56" height="56" alt="Cantor" />
+            <h2>从哪里开始？</h2>
+            <button type="button" id="chooseWorkspace" class="workspace-link">
+              <span data-icon="folder" data-size="16"></span><span id="newWorkspaceLabel">默认工作区</span><span data-icon="down" data-size="14"></span>
+            </button>
+          <div id="newProviderSeg" aria-label="智能体" role="group" class="provider-cards">
             <button type="button" class="seg-btn is-active" data-provider="codex"><span class="brand-icon is-codex" aria-hidden="true"></span><span>Codex</span></button>
             <button type="button" class="seg-btn" data-provider="antigravity"><span class="brand-icon is-antigravity" aria-hidden="true"></span><span>Antigravity</span></button>
             <button type="button" class="seg-btn" data-provider="deepseek"><span class="brand-icon is-deepseek" aria-hidden="true"></span><span>DeepSeek</span></button>
           </div>
-        </div>
-
-        <div class="sheet-field">
-          <label class="field-label">模型 · 思考强度 · 权限</label>
-          <div class="composer-controls is-sheet">
-            <button type="button" id="newModelChip" class="ctrl-chip" data-pick-mode="new-model">
-              <span class="ctrl-chip-text" id="newModelLabel">默认模型</span>
-              <span class="ctrl-chip-caret">▾</span>
-            </button>
-            <button type="button" id="newEffortChip" class="ctrl-chip" data-pick-mode="new-effort" hidden>
-              <span class="ctrl-chip-text" id="newEffortLabel">思考</span>
-              <span class="ctrl-chip-caret">▾</span>
-            </button>
-            <button type="button" id="newPermChip" class="ctrl-chip" data-pick-mode="new-perm">
-              <span class="ctrl-chip-text" id="newPermLabel">工作区</span>
-              <span class="ctrl-chip-caret">▾</span>
-            </button>
           </div>
         </div>
-
-        <div class="sheet-field">
-          <div class="field-label-row">
-            <label class="field-label">工作区</label>
-            <button type="button" id="toggleCreateWsBtn" class="inline-accent-btn">+ 新建工作区</button>
+      <footer class="composer-wrap">
+        <div class="compose-card">
+          <input type="file" id="newAttachInput" multiple hidden />
+          <div id="newAttachStrip" class="attach-strip" hidden></div>
+          <textarea id="newPromptInput" class="composer-input" rows="1" placeholder="想让电脑做什么？" aria-label="新会话指令" enterkeyhint="send"></textarea>
+          <div class="composer-box">
+            <button type="button" class="action-btn is-attach" id="newAttachBtn" aria-label="添加到对话" title="添加到对话" data-icon="plus"></button>
+            <div class="composer-controls" id="newControlsRow">
+              <button type="button" id="newModelChip" class="ctrl-chip model-chip" data-pick-mode="new-model" aria-haspopup="dialog">
+                <span class="brand-icon is-xs" id="newModelBrandIcon" aria-hidden="true"></span>
+                <span class="ctrl-chip-text" id="newModelLabel">默认模型</span>
+                <span data-icon="down" data-size="13"></span>
+              </button>
+              <button type="button" id="newEffortChip" class="ctrl-chip effort-chip" data-pick-mode="new-effort" aria-haspopup="dialog" hidden>
+                <span data-icon="think" data-size="17"></span><span class="ctrl-chip-text" id="newEffortLabel">思考</span>
+              </button>
+              <button type="button" id="newPermChip" class="ctrl-chip perm-chip" data-pick-mode="new-perm" aria-haspopup="dialog">
+                <span data-permission-icon data-icon="shield" data-size="18"></span><span class="visually-hidden" id="newPermLabel">工作区</span>
+              </button>
+            </div>
+            <div class="composer-actions">
+              <button type="button" class="action-btn is-send" id="submitNewTaskBtn" aria-label="开始任务" title="开始任务" data-icon="arrow"></button>
+            </div>
           </div>
+        </div>
+      </footer>
+      </div>
+    </div>
+    <!-- Shared secondary sheets. The owner is captured when a sheet opens. -->
+    <div id="actionBackdrop" class="sheet-backdrop is-elevated" hidden>
+      <div class="sheet-panel sheet-scrollable" role="dialog" aria-modal="true" aria-labelledby="actionTitle">
+        <div class="sheet-handle"></div>
+        <div class="sheet-head"><h2 id="actionTitle"></h2><button type="button" class="icon-btn" id="closeAction" aria-label="关闭" title="关闭" data-icon="close"></button></div>
+        <div id="homeActions" class="action-list" hidden>
+          <button type="button" id="archiveViewBtn" aria-pressed="false"><span data-icon="archive"></span><span id="archiveViewLabel">已归档</span><small id="archiveStat"></small><span data-icon="right"></span></button>
+          <button type="button" id="quotaBtn"><span data-icon="quota"></span>额度与余额<small id="quotaStat"></small><span data-icon="right"></span></button>
+          <button type="button" id="chatNotifyBtn"><span data-icon="bell"></span>通知中心<small id="noticeStat"></small><span data-icon="right"></span></button>
+          <hr />
+          <button type="button" data-go="connection"><span data-icon="desktop"></span>设备与连接<small id="connectionStat"></small><span data-icon="right"></span></button>
+          <button type="button" id="themeBtn"><span data-icon="palette"></span>外观与配色<small id="themeStat"></small><span data-icon="right"></span></button>
+          <button type="button" data-go="theme"></button>
+        </div>
+        <div id="sessionActions" class="action-list" hidden></div>
+        <div id="attachmentActions" class="action-list" hidden>
+          <div class="attach-choices">
+            <button type="button" data-file-kind="image/*"><span data-icon="photo" data-size="25"></span>照片</button>
+            <button type="button" data-file-kind=""><span data-icon="file" data-size="25"></span>文件</button>
+            <button type="button" id="chatWechatImportChip"><span data-icon="wx" data-size="25"></span>微信导入</button>
+            <button type="button" id="newWechatImportBtn"><span data-icon="wx" data-size="25"></span>微信导入</button>
+          </div>
+          <button type="button" id="pasteText"><span data-icon="write"></span>粘贴文字<small></small><span data-icon="right"></span></button>
+        </div>
+        <div id="workspaceActions" hidden>
+          <label for="newCwdInput" class="field-label">电脑上的工作区路径</label>
+          <div class="create-ws-row">
+          <input type="text" id="newCwdInput" class="sheet-input" placeholder="选择或输入电脑工作区路径（留空用默认目录）" autocomplete="off" />
+            <button type="button" id="applyWorkspace" class="mini-accent-btn">确定</button>
+          </div>
+          <p class="field-label">最近使用</p>
+          <div id="recentDirChips" class="action-list"></div>
           <div id="createWsBox" class="create-ws-box" hidden>
             <div id="wsBaseChips" class="dir-chips"></div>
             <div class="create-ws-row">
@@ -230,27 +286,10 @@
               <button type="button" id="confirmCreateWsBtn" class="mini-accent-btn">创建</button>
             </div>
           </div>
-          <div id="recentDirChips" class="dir-chips"></div>
-          <input type="text" id="newCwdInput" class="sheet-input" placeholder="选择或输入电脑工作区路径（留空用默认目录）" autocomplete="off" />
+          <button type="button" id="toggleCreateWsBtn" class="secondary-full-btn">＋ 新建工作区</button>
         </div>
-
-        <div class="sheet-field">
-          <div class="field-label-row">
-            <label class="field-label">任务指令</label>
-            <div class="label-inline-actions">
-              <button type="button" id="newWechatImportBtn" class="inline-accent-btn">导入微信</button>
-              <button type="button" id="newAttachBtn" class="inline-accent-btn">+ 文件/图片</button>
-            </div>
-          </div>
-          <input type="file" id="newAttachInput" multiple hidden />
-          <div id="newAttachStrip" class="attach-strip is-sheet" hidden></div>
-          <textarea id="newPromptInput" class="sheet-textarea" rows="3" placeholder="直接描述你要让它完成的任务…"></textarea>
-        </div>
-
-        <button type="button" id="submitNewTaskBtn" class="primary-full-btn">开始任务</button>
       </div>
     </div>
-
     <!-- 通用精简单选底抽屉（模型 / 思考强度 / 权限） -->
     <div id="pickerSheetBackdrop" class="sheet-backdrop is-elevated" hidden>
       <div class="sheet-panel sheet-scrollable" role="dialog" aria-modal="true" aria-label="选择配置">
@@ -261,32 +300,60 @@
         </div>
         <div id="pickerSheetSub" class="picker-sub" hidden></div>
         <div id="pickerOptionsList" class="picker-options"></div>
+        <div id="pickerLinks" class="picker-links" hidden></div>
       </div>
     </div>
 
     <!-- 模型额度与重置时间底抽屉 -->
-    <div id="quotaSheetBackdrop" class="sheet-backdrop" hidden>
-      <div class="sheet-panel sheet-scrollable" role="dialog" aria-modal="true" aria-label="模型额度与重置时间">
-        <div class="sheet-handle"></div>
-        <div class="sheet-head">
+    <div id="quotaSheetBackdrop" class="sheet-backdrop full-page" hidden>
+      <div class="sheet-panel" role="dialog" aria-modal="true" aria-label="额度与余额">
+        <div class="page-title aux-head">
+          <button type="button" id="closeQuotaSheetBtn" class="icon-btn" data-icon="back" aria-label="返回"></button>
           <h2>额度与余额</h2>
-          <button type="button" id="closeQuotaSheetBtn" class="text-btn">关闭</button>
+          <button type="button" id="refreshQuotaBtn" class="text-btn" aria-label="刷新最新额度"><span data-icon="refresh" data-size="16"></span>刷新</button>
         </div>
-        <div id="quotaCardsRoot" class="quota-cards"></div>
-        <button type="button" id="refreshQuotaBtn" class="secondary-full-btn">刷新最新额度</button>
+        <div class="page-body">
+          <div class="quota-sync"><span>剩余额度</span><span id="quotaSyncTime"></span></div>
+          <div id="quotaCardsRoot" class="quota-cards"></div>
+          <button type="button" id="quotaToPrefs" class="quota-prefs"><span data-icon="bell" data-size="16"></span>额度告急时，每个周期只提醒一次<strong>设置</strong></button>
+        </div>
+      </div>
+    </div>
+    <div id="balanceBackdrop" class="sheet-backdrop is-elevated" hidden>
+      <div class="sheet-panel sheet-scrollable" role="dialog" aria-modal="true" aria-labelledby="balanceHeading">
+        <div class="sheet-handle"></div>
+        <div class="sheet-head"><h2 id="balanceHeading">余额详情</h2><button class="icon-btn" type="button" id="balanceClose" data-icon="close" aria-label="关闭"></button></div>
+        <div class="picker-summary"><span class="brand-icon is-sm is-deepseek"></span><strong>DeepSeek Harness</strong><small>按量计费</small></div>
+        <div id="balanceBody">
+          <div id="balanceReadout"></div>
+          <div class="action-list">
+            <button type="button" data-balance="qr"><span data-icon="dotsqr"></span>API 充值二维码<small></small><span data-icon="right"></span></button>
+            <button type="button" id="balanceAll"><span data-icon="layers"></span>查看全部额度<small></small><span data-icon="right"></span></button>
+          </div>
+          <button type="button" class="primary-full-btn" id="balanceRefresh">刷新余额</button>
+        </div>
+        <div id="balanceTopUp" hidden>
+          <img width="194" height="194" loading="lazy" src="./deepseek-top-up-v1.png" alt="DeepSeek 官方 API 充值页二维码" />
+          <strong>DeepSeek API 充值</strong>
+          <p>此码仅打开官网充值页，请核对登录账号。</p>
+          <a href="https://platform.deepseek.com/top_up" class="secondary-full-btn" target="_blank" rel="noopener noreferrer">打开官方充值页 ↗</a>
+        </div>
       </div>
     </div>
 
-    <!-- 外观与皮肤定制抽屉 -->
-    <div id="skinSheetBackdrop" class="sheet-backdrop" hidden>
+    <div id="skinSheetBackdrop" class="sheet-backdrop full-page" hidden>
       <div class="sheet-panel sheet-scrollable" role="dialog" aria-modal="true" aria-label="外观与皮肤">
-        <div class="sheet-handle"></div>
-        <div class="sheet-head">
-          <h2>外观与皮肤</h2>
+        <div class="page-title aux-head">
+          <button type="button" id="skinBack" class="icon-btn" data-icon="back" aria-label="返回"></button>
+          <h2>外观与配色</h2>
           <button type="button" id="closeSkinSheetBtn" class="text-btn">完成</button>
         </div>
 
         <div class="sheet-field">
+          <div class="skin-preview">
+            <div><img width="23" height="23" alt="" src="./icon-192.png?v=20261212c4" />Cantor<span class="conn-dot is-online"></span></div>
+            <span>选清晨这版。</span><p>好，保留 <strong>01 清晨</strong> 做封面。</p>
+          </div>
           <label class="field-label">明暗模式</label>
           <div id="skinModeSeg" class="seg-group seg-3">
             <button type="button" class="seg-btn" data-skin-mode="system">跟随系统</button>
@@ -296,22 +363,22 @@
         </div>
 
         <div class="sheet-field">
-          <label class="field-label">强调色（按钮 · 选中态 · 链接）</label>
+          <label class="field-label">强调色<small id="skinAccentName"></small></label>
           <div id="skinAccentGrid" class="swatch-grid"></div>
         </div>
 
         <div class="sheet-field">
-          <label class="field-label">界面画布色调（背景 · 任务卡片）</label>
+          <label class="field-label">页面底色</label>
           <div id="skinSurfaceRow" class="dir-chips"></div>
         </div>
 
         <div class="sheet-field">
-          <label class="field-label">顶栏与筛选区色调</label>
+          <label class="field-label">顶部栏</label>
           <div id="skinHeaderRow" class="dir-chips"></div>
         </div>
 
         <div class="sheet-field">
-          <label class="field-label">用户消息气泡配色</label>
+          <label class="field-label">我的气泡</label>
           <div id="skinBubbleRow" class="dir-chips"></div>
         </div>
 
@@ -335,18 +402,33 @@
       </div>
     </div>
 
-    <!-- 手机通知设置与提醒记录抽屉 -->
-    <div id="notifySheetBackdrop" class="sheet-backdrop" hidden>
-      <div class="sheet-panel sheet-scrollable" role="dialog" aria-modal="true" aria-label="手机通知设置">
-        <div class="sheet-handle"></div>
-        <div class="sheet-head">
-          <h2>手机通知</h2>
-          <button type="button" id="closeNotifySheetBtn" class="text-btn">完成</button>
+    <div id="notifySheetBackdrop" class="sheet-backdrop full-page" hidden>
+      <div class="sheet-panel" role="dialog" aria-modal="true" aria-labelledby="noticePageTitle">
+        <div class="page-title aux-head">
+          <button type="button" id="closeNotifySheetBtn" class="icon-btn" data-icon="back" aria-label="返回"></button>
+          <h2 id="noticePageTitle">通知中心</h2>
+          <button type="button" id="noticeManage" class="icon-btn" aria-label="通知设置" data-icon="settings"></button>
+          <button type="button" id="noticeDone" class="text-btn" hidden>完成</button>
         </div>
-
+        <section id="noticeInbox">
+          <div class="notice-tabs">
+            <div class="seg-group"><button type="button" class="seg-btn" data-notice-filter="all">全部</button>
+              <button type="button" class="seg-btn" data-notice-filter="unread">未读</button>
+            </div>
+            <button type="button" id="noticeMarkAll" class="text-btn"><span data-icon="check" data-size="16"></span>全部已读</button>
+          </div>
+          <div id="notifyRecentWrap" class="page-body">
+            <div id="notifyRecentList" class="notify-recent-list"></div>
+            <button type="button" id="notifyClearRecentBtn" class="text-btn">清空本机记录</button>
+          </div>
+          <div class="action-list notice-foot">
+            <button type="button" id="noticePreferences"><span data-icon="bell"></span>通知设置<small></small><span data-icon="right"></span></button>
+          </div>
+        </section>
+        <section id="noticeSettings" class="page-body" hidden>
         <div class="notify-master-card">
           <div class="notify-row-main">
-            <div class="notify-row-title">开启手机通知</div>
+            <div class="notify-row-title">手机通知</div>
             <div id="notifyPermSub" class="notify-row-desc">在任务完成、需要审批或模型异常时及时提醒</div>
           </div>
           <label class="switch-ctrl" aria-label="开启手机通知">
@@ -360,6 +442,7 @@
           <button type="button" id="notifyGrantBtn" class="inline-accent-btn" hidden>授予系统权限</button>
         </div>
 
+        <div class="setting-label">提醒内容</div>
         <div id="notifyEventsCard" class="notify-group-card">
           <div class="notify-row">
             <div class="notify-row-main">
@@ -373,7 +456,7 @@
           </div>
           <div class="notify-row">
             <div class="notify-row-main">
-              <div class="notify-row-title">权限待审批</div>
+              <div class="notify-row-title">需要回复或审批</div>
               <div class="notify-row-desc">需授权执行命令、改文件或确认选项时立即提醒</div>
             </div>
             <label class="switch-ctrl" aria-label="权限待审批通知">
@@ -383,16 +466,25 @@
           </div>
           <div class="notify-row">
             <div class="notify-row-main">
-              <div class="notify-row-title">模型有问题</div>
-              <div class="notify-row-desc">模型报错、限流冷却、鉴权失效、额度告急或断联时提醒</div>
+              <div class="notify-row-title">模型异常</div>
+              <div class="notify-row-desc">报错、限流或鉴权失效时提醒</div>
             </div>
             <label class="switch-ctrl" aria-label="模型异常通知">
               <input type="checkbox" id="notifyModelIssueSwitch" checked />
               <span class="switch-slider"></span>
             </label>
           </div>
+          <div class="notify-row">
+            <div class="notify-row-main"><div class="notify-row-title">额度告急</div><div class="notify-row-desc">同一额度周期只提醒一次</div></div>
+            <label class="switch-ctrl" aria-label="额度告急"><input type="checkbox" id="noticeQuota" /><span class="switch-slider"></span></label>
+          </div>
+          <div class="notify-row">
+            <div class="notify-row-main"><div class="notify-row-title">设备断联</div></div>
+            <label class="switch-ctrl" aria-label="设备断联"><input type="checkbox" id="noticeConnection" /><span class="switch-slider"></span></label>
+          </div>
         </div>
 
+        <div class="setting-label">提醒方式</div>
         <div class="notify-group-card">
           <div class="notify-row">
             <div class="notify-row-main">
@@ -405,21 +497,18 @@
             </label>
           </div>
           <div class="notify-feedback-row">
-            <span class="notify-row-desc">提醒方式</span>
-            <div class="notify-chip-group">
-              <button type="button" id="notifySoundChip" class="dir-chip is-active" aria-pressed="true">提示音</button>
-              <button type="button" id="notifyVibrateChip" class="dir-chip is-active" aria-pressed="true">震动</button>
-            </div>
+            <button type="button" id="notifySoundChip" aria-pressed="true"><span data-icon="sound"></span>提示音</button>
+            <button type="button" id="notifyVibrateChip" aria-pressed="true"><span data-icon="vibrate"></span>振动</button>
           </div>
         </div>
-
-        <details id="notifyWebhookDetails" class="notify-webhook-box">
-          <summary class="notify-webhook-summary">
-            <span>熄屏 / 杀后台直推（可选）</span>
-            <span id="notifyWebhookStateTag" class="notify-webhook-tag">未启用</span>
-          </summary>
+        <div class="setting-label">其他通道</div>
+        <div class="action-list">
+          <button type="button" id="openWebhook"><span data-icon="desktop"></span>电脑端推送<small id="notifyWebhookStateTag">未启用</small><span data-icon="right"></span></button>
+        </div>
+        <button type="button" id="notifyTestBtn" class="text-btn">发送测试通知</button>
+        </section>
+        <section id="notifyWebhookDetails" class="page-body" hidden>
           <div class="notify-webhook-body">
-            <p class="sheet-desc notify-webhook-intro">App 在前台或后台存活时自动发手机系统通知；若希望息屏或彻底划掉 App 后仍能通过微信 / 飞书 / 钉钉 / ntfy 秒收通知，可配置电脑端推送通道。</p>
             <div class="notify-row is-compact">
               <div class="notify-row-main">
                 <div class="notify-row-title">启用电脑端远程推送</div>
@@ -429,27 +518,18 @@
                 <span class="switch-slider"></span>
               </label>
             </div>
-            <div id="notifyWebhookPresetRow" class="dir-chips"></div>
-            <input type="url" id="notifyWebhookUrlInput" class="sheet-input" placeholder="粘贴推送 Webhook 地址，例如 https://sctapi.ftqq.com/..." autocomplete="off" />
+            <p class="field-label">推送到</p><div id="notifyWebhookPresetRow" class="dir-chips"></div>
+            <label class="field-label" for="notifyWebhookUrlInput">接收地址</label><input type="url" id="notifyWebhookUrlInput" class="sheet-input" placeholder="粘贴推送 Webhook 地址，例如 https://sctapi.ftqq.com/..." autocomplete="off" />
             <div id="notifyWebhookHint" class="notify-webhook-hint"></div>
-            <input type="password" id="notifyWebhookSecretInput" class="sheet-input" placeholder="可选：加签密钥 / Token（钉钉、飞书或自定义接口）" autocomplete="off" />
+            <label class="field-label" for="notifyWebhookSecretInput">签名密钥（可选）</label><input type="password" id="notifyWebhookSecretInput" class="sheet-input" placeholder="可选：加签密钥 / Token（钉钉、飞书或自定义接口）" autocomplete="off" />
             <div class="notify-webhook-actions">
               <button type="button" id="notifyWebhookSaveBtn" class="secondary-full-btn">保存推送配置</button>
               <button type="button" id="notifyWebhookTestBtn" class="secondary-full-btn">测试远程推送</button>
             </div>
             <div id="notifyWebhookStatusLine" class="notify-webhook-status" hidden></div>
           </div>
-        </details>
-
-        <button type="button" id="notifyTestBtn" class="secondary-full-btn">发送测试通知</button>
-
-        <div id="notifyRecentWrap" class="notify-recent-wrap" hidden>
-          <div class="field-label-row">
-            <span class="field-label">最近提醒</span>
-            <button type="button" id="notifyClearRecentBtn" class="inline-accent-btn">清空</button>
-          </div>
-          <div id="notifyRecentList" class="notify-recent-list"></div>
-        </div>
+          <p class="sheet-desc">消息将由电脑发送到你配置的地址。单个会话的本机静音不影响电脑端推送。</p>
+        </section>
       </div>
     </div>
 
@@ -458,13 +538,13 @@
       <div class="sheet-panel sheet-scrollable" role="dialog" aria-modal="true" aria-label="导入微信需求">
         <div class="sheet-handle"></div>
         <div class="sheet-head">
-          <h2>导入微信需求</h2>
+          <h2>微信导入</h2>
           <button type="button" id="closeWechatImportBtn" class="text-btn">关闭</button>
         </div>
 
         <div class="wx-capture-card">
           <div class="wx-capture-head">
-            <span class="wx-capture-title">微信文件传输助手</span>
+            <span class="wx-capture-title"><span data-icon="wx" data-size="24"></span>文件传输助手<small>工作电脑上的微信</small></span>
             <button type="button" id="wxShotToggleChip" class="inline-toggle-chip is-active" aria-pressed="true">附截图</button>
           </div>
           <div class="seg-group seg-3" id="wxSelection" role="group" aria-label="抓取范围">
@@ -488,7 +568,7 @@
 
         <div id="wxInboxSection" class="sheet-field" hidden>
           <div class="field-label-row">
-            <label class="field-label">已抓回的需求收件箱</label>
+            <label class="field-label">最近收到</label>
             <button type="button" id="wxClearInboxBtn" class="inline-accent-btn">清空记录</button>
           </div>
           <div id="wxInboxList" class="wx-inbox-list"></div>
@@ -496,13 +576,13 @@
 
         <div class="sheet-field">
           <div class="field-label-row">
-            <label class="field-label" for="wxRawTextInput">聊天记录 / 客户要求</label>
+            <label class="field-label" for="wxRawTextInput">粘贴或编辑文字</label>
             <div class="label-inline-actions">
               <button type="button" id="wxFormatChip" class="inline-toggle-chip is-active" aria-pressed="true">自动排版</button>
               <button type="button" id="wxClearBtn" class="inline-accent-btn">清空</button>
             </div>
           </div>
-          <textarea id="wxRawTextInput" class="sheet-textarea wx-textarea" rows="5" placeholder="转发到微信「文件传输助手」后点上方一键抓取，内容会自动填入这里…"></textarea>
+          <textarea id="wxRawTextInput" class="sheet-textarea wx-textarea" rows="3" placeholder="也可以在这里粘贴聊天记录…"></textarea>
           <div id="wxParseMeta" class="wx-parse-meta" hidden></div>
         </div>
 
@@ -520,43 +600,77 @@
           </div>
         </div>
 
+        <button type="button" id="wxReviewBtn" class="wx-review-row" hidden><span data-icon="layers"></span>预览导入内容<span data-icon="right" data-size="16"></span></button>
         <div class="wx-submit-row">
-          <button type="button" id="wxFillDraftBtn" class="secondary-full-btn" hidden>先填入输入框</button>
+          <button type="button" id="wxFillDraftBtn" class="primary-full-btn" hidden>填入草稿</button>
           <button type="button" id="wxSubmitBtn" class="primary-full-btn">导入到新建任务</button>
         </div>
       </div>
     </div>
 
     <!-- 极简连接/刷新弹窗 -->
+    <div id="wxReview" class="sheet-backdrop full-page" hidden>
+      <div class="sheet-panel" role="dialog" aria-modal="true" aria-labelledby="wxReviewTitle">
+        <div class="page-title aux-head">
+          <button id="wxReviewBack" class="icon-btn" type="button" data-icon="back" aria-label="返回编辑"></button>
+          <h2 id="wxReviewTitle">导入预览</h2>
+          <button id="wxReviewClose" class="icon-btn" type="button" data-icon="close" aria-label="关闭微信导入"></button>
+        </div>
+        <div class="page-body" id="wxReviewContent"></div>
+        <div class="wx-review-foot"><button id="wxReviewConfirm" type="button" class="primary-full-btn"></button></div>
+      </div>
+    </div>
     <div id="connSheetBackdrop" class="sheet-backdrop" hidden>
       <div class="sheet-panel" role="dialog" aria-modal="true" aria-label="连接状态">
         <div class="sheet-handle"></div>
         <div class="sheet-head">
-          <h2>连接</h2>
+          <h2>设备与连接</h2>
           <button type="button" id="closeConnSheetBtn" class="text-btn">关闭</button>
         </div>
-        <p id="connSheetInfo" class="sheet-desc"></p>
-        <div class="sheet-stack">
-          <button type="button" id="nativeScanBtn" class="primary-full-btn" hidden>扫码配对新线路</button>
-          <button type="button" id="nativeLinesBtn" class="secondary-full-btn" hidden>切换已存线路（局域网 / 公网）</button>
-          <button type="button" id="refreshAllBtn" class="secondary-full-btn">立即同步最新状态</button>
+        <div id="connectionDiagram" class="connection-diagram">
+          <div><span data-icon="phone" data-size="26"></span><span id="connectionSignal"></span><span data-icon="desktop" data-size="26"></span></div>
+          <strong id="connectionTitle"></strong>
+          <p id="connSheetInfo" class="sheet-desc"></p>
         </div>
+        <div id="connectionCaution" class="quiet-warning" hidden>
+          <span data-icon="info"></span><div><strong>正在恢复连接</strong><p>电脑端的任务可能仍在继续，输入草稿会保留。恢复后先同步状态，不会自动重复发送。</p></div>
+        </div>
+        <div class="action-list">
+          <button type="button" id="nativeLinesBtn" hidden><span data-icon="layers"></span>连接线路<small id="lineLabel"></small><span data-icon="right"></span></button>
+          <button type="button" id="nativeScanBtn" hidden><span data-icon="scan"></span>扫码配对<small></small><span data-icon="right"></span></button>
+          <div class="notify-row">
+            <div class="notify-row-main"><div class="notify-row-title"><span data-icon="bell"></span> 断联提醒</div></div>
+            <label class="switch-ctrl" aria-label="断联提醒"><input type="checkbox" id="connectionNotify" /><span class="switch-slider"></span></label>
+          </div>
+        </div>
+        <button type="button" id="refreshAllBtn" class="secondary-full-btn">同步最新状态</button>
       </div>
     </div>
 
-    <!-- 全屏图片灯箱 -->
-    <div id="mediaLightbox" class="lightbox" hidden>
+    <div id="mediaLightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="图片审阅" hidden>
       <div class="lightbox-top">
-        <span id="lightboxTitle" class="lightbox-title"></span>
-        <div class="lightbox-actions">
-          <button type="button" id="lightboxDownloadBtn" class="lightbox-btn is-accent">下载</button>
-          <button type="button" id="lightboxCloseBtn" class="lightbox-btn">关闭</button>
+        <button type="button" id="lightboxCloseBtn" class="icon-btn" data-icon="back" aria-label="关闭图片"></button>
+        <div class="album-tabs" id="albumTabs" role="group" aria-label="查看方式" hidden>
+          <button type="button" data-album="single">单张</button>
+          <button type="button" data-album="compare">对比</button>
+          <button type="button" data-album="all">全部</button>
         </div>
+        <button type="button" id="lightboxDownloadBtn" class="icon-btn" data-icon="save" aria-label="下载当前图片"></button>
+      </div>
+      <div class="album-meta">
+        <span id="lightboxTitle" class="lightbox-title"></span>
+        <button type="button" id="albumZoom"><span data-icon="expand" data-size="14"></span><span>放大查看</span></button>
+      </div>
+      <div id="albumCompare" class="album-compare" hidden></div>
+      <div id="albumTools" class="album-tools" hidden>
+        <div><span id="albumChoice"></span><button type="button" id="albumSwap"><span data-icon="swap" data-size="16"></span>交换位置</button></div>
+        <div id="albumReel"></div>
       </div>
       <div class="lightbox-stage" id="lightboxStage">
         <img id="lightboxImg" class="lightbox-img" alt="预览图片" />
       </div>
       <div id="lightboxGrid" class="lightbox-grid" hidden></div>
+      <div id="albumFoot" hidden><button type="button" class="primary-full-btn" id="albumCommit"></button></div>
       <div id="lightboxNav" class="lightbox-nav" hidden>
         <button type="button" class="lightbox-btn" id="lightboxPrev" aria-label="上一张">‹</button>
         <span id="lightboxCounter" aria-live="polite"></span>
@@ -597,6 +711,6 @@
 
     <div id="toast" class="toast" role="status" hidden></div>
   </div>
-  <script type="module" src="./mobile.js?v=20261215m92"></script>
+  <script type="module" src="./mobile.js?v=20261215d1"></script>
 </body>
 </html>
