@@ -116,6 +116,46 @@ internal static class LoomaHiddenHost
         }
     }
 
+    // A missing response alone does not mean the process died. Use a
+    // monotonic clock, require consecutive failures and allow more time for
+    // work in progress. Unknown work state gets the conservative budget.
+    internal sealed class HealthWindow
+    {
+        private long firstMiss = -1;
+        private long lastProbeEnd = -1;
+        internal int Misses { get; private set; }
+        internal string LastWork { get; private set; }
+        internal int BudgetMs
+        {
+            get { return LastWork == "starting" ? 90000 : LastWork == "idle" ? 45000 : 180000; }
+        }
+
+        internal HealthWindow() { LastWork = "starting"; }
+
+        internal void Success(string work)
+        {
+            Misses = 0;
+            firstMiss = lastProbeEnd = -1;
+            LastWork = work == "busy" || work == "idle" ? work : "unknown";
+        }
+
+        internal long Elapsed(long now) { return firstMiss < 0 ? 0 : Math.Max(0L, now - firstMiss); }
+
+        internal bool Failure(long started, long finished)
+        {
+            // A frozen supervisor, suspend/resume or long scheduling pause
+            // gives no evidence about service availability during the gap.
+            if (firstMiss < 0 || started - lastProbeEnd > 15000 || finished - started > 15000)
+            {
+                Misses = 0;
+                firstMiss = finished;
+            }
+            lastProbeEnd = finished;
+            Misses++;
+            return Misses >= 5 && Elapsed(finished) >= BudgetMs;
+        }
+    }
+
     private sealed class Supervisor
     {
         private readonly Options options;
@@ -264,8 +304,7 @@ internal static class LoomaHiddenHost
         private void WaitForChild(Process child, Stopwatch uptime)
         {
             long nextCheck = 1000;
-            bool everHealthy = false;
-            int misses = 0;
+            var probes = new HealthWindow();
             while (!child.WaitForExit(125))
             {
                 if (stop.WaitOne(0))
@@ -273,47 +312,75 @@ internal static class LoomaHiddenHost
                     StopChild(child, "host stop requested");
                     return;
                 }
-                if (uptime.ElapsedMilliseconds < nextCheck) continue;
-                nextCheck = uptime.ElapsedMilliseconds + 4000;
-                if (Healthy())
+                long start = uptime.ElapsedMilliseconds;
+                if (start < nextCheck) continue;
+                nextCheck = start + 4000;
+                string work, reason;
+                bool healthy = Healthy(2000, out work, out reason);
+                long now = uptime.ElapsedMilliseconds;
+                if (healthy)
                 {
-                    everHealthy = true;
-                    misses = 0;
+                    if (probes.Misses > 0)
+                        Log("Health recovered after " + probes.Misses + " misses, unavailableMs=" + probes.Elapsed(now)
+                            + ", work=" + work + ", probeMs=" + (now - start));
+                    probes.Success(work);
+                    continue;
                 }
-                else if (everHealthy ? ++misses >= 5 : uptime.ElapsedMilliseconds >= 45000)
+                if (child.HasExited || stop.WaitOne(0)) continue;
+                bool confirm = probes.Failure(start, now);
+                if (probes.Misses == 1 || probes.Misses == 5 || probes.Misses % 10 == 0 || confirm)
+                    Log("Local health miss=" + probes.Misses + " reason=" + reason + " probeMs=" + (now - start)
+                        + " elapsedMs=" + probes.Elapsed(now) + " budgetMs=" + probes.BudgetMs + " work=" + probes.LastWork);
+                if (!confirm) continue;
+
+                // Confirm on a fresh connection with a longer deadline. Slow
+                // requests or a sleeping machine must not consume the budget.
+                if (Healthy(6000, out work, out reason))
                 {
-                    StopChild(child, "local health check failed");
-                    return;
+                    Log("Health recovered on confirmation; keeping existing process, work=" + work);
+                    probes.Success(work);
+                    continue;
                 }
+                if (child.HasExited || stop.WaitOne(0)) continue;
+                Log("Local health confirmation failed: " + reason + ", work=" + probes.LastWork);
+                StopChild(child, "local health check failed", 12000);
+                return;
             }
         }
 
-        private bool Healthy()
+        private bool Healthy(int timeoutMs, out string work, out string reason)
         {
+            work = "unknown";
+            reason = "invalid-response";
             try
             {
                 var request = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + options.Port + "/health?lite=1");
                 request.Proxy = null;
                 request.AllowAutoRedirect = false;
-                request.Timeout = request.ReadWriteTimeout = 2000;
+                request.KeepAlive = false;
+                request.Headers["X-Cantor-Probe"] = "host";
+                request.Timeout = request.ReadWriteTimeout = timeoutMs;
                 using (var response = (HttpWebResponse)request.GetResponse())
                 using (var reader = new StreamReader(response.GetResponseStream()))
                 {
                     char[] content = new char[2048];
                     int length = reader.ReadBlock(content, 0, content.Length);
                     string body = new string(content, 0, length);
+                    var status = response.Headers["X-Cantor-Work"];
+                    if (status == "busy" || status == "idle") work = status;
                     return response.StatusCode == HttpStatusCode.OK && Regex.IsMatch(body, "\"ok\"\\s*:\\s*true") && Regex.IsMatch(body, "\"service\"\\s*:\\s*\"agent-control\"");
                 }
             }
             catch (WebException error)
             {
+                reason = error.Status.ToString();
                 if (error.Response != null) error.Response.Dispose();
                 return false;
             }
-            catch (IOException) { return false; }
+            catch (IOException) { reason = "io"; return false; }
         }
 
-        private void StopChild(Process child, string reason)
+        private void StopChild(Process child, string reason, int timeoutMs = GracefulStopMs)
         {
             Log("Requesting graceful Node shutdown: " + reason);
             try
@@ -322,7 +389,7 @@ internal static class LoomaHiddenHost
                 child.StandardInput.Close();
             }
             catch (IOException) { }
-            if (!child.WaitForExit(GracefulStopMs)) Log("Graceful shutdown timed out; cleaning up the child process tree.");
+            if (!child.WaitForExit(timeoutMs)) Log("Graceful shutdown timed out; cleaning up the child process tree.");
         }
 
         private ProcessStartInfo CreateStartInfo()

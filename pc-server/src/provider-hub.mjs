@@ -1386,18 +1386,30 @@ function selectThreadList(sorted, limit, installedProviders) {
     seen.add(thread.id);
     return true;
   });
-  if (visible.length <= limit || !installedProviders) return visible.slice(0, limit);
+  if (visible.length <= limit) return visible;
+  // Keep actionable and pinned rows inside a truncated cross-provider list.
+  // Preserve the existing timeline order and per-engine share among the rest.
   const counts = new Map();
   for (const thread of visible) {
-    if (installedProviders.has(thread.provider)) counts.set(thread.provider, 0);
+    if (installedProviders?.has(thread.provider)) counts.set(thread.provider, 0);
   }
-  if (counts.size < 2) return visible.slice(0, limit);
-
-  const quota = Math.max(1, Math.min(12, Math.floor(limit / counts.size)));
   const chosen = new Set();
+  for (const include of [
+    (t) => t.pendingCount || t.live || t.queuedCount,
+    (t) => t.pinned || t.followUp,
+  ]) {
+    for (const t of visible) {
+      if (chosen.size >= limit) break;
+      if (chosen.has(t.id) || !include(t)) continue;
+      chosen.add(t.id);
+      if (counts.has(t.provider)) counts.set(t.provider, counts.get(t.provider) + 1);
+    }
+  }
+  const quota = counts.size < 2 ? 0 : Math.max(1, Math.min(12, Math.floor(limit / counts.size)));
   for (const thread of visible) {
+    if (chosen.size >= limit || !quota) break;
     const count = counts.get(thread.provider);
-    if (count === undefined || count >= quota) continue;
+    if (chosen.has(thread.id) || count === undefined || count >= quota) continue;
     counts.set(thread.provider, count + 1);
     chosen.add(thread.id);
     if (chosen.size >= limit) break;
@@ -2377,6 +2389,14 @@ export class ProviderHub {
     }
   }
 
+  // No provider reads on the supervisor heartbeat. The request must stay
+  // cheap even when a provider or a long transcript is slow to respond.
+  hasOngoingWork() {
+    return !this.#startupRecoveryReady || this.#recoveringThreads.size > 0 ||
+      this.#activeTurns.size > 0 || this.#pendingRequests.size > 0 ||
+      this.#inflightStore.all().length > 0 || this.#queue.all().length > 0;
+  }
+
   allPendingRequests() {
     return [...this.#pendingRequests.values()].map((item) => item.publicRequest);
   }
@@ -3195,7 +3215,7 @@ export class ProviderHub {
         ? titleResolved.turns[titleResolved.turns.length - 1]
         : null;
       const historyClearedError = Boolean(lastTurn && lastTurn.status !== "failed");
-      if (providerFailed) {
+      if (providerFailed || lastTurn?.status === "failed") {
         lastTurnStatus = "failed";
         lastError = providerErrMsg || "执行失败";
         lastErrorAt = Number(titleResolved.lastErrorAt) || Number(titleResolved.updatedAt) || 0;
@@ -3212,6 +3232,10 @@ export class ProviderHub {
           lastErrorAt = memErr.at || 0;
         }
       }
+    }
+    const recentStatus = titleResolved.lastTurnStatus || titleResolved.turns?.at(-1)?.status;
+    if (!isLive && !lastTurnStatus && ["interrupted", "cancelled"].includes(recentStatus)) {
+      lastTurnStatus = "interrupted";
     }
     return {
       ...titleResolved,
@@ -3842,7 +3866,7 @@ export class ProviderHub {
 
     const homeDir = resolveUserHome(this.#env);
     const isAbsInput = isAbsolute(decodedInput);
-    const threadCwd = normalizeWorkspacePath(cachedCtx?.cwd || "");
+    const threadCwd = normalizeWorkspacePath(this.#metaStore.workspaceFor?.(cleanId) || cachedCtx?.cwd || "");
     const cwdAllowedBase = Boolean(threadCwd && threadCwd !== "/" && !isUserHomePath(threadCwd, homeDir));
 
     let targetPath = isAbsInput
@@ -5017,7 +5041,9 @@ export class ProviderHub {
 
     const cleanText = String(text || "").trim();
     const cachedCtx = this.#threadCwdCache.get(threadId);
-    const effectiveCwd = String(cwd || "").trim() || savedPrefs?.cwd || cachedCtx?.cwd || "";
+    // A phone with an old snapshot may still submit the previous directory.
+    const boundCwd = this.#metaStore.workspaceFor?.(threadId);
+    const effectiveCwd = boundCwd || String(cwd || "").trim() || savedPrefs?.cwd || cachedCtx?.cwd || "";
     await this.#metaStore.setThreadPrefs(threadId, {
       ...(effectiveModel ? { model: effectiveModel } : {}),
       ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
@@ -5112,7 +5138,7 @@ export class ProviderHub {
         this.#activeTurns.set(threadId, { turnId: responseTurnId, startedAt: Date.now() });
       }
       this.#inflightStore.markStarted(threadId, {
-        cwd: res.thread?.cwd || effectiveCwd,
+        cwd: boundCwd || res.thread?.cwd || effectiveCwd,
         model: effectiveModel,
         effort: effectiveEffort,
         permissionMode: cleanPerm,
@@ -5720,7 +5746,15 @@ export class ProviderHub {
     };
   }
 
-  async archiveThread(compositeId, archived = true) {
+  async archiveThread(compositeId, archived = true, { onlyIfIdle = false } = {}) {
+    if (archived && onlyIfIdle) {
+      const activity = await this.getActivity(compositeId);
+      if (activity?.live !== false || activity.queuedCount || activity.queuedTurns?.length ||
+          this.#activeTurns.has(compositeId) || this.#queue.has(compositeId) ||
+          this.pendingRequestsForThread(compositeId).length > 0) {
+        throw Object.assign(new Error("会话仍在运行或有待处理消息，请稍后再归档"), { status: 409 });
+      }
+    }
     const res = await this.archiveThreads([compositeId], archived);
     return { ok: true, threadId: compositeId, archived: res.archived };
   }

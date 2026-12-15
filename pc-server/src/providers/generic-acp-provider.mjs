@@ -20,6 +20,7 @@ import {
   normalizeAcpPermissionRequest,
 } from "./antigravity-acp-client.mjs";
 import {
+  createHarnessActivity,
   findDeepSeekNativeSessionContext,
   listDeepSeekNativeSessions,
   readDeepSeekNativeSession,
@@ -332,6 +333,7 @@ export class GenericAcpProvider {
   #clients = new Map();
   #runtimeSessionIds = new Map();
   #active = new Map();
+  #harnessActivity;
   #opening = new Set();
   #closed = false;
   #operations = new Map();
@@ -355,6 +357,7 @@ export class GenericAcpProvider {
     }
     this.spec = { ...spec };
     this.id = spec.id;
+    if (spec.id === "deepseek" && !spec.customConfigured) this.#harnessActivity = createHarnessActivity({ env });
     this.label = spec.label || spec.id;
     this.short = spec.short || this.label;
     this.#env = env;
@@ -552,7 +555,13 @@ export class GenericAcpProvider {
     return this.#writes;
   }
 
-  #summary(thread, includeTurns = false) {
+  async desktopActivity() {
+    if (!this.#harnessActivity) return new Map();
+    const observed = await this.#harnessActivity();
+    return new Map([...observed].filter(([id]) => !this.#active.has(id)));
+  }
+
+  #summary(thread, includeTurns = false, desktop = null) {
     const { turns, requiresFreshSession, ...summary } = thread;
     return {
       ...summary,
@@ -562,7 +571,10 @@ export class GenericAcpProvider {
       profileId: "default",
       profileLabel: this.label,
       title: displayThreadTitle(thread),
-      live: this.#active.has(thread.rawId),
+      live: this.#active.has(thread.rawId) || Boolean(desktop),
+      ...(desktop && !this.#active.has(thread.rawId) ? { desktopLive: true } : {}),
+      ...(["failed", "interrupted", "cancelled"].includes(turns?.at(-1)?.status)
+        ? { lastTurnStatus: turns.at(-1).status } : {}),
       ...(includeTurns ? { turns } : {}),
     };
   }
@@ -897,10 +909,11 @@ export class GenericAcpProvider {
         }
       }
     }
+    const desktop = await this.desktopActivity();
     return [...merged.values()]
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .slice(0, limit)
-      .map((thread) => this.#summary(thread));
+      .map((thread) => this.#summary(thread, false, desktop.get(thread.rawId)));
   }
 
   async readThread(profileId, rawId) {
@@ -922,8 +935,13 @@ export class GenericAcpProvider {
     }
     if (!thread) throw Object.assign(new Error(`找不到 ${this.label} 会话`), { status: 404 });
     const activity = await this.getActivity(profileId, rawId);
+    const summary = this.#summary(thread, true, activity.desktopLive);
+    if (activity.desktopLive && summary.turns) {
+      summary.turns = summary.turns.map((turn) => turn.id === activity.activity.turnId
+        ? { ...turn, status: "inProgress", completedAt: null } : turn);
+    }
     return {
-      thread: this.#summary(thread, true),
+      thread: summary,
       nextCursor: null,
       activity: activity.activity,
       activityCursor: activity.cursor,
@@ -933,7 +951,17 @@ export class GenericAcpProvider {
 
   async getActivity(profileId, rawId, { cursor = null } = {}) {
     this.#profile(profileId);
+    const desktop = this.#harnessActivity && !this.#active.has(rawId)
+      ? (await this.#harnessActivity()).get(rawId) : null;
     const active = this.#active.get(rawId);
+    if (!active && desktop) {
+      return {
+        live: true, desktopLive: true, cursor: desktop.cursor, changed: cursor !== desktop.cursor,
+        activity: { status: "running", phase: "DeepSeek Harness 桌面端执行中", turnId: desktop.turnId,
+          startedAt: desktop.startedAt, updatedAt: desktop.updatedAt },
+        streaming: null, nativeQueuedTurns: [],
+      };
+    }
     const next = active ? `${active.turn.id}:${active.seq}` : "idle";
     return {
       live: Boolean(active),
@@ -1082,6 +1110,11 @@ export class GenericAcpProvider {
   } = {}) {
     this.#profile(profileId);
     await this.#load();
+    if (this.#harnessActivity && !this.#active.has(rawId) && (await this.#harnessActivity()).has(rawId)) {
+      throw Object.assign(new Error("DeepSeek Harness 桌面端正在运行，请等待完成"), {
+        status: 409, code: "desktop_session_busy",
+      });
+    }
     if (steer && this.id === "deepseek") return this.#steerDeepSeek(rawId, expectedTurnId, text, images);
     if (this.#active.has(rawId)) {
       throw Object.assign(new Error(`${this.label} 会话正在运行，请加入排队`), { status: 409, code: "thread_busy" });

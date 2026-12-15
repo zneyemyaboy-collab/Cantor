@@ -324,47 +324,14 @@ button, input, textarea, select {
   width: 100%;
   padding: 14px 16px;
   border: none;
-  border-bottom: 1px solid var(--border);
   background: transparent;
   color: inherit;
   text-align: left;
   cursor: pointer;
 }
 
-.thread-row:last-child {
-  border-bottom: none;
-}
-
 .thread-row:active {
   background: var(--surface-subtle);
-}
-
-.status-dot {
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  margin-top: 7px;
-  flex-shrink: 0;
-  background: var(--border);
-}
-
-.status-dot.is-running {
-  background: var(--status-run);
-  animation: softPulse 1.6s ease-in-out infinite;
-}
-
-.status-dot.is-waiting {
-  background: var(--status-wait);
-  animation: softPulse 1.2s ease-in-out infinite;
-}
-
-.status-dot.is-failed {
-  background: var(--status-wait);
-}
-
-@keyframes softPulse {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.45; transform: scale(0.86); }
 }
 
 .thread-body {
@@ -419,11 +386,6 @@ button, input, textarea, select {
   background: var(--surface-pill);
   color: var(--text-secondary);
   flex-shrink: 0;
-}
-
-.engine-tag.is-wait {
-  background: var(--accent-soft);
-  color: var(--accent);
 }
 
 .thread-snippet {
@@ -4959,4 +4921,199 @@ button, input, textarea, select {
   color: var(--text-secondary, inherit);
   font-size: 13px;
   font-weight: 500;
+}
+
+/* Conversation actions use the same quiet ink as the timestamps. */
+.thread-entry {
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid var(--border);
+}
+
+.thread-entry:last-child { border-bottom: none; }
+.thread-entry .thread-row {
+  min-width: 0;
+  flex: 1;
+  padding-right: 0;
+}
+
+.thread-more, .chat-title-wrap, .message-copy {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.thread-more, .message-copy {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+}
+
+.thread-more { align-self: flex-start; margin: 5px 2px 0 0; }
+.chat-title-wrap { text-align: left; }
+.chat-title-line { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.chat-title-line .icon-arrow { flex: none; width: 13px; height: 13px; }
+.chat-title-wrap .chat-meta > span:last-child { overflow: hidden; text-overflow: ellipsis; }
+.chat-title-wrap:active .icon-arrow, .message-copy.is-copied { color: var(--accent); }
+:is(.message-copy, .thread-more):active { background: var(--surface-subtle); color: var(--text); }
+:is(.message-copy, .thread-more, .chat-title-wrap):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.msg-user { position: relative; max-width: min(86%, calc(100% - 42px)); }
+.msg-user > .message-copy { position: absolute; right: calc(100% + 2px); bottom: 1px; }
+.msg-agent > .message-copy {
+  display: flex;
+  margin: 0 0 -10px -11px;
+}
+.message-copy svg { width: 18px; height: 18px; }
+.message-copy:not(.is-copied) svg:last-child,
+.message-copy.is-copied svg:first-child { display: none; }
+
+.thread-dialog {
+  position: fixed;
+  inset: 0;
+  z-index: 55;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  width: 100%;
+  max-width: none;
+  height: 100dvh;
+  max-height: none;
+  background: rgba(0, 0, 0, 0.42);
+  color: var(--text);
+}
+.thread-dialog[open] { display: flex; align-items: flex-end; justify-content: center; }
+.thread-dialog::backdrop { background: transparent; }
+.thread-dialog .sheet-panel { max-height: 100%; }
+.thread-dialog .sheet-input { font-size: 16px; }
+.thread-dialog .sheet-input:focus { border-color: var(--accent); }
+.thread-dialog .text-btn { min-height: 40px; margin-block: -5px; }
+#renameError { margin: 0; font-size: 13px; color: var(--status-fail, #cc5440); overflow-wrap: anywhere; }
+
+#archiveViewBtn {
+  display: inline-flex;
+  gap: 4px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  padding: 0 5px;
+  min-height: 40px;
+  border: 0;
+  color: var(--text-secondary);
+  background: none;
+  font-size: 13px;
+  cursor: pointer;
+  border-radius: 10px;
+}
+#archiveViewBtn:active { background: var(--surface-pill); }
+#archiveViewBtn .menu-icon { width: 16px; height: 16px; }
+#archiveViewBtn[aria-pressed="false"] .icon-restore,
+#archiveViewBtn[aria-pressed="true"] .icon-archive,
+#toggleThreadArchive:not(.is-restore) .icon-restore,
+#toggleThreadArchive.is-restore .icon-archive { display: none; }
+
+.thread-groups .group-label {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--text-secondary);
+  letter-spacing: 0;
+}
+.group-label > span {
+  font-size: 12px;
+  font-weight: 450;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.thread-entry .thread-top { align-items: center; gap: 6px; }
+.thread-title { flex: 1; }
+.thread-pin { display: inline-flex; flex: none; color: var(--accent); transform: rotate(35deg); }
+.thread-pin svg { width: 15px; height: 15px; stroke-width: 2.1; }
+.thread-workspace { overflow: hidden; text-overflow: ellipsis; }
+.thread-snippet, .thread-time, .thread-more { color: var(--text-secondary); }
+.thread-indicator {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  margin-left: auto;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.thread-indicator .menu-icon { width: 14px; height: 14px; stroke-width: 2; }
+.thread-indicator.is-waiting, .thread-indicator.is-paused { color: #b34840; }
+.thread-indicator.is-running { color: #a36022; }
+.thread-indicator.is-done { color: #287954; }
+:root[data-theme="dark"] .thread-indicator.is-waiting,
+:root[data-theme="dark"] .thread-indicator.is-paused { color: var(--status-wait); }
+:root[data-theme="dark"] .thread-indicator.is-running { color: var(--status-run); }
+:root[data-theme="dark"] .thread-indicator.is-done { color: var(--status-ok); }
+@media (prefers-reduced-motion: no-preference) {
+  .thread-indicator.is-running svg { animation: threadSpin 3s linear infinite; }
+}
+@keyframes threadSpin { to { transform: rotate(360deg); } }
+
+.thread-dialog .sheet-head { gap: 12px; }
+.thread-dialog .sheet-head h2 { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.thread-dialog .sheet-head .text-btn { flex: none; }
+#threadChoices, #renameForm, #confirmThreadPanel { display: grid; gap: 12px; }
+#threadChoices { gap: 0; }
+#threadChoices button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  background: none;
+  padding: 0 4px;
+  min-height: 49px;
+  gap: 13px;
+  border: 0;
+  border-radius: 11px;
+  font-size: 15.5px;
+  text-align: left;
+  color: var(--text);
+  cursor: pointer;
+}
+#threadChoices .menu-icon { width: 20px; height: 20px; color: var(--text-secondary); }
+#threadChoices button:enabled:active { background: var(--surface-subtle); }
+#threadChoices button:disabled { opacity: .48; cursor: default; }
+#threadChoices #toggleThreadArchive { margin-top: 7px; position: relative; }
+#toggleThreadArchive::before {
+  content: "";
+  position: absolute;
+  inset: -4px 0 auto;
+  border-top: 1px solid var(--border);
+}
+#archiveHint { padding-left: 37px; font-size: 12px; }
+#renameForm { grid-template-columns: minmax(0, 1fr); }
+#renameInput { width: 100%; min-width: 0; }
+
+@media (max-width: 460px) {
+  #homeView .header-left { gap: 6px; }
+  #homeView .header-right { gap: 1px; }
+  #homeView .filter-bar { gap: 3px; justify-content: space-between; padding-inline: 12px; }
+  #homeView .filter-pill { padding-inline: 8px; gap: 4px; }
+}
+@media (max-width: 389px) {
+  #homeView .top-header { gap: 4px; padding-inline: 12px; }
+  #homeView .icon-btn { width: 37px; padding: 0; }
+  #homeView .filter-pill { padding-inline: 6px; font-size: 13px; }
+}
+@media (max-width: 359px) {
+  #homeView .top-header { padding-inline: 10px; }
+  #homeView .icon-btn { width: 35px; }
+  #homeView .header-title { font-size: 20px; }
+  #archiveViewBtn { min-width: 35px; }
+  #archiveViewLabel, #homeView .filter-pill .brand-icon { display: none; }
+  .thread-entry .thread-row { padding-left: 12px; }
 }

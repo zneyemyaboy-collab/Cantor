@@ -919,6 +919,7 @@ export class CodexProvider {
       rolloutPath: rawThread.rolloutPath || rawThread.path || "",
       archived: Boolean(rawThread.archived),
       live: Boolean(this.#writers.getActive(formatCompositeThreadId("codex", profile.id, rawId)) || rawThread.live),
+      ...(rawThread.lastTurnStatus ? { lastTurnStatus: rawThread.lastTurnStatus } : {}),
       ...(rawThread.livePhase ? { livePhase: String(rawThread.livePhase) } : {}),
       ...(rawThread.liveDetail ? { liveDetail: String(rawThread.liveDetail) } : {}),
       gitInfo: rawThread.gitInfo || null,
@@ -1003,6 +1004,8 @@ export class CodexProvider {
           row.live = true;
           row.livePhase = resolved.activity?.phase || "Codex 执行中";
           row.liveDetail = resolved.activity?.text || "";
+        } else if (resolved.activity?.status === "interrupted") {
+          row.lastTurnStatus = "interrupted";
         }
       }));
     }

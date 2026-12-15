@@ -1,4 +1,4 @@
-import { readdir, readFile, stat } from "node:fs/promises";
+import { open, readdir, readFile, stat } from "node:fs/promises";
 import os from "node:os";
 import { basename, join, resolve } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
@@ -415,6 +415,102 @@ async function scanSessionEntries({ env = process.env, homeDir = "" } = {}) {
   }
   entries.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
   return entries;
+}
+
+
+// Desktop Harness and Cantor run separate ACP clients. Only an explicit,
+// unmatched turn/start means the desktop is working. A copied journal or
+// a title update must not revive a crashed task.
+const NATIVE_IDLE_MS = 15 * 60_000;
+const TAIL_BYTES = 128 * 1024;
+const ACTIVITY_MAX_BYTES = 8 * 1024 * 1024;
+
+function readBoundaries(text, previous) {
+  let turn = previous?.turn || null;
+  let updatedAt = previous?.updatedAt || 0;
+  for (const line of text.split("\n")) {
+    if (!line.startsWith("{")) continue;
+    let row;
+    try { row = JSON.parse(line); } catch { continue; }
+    const time = toUnixSec(row.time || row.createdAt);
+    if (row.type === "turn/start") {
+      turn = { number: Number(row.data?.turn || row.seq || 0), startedAt: time };
+      updatedAt = time;
+    } else if (row.type === "turn/end") {
+      turn = null;
+    } else if (turn && Number(row.data?.turn) === turn.number) {
+      updatedAt = Math.max(updatedAt, time);
+    }
+  }
+  return { turn, updatedAt };
+}
+
+async function inspectJournal(entry, previous) {
+  const { size, mtimeMs, ino } = entry.stat;
+  const sameFile = previous?.ino === ino;
+  if (sameFile && previous.size === size && previous.mtimeMs === mtimeMs) return previous;
+  const file = await open(entry.filePath, "r");
+  try {
+    // A flush appends complete, independently compressed frames. A partial
+    // final frame is retried from the previous complete boundary next time.
+    let start = Math.max(0, size - TAIL_BYTES);
+    const append = sameFile && previous.size < size && previous.size >= start;
+    if (append) start = previous.size;
+    while (true) {
+      const buf = Buffer.alloc(size - start);
+      const { bytesRead } = await file.read(buf, 0, buf.length, start);
+      if (bytesRead !== buf.length) return previous;
+      const text = decompressMultiFrameZstd(buf);
+      const joined = append && start === previous.size && buf.indexOf(ZSTD_MAGIC) === 0;
+      if (joined || !start || /"type"\s*:\s*"turn\/(?:start|end)"/.test(text) || buf.length >= ACTIVITY_MAX_BYTES) {
+        if (!text) return previous;
+        const tail = buf.lastIndexOf(ZSTD_MAGIC);
+        const complete = tail >= 0 && (tail === 0 || decompressMultiFrameZstd(buf.subarray(tail)).length > 0);
+        const consumed = complete ? size : start + tail;
+        return { ...readBoundaries(text, joined ? previous : null), ino, size: consumed, mtimeMs };
+      }
+      start = Math.max(0, size - Math.min(ACTIVITY_MAX_BYTES, Math.max(TAIL_BYTES, buf.length * 2)));
+    }
+  } finally { await file.close(); }
+}
+
+export function createHarnessActivity({ env = process.env, homeDir = "", now = Date.now, cacheMs = 750 } = {}) {
+  let files = new Map();
+  let result = new Map();
+  let nextScan = 0;
+  let pending;
+  async function scan() {
+    const time = now();
+    const usable = (ms) => ms >= time - NATIVE_IDLE_MS && ms <= time + 60_000;
+    const next = new Map();
+    const live = new Map();
+    for (const entry of await scanSessionEntries({ env, homeDir })) {
+      if (!usable(entry.stat.mtimeMs)) continue;
+      const previous = files.get(entry.filePath);
+      const log = await inspectJournal(entry, previous).catch(() => previous);
+      if (!log) continue;
+      next.set(entry.filePath, log);
+      if (!log.turn || !usable(log.updatedAt * 1000) || !Number.isSafeInteger(log.turn.number)) continue;
+      const rawId = entry.sessionDirName;
+      if (!/^[\w.-]{1,150}$/.test(rawId)) continue;
+      live.set(rawId, {
+        turnId: `dsh-turn-${log.turn.number}`,
+        startedAt: log.turn.startedAt,
+        updatedAt: log.updatedAt,
+        cursor: `dsh:${log.turn.number}:${log.size}:${Math.floor(log.mtimeMs)}`,
+      });
+    }
+    files = next;
+    result = live;
+    nextScan = now() + cacheMs;
+    return result;
+  }
+  return () => {
+    if (pending) return pending;
+    if (now() < nextScan) return Promise.resolve(result);
+    pending = scan().finally(() => { pending = null; });
+    return pending;
+  };
 }
 
 export async function listDeepSeekNativeSessions({

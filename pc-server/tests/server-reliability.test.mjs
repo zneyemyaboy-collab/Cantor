@@ -56,9 +56,14 @@ test("lifecycle logs persist at shutdown and SSE ping identifies the current boo
   const healthResponse = await fetch(first.base + "/health?lite=1");
   const hello = await healthResponse.json();
   assert.equal(healthResponse.headers.get("cache-control"), "no-store");
-  const publicHealth = await fetch(first.base + "/health?lite=1", { headers: { "X-Forwarded-Proto": "https" } });
+  assert.equal(healthResponse.headers.get("x-cantor-work"), null);
+  const local = await fetch(first.base + "/health?lite=1", { headers: { "X-Cantor-Probe": "host" } });
+  assert.equal(local.headers.get("x-cantor-work"), "idle");
+  await local.json();
+  const publicHealth = await fetch(first.base + "/health?lite=1", { headers: { "X-Forwarded-Proto": "https", "X-Cantor-Probe": "host" } });
   const publicHello = await publicHealth.json();
   assert.equal(publicHello.authRequired, true);
+  assert.equal(publicHealth.headers.get("x-cantor-work"), null);
   assert.equal(publicHello.bootId, hello.bootId);
   assert.equal(publicHello.lineId, hello.lineId);
   assert.ok(!publicHello.label && !publicHello.instanceId);
@@ -75,6 +80,7 @@ test("lifecycle logs persist at shutdown and SSE ping identifies the current boo
   for (const type of ["ready", "ping"]) {
     const event = output.match(new RegExp("event: " + type + "\\ndata: ([^\\n]+)"));
     assert.equal(JSON.parse(event[1]).bootId, hello.bootId);
+    if (type === "ready") assert.equal(JSON.parse(event[1]).heartbeatMs, 10_000);
   }
   await reader.cancel();
   first.child.stdin.write("shutdown\n");

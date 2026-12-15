@@ -6,6 +6,8 @@
 
 ### Added
 
+- Copy your messages and assistant replies on mobile, including line breaks, code and tables. Tap the conversation title or the list’s “…” menu to rename, pin within a group, flag for follow-up, archive or restore a conversation.
+- The mobile home screen separates conversations awaiting a reply from running and completed ones. Queued, failed and interrupted tasks are labeled. Tasks started directly in DeepSeek Harness on your computer now show their status on mobile while you review progress or write a draft.
 - Checking quotas no longer sends a test message to Claude. Use observed rate-limit events and local records instead.
 - Refresh DeepSeek in parallel with other providers. Discard earlier balances on account changes, disabled profiles, and switches to custom endpoints.
 - Show the actual DeepSeek balance timestamp on mobile. Repeated taps reuse the warm process but fetch a fresh balance every time. Earlier profile updates cannot overwrite the result.
@@ -25,6 +27,7 @@
 
 ### Fixed
 
+- The desktop supervisor allows active work more time to recover from stalls and confirms an outage before restarting. After a missed heartbeat, mobile clients check for a new server instance and reconnect to sync conversations.
 - A Team workspace with quota remaining could show an old exhausted state or another account’s usage. Real limits and spending restrictions still appear.
 - Repeated messages could merge, late replies could replace newer data, and follow-ups could interrupt a running task. Duplicate approvals are now rejected.
 - Restored updates after disconnects and fixed attachment mix-ups when switching computers, overlapping downloads and incomplete system shares.

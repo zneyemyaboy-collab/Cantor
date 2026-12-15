@@ -25,16 +25,19 @@
     })();
   </script>
   <link rel="stylesheet" href="./fonts/antigravity-fonts.css?v=20261212m20" />
-  <link rel="stylesheet" href="./mobile.css?v=20261215m90" />
+  <link rel="stylesheet" href="./mobile.css?v=20261215m91" />
 </head>
 <body>
   <div id="app" class="app">
     <!-- 页面 1：极简任务清单 -->
-    <section id="homeView" class="view is-active" aria-label="任务列表">
+    <section id="homeView" class="view is-active" aria-label="会话列表">
       <header class="top-header">
         <div class="header-left">
           <span id="connDot" class="conn-dot" title="连接状态"></span>
-          <h1 class="header-title">任务</h1>
+          <h1 class="header-title" id="conversationHeading">会话</h1>
+          <button type="button" id="archiveViewBtn" title="已归档" aria-label="已归档" aria-pressed="false">
+            <svg class="menu-icon icon-archive" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v4H3zM5 8v12h14V8m-10 5h6"/></svg><svg class="menu-icon icon-restore" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h13a4 4 0 0 1 4 4v3a4 4 0 0 1-4 4H9M9 2 4 7l5 5"/></svg><span id="archiveViewLabel">已归档</span>
+          </button>
         </div>
         <div class="header-right">
           <button type="button" id="wechatImportBtn" class="icon-btn notify-icon-btn" aria-label="导入微信需求" title="导入微信需求">
@@ -85,10 +88,10 @@
         <button type="button" id="backBtn" class="icon-btn back-btn" aria-label="返回任务列表">
           <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
         </button>
-        <div class="chat-title-wrap">
-          <div id="chatTitle" class="chat-title">任务详情</div>
-          <div id="chatMeta" class="chat-meta"></div>
-        </div>
+        <button type="button" id="activeThreadMenu" class="chat-title-wrap" title="会话操作" aria-haspopup="dialog" aria-label="会话操作">
+          <span class="chat-title-line"><span id="chatTitle" class="chat-title">任务详情</span><svg class="menu-icon icon-arrow" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></span>
+          <span id="chatMeta" class="chat-meta"></span>
+        </button>
         <div class="chat-header-right">
           <div id="chatStateBadge" class="chat-state-badge" hidden></div>
           <button type="button" id="chatNotifyBtn" class="chat-notify-btn notify-icon-btn" aria-label="手机通知设置" title="手机通知">
@@ -152,6 +155,32 @@
         </div>
       </footer>
     </section>
+
+    <dialog id="threadDialog" class="thread-dialog" aria-labelledby="threadMenuHeading">
+      <div class="sheet-panel sheet-scrollable">
+        <div class="sheet-handle"></div>
+        <div class="sheet-head">
+          <h2 id="threadMenuHeading">会话操作</h2>
+          <button type="button" class="text-btn" id="closeThreadMenu">关闭</button>
+        </div>
+        <div id="threadChoices">
+          <button type="button" id="renameThread"><svg class="menu-icon icon-edit" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m15 5 4 4m-16 12 5-1L20.5 7.5a2.83 2.83 0 0 0-4-4L4 16l-1 5Z"/></svg><span>重命名</span></button>
+          <button type="button" id="toggleThreadPin"><svg class="menu-icon icon-pin" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h6m-5 0v6l-4 5h12l-4-5V3m-2 11v7"/></svg><span id="pinLabel">置顶会话</span></button>
+          <button type="button" id="toggleThreadFollow"><svg class="menu-icon icon-flag" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 21V4c4-3 10 3 14 0v11c-4 3-10-3-14 0"/></svg><span id="followLabel">标为待跟进</span></button>
+          <button type="button" id="toggleThreadArchive"><svg class="menu-icon icon-archive" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v4H3zM5 8v12h14V8m-10 5h6"/></svg><svg class="menu-icon icon-restore" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h13a4 4 0 0 1 4 4v3a4 4 0 0 1-4 4H9M9 2 4 7l5 5"/></svg><span id="archiveLabel">归档会话</span></button>
+          <p class="sheet-desc" id="archiveHint" hidden>请等任务结束并处理待回复和排队消息后再归档。</p>
+        </div>
+        <form id="renameForm" novalidate hidden>
+          <input type="text" id="renameInput" class="sheet-input" aria-label="会话名称" aria-describedby="renameError" placeholder="输入会话名称" autocomplete="off" enterkeyhint="done" />
+          <button type="submit" class="primary-full-btn" id="saveRename">保存</button>
+        </form>
+        <div id="confirmThreadPanel" hidden>
+          <p class="sheet-desc" id="confirmThreadText"></p>
+          <button type="button" class="primary-full-btn" id="confirmThreadChange">确认归档</button>
+        </div>
+        <p id="renameError" role="alert" hidden></p>
+      </div>
+    </dialog>
 
     <!-- 极简新建任务弹层 -->
     <div id="newSheetBackdrop" class="sheet-backdrop" hidden>
@@ -566,8 +595,8 @@
       <button type="button" id="noticeBannerCloseBtn" class="notice-banner-close" aria-label="关闭通知">×</button>
     </div>
 
-    <div id="toast" class="toast" hidden></div>
+    <div id="toast" class="toast" role="status" hidden></div>
   </div>
-  <script type="module" src="./mobile.js?v=20261215m90"></script>
+  <script type="module" src="./mobile.js?v=20261215m91"></script>
 </body>
 </html>

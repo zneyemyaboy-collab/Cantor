@@ -1,7 +1,7 @@
 export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync, onOffline,
   document, window, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout,
 }) {
-  const heartbeatMs = 35_000;
+  let heartbeatMs = 35_000;
   const graceMs = 12_000;
   let source = null;
   let lastActivity = 0;
@@ -11,6 +11,7 @@ export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync
   let retryDelay = 1_000;
   let retryTimer;
   let watchdog;
+  let silenceProbe;
   let graceTimer;
   let outageSince;
   let alerted = false;
@@ -32,6 +33,7 @@ export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync
 
   function closeSource() {
     clearTimer(watchdog);
+    clearTimer(silenceProbe);
     const old = source;
     source = null;
     old?.close();
@@ -75,6 +77,23 @@ export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync
   function armWatchdog() {
     clearTimer(watchdog);
     watchdog = setTimer(disconnect, Math.max(0, lastActivity + heartbeatMs - now()));
+    clearTimer(silenceProbe);
+    if (!bootId || !source) return;
+    // One missed ping may be harmless. Only replace a quiet stream early
+    // when a separate lightweight request confirms a different server boot.
+    const current = source;
+    const seen = activityVersion;
+    const epoch = lifecycle;
+    silenceProbe = setTimer(async () => {
+      if (!isVisible() || !connected || source !== current || seen !== activityVersion || epoch !== lifecycle) return;
+      const result = await checkHealth();
+      if (!isVisible() || !connected || source !== current || seen !== activityVersion || epoch !== lifecycle) return;
+      if (result?.bootId && result.bootId !== bootId) {
+        connected = false;
+        onState("reconnecting");
+        open();
+      }
+    }, heartbeatMs === 25_000 ? 13_000 : 18_000);
   }
 
   function activity(id) {
@@ -116,7 +135,13 @@ export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync
         if (!lifecycle) {
           let id = "";
           if (name === "ready" || name === "ping") {
-            try { id = JSON.parse(event.data || "{}").bootId; } catch {}
+            try {
+              const packet = JSON.parse(event.data || "{}");
+              id = packet.bootId;
+              // Give two full ping intervals plus five seconds of jitter.
+              // Older servers still send every 15s and omit the interval.
+              if (name === "ready") heartbeatMs = packet.heartbeatMs === 10_000 ? 25_000 : 35_000;
+            } catch {}
           }
           activity(id);
         }

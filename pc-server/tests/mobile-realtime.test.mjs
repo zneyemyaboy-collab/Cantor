@@ -350,3 +350,58 @@ test("recoverWeChatCaptureResult forwards live activeProgress snapshots during l
   assert.equal(seen[0].filePct, 42);
   assert.equal(seen[0].stage, "downloading");
 });
+
+test("10 s heartbeats allow a 25 s watchdog and an older boot restores 35 s", async () => {
+  const t = createHarness();
+  const first = t.created[0];
+  first.emit("ready", { bootId: "A", heartbeatMs: 10_000 });
+  await t.advance(10_000);
+  first.emit("ping", { bootId: "A" });
+  assert.equal(t.probes, 0);
+  await t.advance(24_999);
+  assert.equal(first.closed, false);
+  await t.advance(1);
+  assert.equal(first.closed, true);
+  await t.advance(1_000);
+  t.created[1].emit("ready", { bootId: "B" });
+  await t.advance(34_999);
+  assert.equal(t.created[1].closed, false);
+  await t.advance(1);
+  assert.equal(t.created[1].closed, true);
+});
+
+test("a missed ping checks for a changed boot without dropping a healthy or slow stream", async () => {
+  for (const [interval, delay] of [[undefined, 18_000], [10_000, 13_000]]) {
+    const t = createHarness();
+    const first = t.created[0];
+    first.emit("ready", { bootId: "A", heartbeatMs: interval });
+    t.setHealth({ bootId: "A" });
+    await t.advance(delay);
+    assert.equal(t.probes, 1);
+    assert.equal(first.closed, false);
+    first.emit("ping", { bootId: "A" });
+    t.setHealth({ bootId: "B" });
+    await t.advance(delay - 1);
+    assert.equal(first.closed, false);
+    await t.advance(1);
+    assert.equal(first.closed, true);
+    t.created[1].emit("ready", { bootId: "B" });
+    assert.equal(t.syncs.length, 1);
+    assert.equal(t.notices.length, 0);
+  }
+});
+
+test("late missed-ping probes cannot override a live event or a newer connection", async () => {
+  const t = createHarness();
+  const first = t.created[0];
+  first.emit("ready", { bootId: "A" });
+  let finish;
+  t.setHealth(new Promise((resolve) => { finish = resolve; }));
+  await t.advance(18_000);
+  first.emit("provider_event", {});
+  finish({ bootId: "B" });
+  await t.flush();
+  assert.equal(first.closed, false);
+  assert.equal(t.created.length, 1);
+  assert.equal(t.states.at(-1), "online");
+});

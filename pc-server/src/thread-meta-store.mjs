@@ -1,5 +1,5 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, resolve } from "node:path";
 import { defaultDataDir } from "./instance-identity.mjs";
 import { normalizeWorkspacePath } from "./platform.mjs";
 import { displayThreadTitle } from "./thread-display.mjs";
@@ -100,6 +100,33 @@ export function createThreadMetaStore({
   let persistScheduled = null;
   let profileWriteChain = Promise.resolve();
 
+  // Optional host-local bindings for relocated projects. Keep these separate
+  // from the mutable title/preferences file, which a running host owns.
+  const workspaces = new Map();
+  const loadWorkspaces = async (threads) => {
+    const path = resolve(dirname(filePath), "thread-workspaces.json");
+    const config = await readFile(path, "utf8").then(JSON.parse).catch(() => null);
+    if (config?.version !== 1 || !config.threads) return;
+    for (const [id, move] of Object.entries(config.threads)) {
+      if (!Object.hasOwn(threads, id) || !id.startsWith("codex:")) continue;
+      if (typeof move?.from !== "string" || typeof move?.to !== "string") continue;
+      const from = normalizeProjectCwd(move.from);
+      const to = normalizeProjectCwd(move.to);
+      if (!from || from !== threads[id].cwd || !isAbsolute(to) || /^[\\/]{2}/.test(to)) continue;
+      if (await stat(to).then((entry) => entry.isDirectory()).catch(() => false)) {
+        workspaces.set(id, { from, to });
+      }
+    }
+  };
+  const workspaceFor = (id) => {
+    const binding = workspaces.get(id);
+    return binding && binding.from === state.threads[id]?.cwd ? binding.to : "";
+  };
+  const effectiveMeta = (id) => {
+    const cwd = workspaceFor(id);
+    return cwd ? { ...state.threads[id], cwd } : state.threads[id];
+  };
+
   const readProfilesFile = async () => {
     try {
       const parsed = JSON.parse(await readFile(profileFilePath, "utf8"));
@@ -164,6 +191,7 @@ export function createThreadMetaStore({
             threads[tid] = nextItem;
           }
         }
+        await loadWorkspaces(threads);
         const fileProfiles = await readProfilesFile();
         const rawSettings = parsed.settings && typeof parsed.settings === "object" ? parsed.settings : {};
         state = {
@@ -205,8 +233,10 @@ export function createThreadMetaStore({
       await ensureLoaded();
       return state;
     },
+    workspaceFor,
     get(compositeId) {
-      return state.threads[compositeId] ? { ...state.threads[compositeId] } : null;
+      const meta = effectiveMeta(compositeId);
+      return meta ? { ...meta } : null;
     },
     async setCustomName(compositeId, name, { source = "user" } = {}) {
       await ensureLoaded();
@@ -514,7 +544,7 @@ export function createThreadMetaStore({
       }
       state.threads[compositeId] = next;
       await persist();
-      return { ...state.threads[compositeId] };
+      return { ...effectiveMeta(compositeId) };
     },
     isAskDismissed(compositeId, keys = []) {
       if (!compositeId) return false;
@@ -578,7 +608,7 @@ export function createThreadMetaStore({
     },
     applyToThread(thread) {
       if (!thread?.id) return thread;
-      const meta = state.threads[thread.id];
+      const meta = effectiveMeta(thread.id);
       if (!meta) return thread;
       const customName = meta.customName || "";
       const eff = resolveEffectiveTitleMeta(meta);

@@ -1,3 +1,5 @@
+import { createSessionState } from "./session-state.js";
+import { bindThreadMenu, groupConversations, copyMobileText, createThreadTitles } from "./mobile-conversation.js";
 import { createMobileBalance, balanceTime, readQuotaSnapshot } from "./mobile-balance.js";
 import { createQuotaMonitor, quotaWarningText, isLegacyQuotaNotice, isOldBalance } from "./quota-alerts.js";
 import { createHistory, createReads, createRefreshTimer, quotaFor, retainQuota, sameDraft, canQueueAfterSteer } from "./mobile-sync.js";
@@ -101,6 +103,23 @@ const DEFAULT_SKIN = {
 const connectionBase = mobileBase();
 const THREADS_CACHE_KEY = "ar-threads-cache-v1" + connectionBase;
 const mobileApi = createMobileTransport({ base: connectionBase });
+const threadTitles = createThreadTitles();
+const desktopSessions = createSessionState({
+  get: (path) => mobileApi.get("/" + path),
+  post: (path, body) => mobileApi.post("/" + path, body),
+  changed: (ids) => {
+    for (const id of ids) invalidateSnapshot(id);
+    let updated = false;
+    for (const row of state.threads) {
+      if (!ids.has(row.id) || !desktopSessions.syncRow(row)) continue;
+      if (!row.live && !isThreadSendProtected(row.id)) clearLiveTrackingForThread(row.id);
+      updated = true;
+    }
+    if (updated && !state.activeThreadId) renderThreadList();
+    scheduleRefreshThreads(60);
+    if (ids.has(state.activeThreadId)) scheduleActiveThreadReload(60, { force: true });
+  },
+});
 const mobileBalance = createMobileBalance({ get: apiGet, post: apiPost });
 let balanceQuery = null;
 let quotaInstance = "";
@@ -186,6 +205,10 @@ const WEBHOOK_PRESETS_UI = [
 const state = {
   filter: "all",
   threads: [],
+  showArchived: false,
+  archivedThreads: [],
+  archiveLoading: false,
+  archiveError: "",
   profiles: [],
   quotas: [],
   quotasUpdatedAt: 0,
@@ -4857,77 +4880,251 @@ function setConnDot(status) {
   dot.classList.toggle("is-error", status === "error");
 }
 
-/* 渲染页面 1：极简任务列表 */
+function persistThreadList() {
+  try {
+    localStorage.setItem(THREADS_CACHE_KEY, JSON.stringify([...state.threads].sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned)).slice(0, 60)));
+  } catch {}
+}
+
+function applyThreadTitle(threadId, name) {
+  if (!threadTitles.record(threadId, name)) return;
+  const summary = state.threads.find((t) => t.id === threadId) || state.archivedThreads.find((t) => t.id === threadId);
+  const cached = state.threadCache.get(threadId)?.data;
+  const update = (thread) => thread?.id === threadId && threadTitles.apply(thread, 0);
+  update(cached?.thread || cached);
+  if (update(summary)) {
+    persistThreadList();
+    renderThreadList();
+  }
+  if (update(state.activeThread)) renderChatHeader();
+  // Keep the original age of the snapshot. A title change does not refresh turns.
+  try {
+    const snapshots = readPersistedThreadSnapMap();
+    if (update(snapshots[threadId]?.data?.thread)) {
+      sessionStorage.setItem(THREAD_SNAP_STORAGE_KEY, JSON.stringify(snapshots));
+    }
+  } catch {}
+}
+
+async function saveThreadTitle(threadId, name) {
+  const since = threadTitles.version();
+  const reply = await apiPost("/api/thread/name", { threadId, name, source: "user" });
+  if (!reply?.ok || reply.skipped || reply.threadId !== threadId || !reply.name?.trim()) {
+    throw new Error("没有收到改名确认，请重试");
+  }
+  // The push normally precedes the HTTP response. Never roll back a newer edit.
+  if (!threadTitles.changed(threadId, since)) applyThreadTitle(threadId, reply.name);
+  else scheduleRefreshThreads(120);
+}
+
+function findConversation(id) {
+  return (state.activeThread?.id === id && state.activeThread)
+    || state.threads.find((t) => t.id === id)
+    || state.archivedThreads.find((t) => t.id === id);
+}
+
+function canArchive(t) {
+  return Boolean(t?.id && !isThreadRunning(t) && !threadPendingCount(t) && !Number(t.queuedCount) &&
+    !chatSends.has(t.id) && !state.pendingUserMessages.get(t.id)?.length &&
+    (state.activeThreadId !== t.id || (!state.loadingThreadId && !state.queuedTurns.length)));
+}
+
+let listRevision = 0;
+let archiveRequest = 0;
+const flagVersions = new Map();
+const threadFlagKeys = ["pinned", "archived", "followUp", "followUpNote"];
+
+function copyThreadFlags(to, from) {
+  if (!from || to?.id !== from.id) return;
+  for (const key of threadFlagKeys) if (from[key] !== undefined) to[key] = from[key];
+}
+
+function applyThreadFlags(id, prefs) {
+  if (!id || !prefs) return;
+  const patch = {};
+  for (const key of ["pinned", "archived", "followUp"]) {
+    if (typeof prefs[key] === "boolean") patch[key] = prefs[key];
+  }
+  if (typeof prefs.followUpNote === "string") patch.followUpNote = prefs.followUpNote;
+  if (!Object.keys(patch).length) return;
+
+  const row = state.threads.find((t) => t.id === id) || state.archivedThreads.find((t) => t.id === id);
+  const cached = state.threadCache.get(id)?.data;
+  const targets = [row, state.activeThread, cached?.thread || cached].filter((t) => t?.id === id);
+  if (!targets.some((t) => Object.keys(patch).some((key) => t[key] !== patch[key]))) return;
+  flagVersions.set(id, ++listRevision);
+  for (const target of targets) Object.assign(target, patch);
+  if (patch.archived !== undefined) {
+    state.threads = state.threads.filter((t) => t.id !== id);
+    state.archivedThreads = state.archivedThreads.filter((t) => t.id !== id);
+    if (row) (patch.archived ? state.archivedThreads : state.threads).push(row);
+  }
+  persistThreadList();
+  try {
+    const snapshots = readPersistedThreadSnapMap();
+    const snap = snapshots[id]?.data?.thread;
+    if (snap?.id === id) {
+      Object.assign(snap, patch);
+      sessionStorage.setItem(THREAD_SNAP_STORAGE_KEY, JSON.stringify(snapshots));
+    }
+  } catch {}
+  if (state.activeThread?.id === id) renderChatHeader();
+  renderThreadList();
+}
+
+async function changeConversation(threadId, action, enabled) {
+  if (action === "name") {
+    await saveThreadTitle(threadId, enabled);
+    return "会话已重命名";
+  }
+  const before = flagVersions.get(threadId);
+  let result, message;
+  if (action === "pin") {
+    result = await apiPost("/api/thread/pin", { threadId, pinned: enabled });
+    message = enabled ? "已置顶到当前分组" : "已取消置顶";
+  } else if (action === "follow") {
+    result = await apiPost("/api/thread/followup", { threadId, followUp: enabled, autoSummarize: false });
+    message = enabled ? "已标为待跟进" : "已取消跟进";
+  } else if (action === "archive") {
+    if (enabled) {
+      const active = await apiGet("/api/thread/activity?id=" + encodeURIComponent(threadId));
+      if (active?.live !== false || active.pendingCount || active.queuedCount || active.queuedTurns?.length ||
+          !canArchive(findConversation(threadId))) {
+        throw new Error("会话状态已变化，请确认任务已结束且没有待处理消息");
+      }
+    }
+    result = await apiPost(enabled ? "/api/thread/archive" : "/api/thread/unarchive",
+      { threadId, archived: enabled, onlyIfIdle: true });
+    message = enabled ? "已归档，可从「已归档」恢复" : "已恢复到会话列表";
+  }
+  const key = { pin: "pinned", follow: "followUp", archive: "archived" }[action];
+  if (!result?.ok || result.threadId !== threadId || result[key] !== enabled) {
+    throw new Error("没有收到操作确认，请刷新后核对");
+  }
+  const current = findConversation(threadId);
+  if (before === flagVersions.get(threadId) || current?.[key] === enabled) applyThreadFlags(threadId, result);
+  else if (state.showArchived) void readArchivedThreads();
+  scheduleRefreshThreads(160);
+  return message;
+}
+
+async function readArchivedThreads() {
+  const request = ++archiveRequest;
+  const version = listRevision;
+  const titleVersion = threadTitles.version();
+  state.archiveError = "";
+  state.archiveLoading = true;
+  renderThreadList();
+  try {
+    const data = await apiGet("/api/threads?archived=1&limit=300");
+    if (archiveRequest !== request || !state.showArchived) return;
+    if (version !== listRevision) return void readArchivedThreads();
+    state.archivedThreads = (data.threads || []).filter((t) => t.archived && ALLOWED_PROVIDERS.has(t.provider));
+    for (const t of state.archivedThreads) {
+      threadTitles.apply(t, titleVersion);
+      desktopSessions.apply(t);
+    }
+  } catch {
+    if (archiveRequest === request) state.archiveError = "无法读取已归档的会话";
+  } finally {
+    if (archiveRequest === request) {
+      state.archiveLoading = false;
+      renderThreadList();
+    }
+  }
+}
+
+function setArchiveView(value) {
+  if (state.showArchived === value) return;
+  state.showArchived = value;
+  $("conversationHeading").textContent = value ? "已归档" : "会话";
+  $("archiveViewBtn").setAttribute("aria-pressed", String(value));
+  $("archiveViewBtn").setAttribute("aria-label", value ? "返回会话" : "已归档");
+  $("archiveViewLabel").textContent = value ? "返回" : "已归档";
+  $("archiveViewBtn").title = value ? "返回会话" : "已归档";
+  $("newTaskFab").hidden = value;
+  $("threadListScroll").scrollTop = 0;
+  if (value) void readArchivedThreads();
+  else {
+    archiveRequest++;
+    renderThreadList();
+    scheduleRefreshThreads(40);
+  }
+}
+
+
+const rowIcons = {
+  more: '<svg class="menu-icon icon-more" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h.1m6.9 0h.1m6.9 0h.1"/></svg>',
+  pin: '<svg class="menu-icon icon-pin" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h6m-5 0v6l-4 5h12l-4-5V3m-2 11v7"/></svg>',
+  flag: '<svg class="menu-icon icon-flag" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 21V4c4-3 10 3 14 0v11c-4 3-10-3-14 0"/></svg>',
+  waiting: '<svg class="menu-icon icon-waiting" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9l-5 4V6a2 2 0 0 1 1-2ZM12 8v2m0 3h.01"/></svg>',
+  running: '<svg class="menu-icon icon-running" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9m5 1 .1.1M20 7l.1.1"/></svg>',
+  queued: '<svg class="menu-icon icon-queued" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7v5l3 2"/></svg>',
+  paused: '<svg class="menu-icon icon-paused" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM10 8v8m4-8v8"/></svg>',
+  done: '<svg class="menu-icon icon-done" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM8 12l3 3 5-6"/></svg>',
+  archive: '<svg class="menu-icon icon-archive" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v4H3zM5 8v12h14V8m-10 5h6"/></svg>',
+};
+
 function renderThreadList() {
   const root = $("threadListRoot");
-  if (!root) return;
-
-  const filtered = state.threads
-    .filter((t) => ALLOWED_PROVIDERS.has(t.provider) && !t.archived)
-    .filter((t) => state.filter === "all" || t.provider === state.filter);
-
-  if (!filtered.length) {
-    root.innerHTML = `<div class="empty-state">暂无相关任务<br />点右下角 <strong>+</strong> 可直接发起新任务</div>`;
+  if (!root || $("homeView")?.hidden) return;
+  const archived = state.showArchived;
+  const source = archived ? state.archivedThreads : state.threads;
+  const filtered = source.filter((t) => ALLOWED_PROVIDERS.has(t.provider) &&
+    (state.filter === "all" || t.provider === state.filter));
+  const groups = groupConversations(filtered, { pending: threadPendingCount, running: isThreadRunning, archived });
+  if (archived && state.archiveError) {
+    root.innerHTML = `<div class="empty-state is-error">${escapeHtml(state.archiveError)}
+      <button class="inline-retry-btn" type="button" data-retry-archive>重新加载</button></div>`;
+    return;
+  }
+  if (!groups.length) {
+    root.innerHTML = archived
+      ? `<div class="empty-state">${state.archiveLoading ? "正在读取已归档会话…" : "还没有已归档的会话"}</div>`
+      : `<div class="empty-state">暂无相关会话<br />点右下角 <strong>+</strong> 可直接发起新任务</div>`;
     return;
   }
 
-  const waiting = [];
-  const running = [];
-  const recent = [];
-
-  for (const t of filtered) {
-    if (threadPendingCount(t) > 0) waiting.push(t);
-    else if (isThreadRunning(t)) running.push(t);
-    else recent.push(t);
-  }
-
-  const sortByTime = (a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0);
-  waiting.sort(sortByTime);
-  running.sort(sortByTime);
-  recent.sort(sortByTime);
-
-  const renderRow = (t, bucket) => {
-    const title = String(t.name || t.title || "未命名任务").trim();
+  const renderRow = (t, group) => {
+    const title = String(t.name || t.title || "未命名会话").trim();
     const dir = shortDirName(t.cwd);
     const rawPhase = state.livePhaseByThread.get(t.id) || "";
     const phase = rawPhase ? formatLivePhaseLabel(rawPhase, t.provider) : "";
-    const pendingCnt = threadPendingCount(t);
-    const dotCls = bucket === "waiting"
-      ? "is-waiting"
-      : (bucket === "running" ? "is-running" : (t.lastTurnStatus === "failed" ? "is-failed" : ""));
-    const subSnippet = pendingCnt > 0
-      ? `等待你确认（${pendingCnt} 项）`
-      : (phase || (t.lastTurnStatus === "failed" && t.lastError ? t.lastError : ""));
+    const pending = threadPendingCount(t);
+    const manual = group.key === "waiting" && !pending;
+    const failed = (t.lastTurnStatus || t.turns?.at(-1)?.status) === "failed";
+    const status = manual ? "待跟进" : group.key === "running" && t.desktopLive ? "桌面运行"
+      : group.key === "paused" ? (failed ? "执行失败" : "已中断") : group.label;
     const rawPreview = String(t.preview || "").trim();
-    const snippet = subSnippet || (rawPreview && rawPreview !== title ? rawPreview : "");
+    const detail = pending > 1 ? `有 ${pending} 项需要你处理`
+      : manual ? t.followUpNote : group.key === "running" ? phase : failed ? t.lastError : "";
+    const snippet = detail || (rawPreview && rawPreview !== title ? rawPreview : "");
     return `
-      <button type="button" class="thread-row" data-open-thread="${escapeHtml(t.id)}">
-        <span class="status-dot ${dotCls}"></span>
-        <div class="thread-body">
-          <div class="thread-top">
-            <span class="thread-title">${escapeHtml(title)}</span>
-            <span class="thread-time">${escapeHtml(formatRelativeTime(t.updatedAt))}</span>
-          </div>
-          <div class="thread-sub">
-            <span class="engine-tag ${pendingCnt > 0 ? "is-wait" : ""}">${brandIconHtml(t.provider, "is-xs")}<span>${escapeHtml(providerName(t.provider))}</span></span>
-            ${dir ? `<span>${escapeHtml(dir)}</span>` : ""}
-          </div>
-          ${snippet ? `<div class="thread-snippet">${escapeHtml(snippet)}</div>` : ""}
-        </div>
-      </button>
-    `;
+      <div class="thread-entry">
+        <button type="button" class="thread-row" data-open-thread="${escapeHtml(t.id)}">
+          <span class="thread-body">
+            <span class="thread-top">
+              ${t.pinned ? `<span class="thread-pin" aria-label="已置顶">${rowIcons.pin}</span>` : ""}
+              <span class="thread-title">${escapeHtml(title)}</span>
+              <span class="thread-time">${escapeHtml(formatRelativeTime(t.updatedAt))}</span>
+            </span>
+            <span class="thread-sub">
+              <span class="engine-tag">${brandIconHtml(t.provider, "is-xs")}<span>${escapeHtml(providerName(t.provider))}</span></span>
+              ${dir ? `<span class="thread-workspace">${escapeHtml(dir)}</span>` : ""}
+              <span class="thread-indicator is-${group.key}">${rowIcons[manual ? "flag" : group.key]}${escapeHtml(status)}</span>
+            </span>
+            ${snippet ? `<span class="thread-snippet">${escapeHtml(snippet)}</span>` : ""}
+          </span>
+        </button>
+        <button type="button" class="thread-more" data-thread-menu="${escapeHtml(t.id)}" title="会话操作" aria-haspopup="dialog" aria-label="会话操作 · ${escapeHtml(title)}">${rowIcons.more}</button>
+      </div>`;
   };
 
-  const groups = [];
-  if (waiting.length) groups.push({ label: `等待确认 · ${waiting.length}`, items: waiting, bucket: "waiting" });
-  if (running.length) groups.push({ label: `进行中 · ${running.length}`, items: running, bucket: "running" });
-  if (recent.length) groups.push({ label: "最近", items: recent, bucket: "recent" });
-
   root.innerHTML = groups.map((g) => `
-    <div class="group-block">
-      <div class="group-label">${escapeHtml(g.label)}</div>
-      <div class="group-card">${g.items.map((t) => renderRow(t, g.bucket)).join("")}</div>
-    </div>
+    <section class="group-block" data-thread-group="${g.key}" aria-label="${g.label}">
+      <h2 class="group-label">${g.label}<span>${g.items.length}</span></h2>
+      <div class="group-card">${g.items.map((t) => renderRow(t, g)).join("")}</div>
+    </section>
   `).join("");
 }
 
@@ -4988,6 +5185,7 @@ function renderChatHeader() {
   const t = state.activeThread;
   if (!t) return;
   $("chatTitle").textContent = String(t.name || t.title || "任务详情").trim();
+  $("activeThreadMenu").setAttribute("aria-label", `会话操作 · ${$("chatTitle").textContent}`);
   const dir = shortDirName(t.cwd);
   const metaText = [providerName(t.provider), dir].filter(Boolean).join(" · ");
   $("chatMeta").innerHTML = `${brandIconHtml(t.provider, "is-xs")}<span>${escapeHtml(metaText)}</span>`;
@@ -4995,18 +5193,21 @@ function renderChatHeader() {
   const badge = $("chatStateBadge");
   const pendingCnt = threadPendingCount(t);
   const running = isThreadRunning(t);
-  if (pendingCnt > 0) {
-    badge.textContent = "待确认";
+  if (t.archived) {
+    badge.textContent = "已归档";
+    badge.hidden = false;
+  } else if (pendingCnt > 0) {
+    badge.textContent = "待回复";
     badge.hidden = false;
   } else if (running) {
-    badge.textContent = "运行中";
+    badge.textContent = t.desktopLive ? "桌面运行" : "运行中";
     badge.hidden = false;
   } else {
     badge.hidden = true;
   }
 
   const stopBtn = $("stopBtn");
-  if (stopBtn) stopBtn.hidden = !running;
+  if (stopBtn) stopBtn.hidden = !running || Boolean(t.desktopLive);
   renderQuotaTrigger();
   renderChatControlChips();
   updateComposerButtons();
@@ -5193,12 +5394,32 @@ function reconcilePendingUserMessages(thread, turns) {
   return kept;
 }
 
+function messageCopyButton(key) {
+  const label = key === "user" ? "复制我的消息" : "复制回复";
+  return `<button type="button" class="message-copy" data-copy-message="${key}" title="${label}" aria-label="${label}">${MD_COPY_ICON_SVG}${MD_CHECK_ICON_SVG}</button>`;
+}
+
+function userBubbleHtml(text) {
+  return text ? `<div class="msg-user"><div class="msg-user-text">${escapeHtml(text)}</div>${messageCopyButton("user")}</div>` : "";
+}
+
+function copyMessage(btn) {
+  const key = btn.dataset.copyMessage;
+  const text = key === "user" ? btn.closest(".msg-user")?.querySelector(".msg-user-text")?.textContent
+    : key === "live" ? $("liveTurnBox")?.__replyText
+    : $("chatStream")?.__replyTexts?.[Number(key)];
+  void copyMobileText(text).then(() => {
+    btn.classList.add("is-copied");
+    clearTimeout(btn._copyResetTimer);
+    btn._copyResetTimer = setTimeout(() => btn.classList.remove("is-copied"), 1500);
+    showToast("已复制", 1200);
+  }).catch(() => showToast("复制失败，请长按文字选择复制"));
+}
+
 function renderOptimisticBubbleHtml(entry) {
   const mediaHtml = renderUserMediaGridHtml(entry.media || []);
   const shownText = String(entry.displayText ?? entry.text ?? "").trim();
-  const bubbleHtml = shownText
-    ? `<div class="msg-user"><div class="msg-user-text">${escapeHtml(shownText)}</div></div>`
-    : "";
+  const bubbleHtml = userBubbleHtml(shownText);
   return `<div class="msg-user-wrap is-optimistic" data-pending-id="${escapeHtml(entry.id)}">${mediaHtml}${bubbleHtml}</div>`;
 }
 
@@ -5312,9 +5533,14 @@ async function readMobileHistory(threadId, path) {
 function fetchThreadCompact(threadId) {
   const existing = state.prefetchInFlight.get(threadId);
   if (existing) return existing;
+  const titleVersion = threadTitles.version();
+  const flagsVersion = flagVersions.get(threadId);
   const p = readMobileHistory(threadId, `/api/thread?id=${encodeURIComponent(threadId)}&compact=1&limit=30&trace=lazy`)
     .then((data) => {
       if ((data?.thread || data)?.id !== threadId) throw new Error("会话编号不匹配，请重新加载");
+      threadTitles.apply(data.thread || data, titleVersion);
+      if (flagVersions.get(threadId) !== flagsVersion) copyThreadFlags(data.thread || data, findConversation(threadId));
+      desktopSessions.apply(data.thread || data, data);
       if (state.prefetchInFlight.get(threadId) === p) setThreadCache(threadId, data);
       return data;
     })
@@ -5535,6 +5761,7 @@ function renderChatStream({ forceDom = false } = {}) {
 
   if (!turns.length && !pendingList.length) {
     stream.__traceGroups = null;
+    stream.__replyTexts = null;
     stream.__openTraces?.clear();
     const runningNow = isThreadRunning(t);
     const hasStreamNow = Boolean(state.streamingText.trim() || state.streamingThought.trim());
@@ -5581,6 +5808,8 @@ function renderChatStream({ forceDom = false } = {}) {
 
   const parts = [];
   const groups = new Map();
+  // Store references only for this render. No second copy of long Markdown in HTML.
+  const replies = [];
   for (let turnIdx = 0; turnIdx < turns.length; turnIdx += 1) {
     const preEntries = beforeTurnPending.get(turnIdx);
     if (preEntries) {
@@ -5649,9 +5878,7 @@ function renderChatStream({ forceDom = false } = {}) {
         if (uText || uMedia.length) {
           const isPlaceholderOnly = uMedia.length > 0 && /^(?:请查看我上传的图片。|请查看我上传的附件。)$/.test(uText.trim());
           const mediaHtml = renderUserMediaGridHtml(uMedia);
-          const bubbleHtml = (!isPlaceholderOnly && uText)
-            ? `<div class="msg-user"><div class="msg-user-text">${escapeHtml(uText)}</div></div>`
-            : "";
+          const bubbleHtml = isPlaceholderOnly ? "" : userBubbleHtml(uText);
           parts.push(`<div class="msg-user-wrap">${mediaHtml}${bubbleHtml}</div>`);
         }
         continue;
@@ -5667,7 +5894,8 @@ function renderChatStream({ forceDom = false } = {}) {
         const renderedMd = renderMarkdown(aText, { isStreaming: false, promotedPaths });
         if (!renderedMd && !mediaItems.length) continue;
         const progress = item.phase === "commentary" && !item.questions?.length && !item.delivery && !mediaItems.length;
-        const html = `<div class="msg-agent${progress ? " progress-update" : ""}">${renderedMd ? `<div class="msg-agent-body">${renderedMd}</div>` : ""}${renderMediaCardsHtml(mediaItems, item.id || turn.id)}</div>`;
+        const copy = renderedMd ? messageCopyButton(replies.push(aText) - 1) : "";
+        const html = `<div class="msg-agent${progress ? " progress-update" : ""}">${renderedMd ? `<div class="msg-agent-body">${renderedMd}</div>` : ""}${renderMediaCardsHtml(mediaItems, item.id || turn.id)}${copy}</div>`;
         if (progress) {
           if (hasVisual) flushTraces();
           pushTrace({ kind: "update", status: "done", html }, i);
@@ -5708,6 +5936,7 @@ function renderChatStream({ forceDom = false } = {}) {
   }
 
   stream.__traceGroups = groups;
+  stream.__replyTexts = replies;
   const nextHtml = parts.join("");
   const nextKey = `${t.id}::${nextHtml}`;
   if (forceDom || state.lastRenderedStreamKey !== nextKey) {
@@ -5738,6 +5967,7 @@ function clearLiveTurnBox() {
   const box = $("liveTurnBox");
   if (!box) return;
   box.hidden = true;
+  box.__replyText = "";
   box.innerHTML = "";
 }
 
@@ -5858,16 +6088,19 @@ function renderLiveTurn() {
     ? renderMarkdown(textTrim, { isStreaming: running, promotedPaths: buildPromotedMediaPathSet(liveMediaItems) })
     : "";
   const liveMediaHtml = liveMediaItems.length ? renderMediaCardsHtml(liveMediaItems) : "";
+  box.__replyText = liveRenderedMd ? textTrim : "";
   if (liveRenderedMd || liveMediaHtml) {
     let mdSlot = textSlot.querySelector(":scope > .msg-agent > .live-md-slot");
     let mediaSlot = textSlot.querySelector(":scope > .msg-agent > .live-media-slot");
     if (!mdSlot || !mediaSlot) {
-      textSlot.innerHTML = `<div class="msg-agent"><div class="live-md-slot"></div><div class="live-media-slot"></div></div>`;
+      textSlot.innerHTML = `<div class="msg-agent"><div class="live-md-slot"></div><div class="live-media-slot"></div>${messageCopyButton("live")}</div>`;
       mdSlot = textSlot.querySelector(":scope > .msg-agent > .live-md-slot");
       mediaSlot = textSlot.querySelector(":scope > .msg-agent > .live-media-slot");
       state.lastLiveMdHtml = "";
       state.lastLiveMediaHtml = "";
     }
+    const liveCopy = textSlot.querySelector(".message-copy");
+    if (liveCopy) liveCopy.hidden = !liveRenderedMd;
     const wrappedMd = liveRenderedMd ? `<div class="msg-agent-body">${liveRenderedMd}</div>` : "";
     if (wrappedMd !== state.lastLiveMdHtml) {
       mdSlot.innerHTML = wrappedMd;
@@ -6138,9 +6371,11 @@ function updateComposerButtons() {
   const sendBtn = $("sendBtn");
   if (!input || !sendBtn) return;
   const running = isThreadRunning(state.activeThread);
-  input.placeholder = running ? "输入实时引导指令…" : "继续补充指令…";
+  const observing = running && state.activeThread?.desktopLive;
+  const archived = Boolean(state.activeThread?.archived);
+  input.placeholder = archived ? "恢复会话后可继续发送" : observing ? "桌面端执行中，可先写草稿…" : running ? "输入实时引导指令…" : "继续补充指令…";
   const hasContent = Boolean(input.value.trim()) || state.chatAttachments.length > 0;
-  sendBtn.disabled = chatSends.has(state.activeThreadId) || !hasContent || !state.activeThread ||
+  sendBtn.disabled = archived || observing || chatSends.has(state.activeThreadId) || !hasContent || !state.activeThread ||
     state.activeThread.id !== state.activeThreadId || Boolean(state.loadingThreadId);
 }
 
@@ -6784,6 +7019,7 @@ function selectView(threadId) {
   const traceStream = $("chatStream");
   if (traceStream) {
     traceStream.__traceGroups = null;
+    traceStream.__replyTexts = null;
     traceStream.__openTraces?.clear();
   }
   chatHistory = createHistory();
@@ -6874,7 +7110,7 @@ async function openThread(threadId, { pushState = true, seedThread = null } = {}
   const persistedSnap = !memCached ? loadPersistedThreadSnapshot(threadId) : null;
   if (persistedSnap) state.threadCache.set(threadId, { data: persistedSnap, cachedAt: Date.now() });
   const cached = memCached || persistedSnap;
-  const summary = state.threads.find((t) => t.id === threadId);
+  const summary = state.threads.find((t) => t.id === threadId) || state.archivedThreads.find((t) => t.id === threadId);
   if (threadId.startsWith("deepseek:") || summary?.provider === "deepseek") {
     const quota = quotaFor(state.quotas, "deepseek", summary?.profileId);
     if (!quota?.credits || isOldBalance(quota)) {
@@ -6892,6 +7128,11 @@ async function openThread(threadId, { pushState = true, seedThread = null } = {}
   }
 
   if (cached) {
+    if (summary) {
+      const recent = cached.thread || cached;
+      copyThreadFlags(recent, summary);
+      if (summary.name) recent.name = summary.name;
+    }
     // 命中内存缓存：0ms 秒开历史对话，随后静默后台同步最新 turn
     state.loadingThreadId = "";
     clearLiveTurnBox();
@@ -7043,13 +7284,21 @@ function refreshThreads({ silent = false } = {}) {
 async function readThreadList(silent) {
   try {
     if (!state.profiles.length) void refreshProfiles();
+    const titleVersion = threadTitles.version();
+    const version = listRevision;
     const thData = await apiGet("/api/threads?limit=80");
+    if (version !== listRevision) {
+      listReadPending = true;
+      return;
+    }
     state.threads = (Array.isArray(thData.threads) ? thData.threads : [])
       .filter((t) => ALLOWED_PROVIDERS.has(t.provider));
+    for (const thread of state.threads) {
+      threadTitles.apply(thread, titleVersion);
+      desktopSessions.apply(thread);
+    }
     if (!listReadPending) syncRunningThreadsFromList(state.threads);
-    try {
-      localStorage.setItem(THREADS_CACHE_KEY, JSON.stringify(state.threads.slice(0, 60)));
-    } catch {}
+    persistThreadList();
     stopMobiusLoaderLoop();
     renderThreadList();
     scheduleTopThreadsPrefetch();
@@ -7065,6 +7314,7 @@ async function readThreadList(silent) {
           state.activeThread.live = false;
         }
         state.activeThread.name = updatedSummary.name || state.activeThread.name;
+        copyThreadFlags(state.activeThread, updatedSummary);
         renderChatHeader();
       }
     }
@@ -7076,7 +7326,7 @@ async function readThreadList(silent) {
 let topPrefetchTimer = null;
 function scheduleTopThreadsPrefetch() {
   if (topPrefetchTimer) clearTimeout(topPrefetchTimer);
-  if (state.activeThreadId || navigator.connection?.saveData) return;
+  if (state.showArchived || state.activeThreadId || navigator.connection?.saveData) return;
   topPrefetchTimer = setTimeout(async () => {
     topPrefetchTimer = null;
     if (state.activeThreadId || document.hidden || navigator.connection?.saveData) return;
@@ -7132,6 +7382,14 @@ async function handleSendPrompt() {
   const tid = thread.id;
   const view = viewVersion;
   const running = isThreadRunning(thread);
+  if (thread.archived) {
+    showToast("请先点标题恢复会话，草稿已保留");
+    return;
+  }
+  if (running && thread.desktopLive) {
+    showToast("此任务由桌面 Harness 启动，请在桌面引导，草稿已保留");
+    return;
+  }
   const expectedTurnId = running ? currentTurnId(thread) : "";
   const opts = {
     model: thread.model || "",
@@ -7147,6 +7405,7 @@ async function handleSendPrompt() {
   try {
     const uploaded = await uploadAndPrepareAttachments(tid, draft.attachments);
     if (view !== viewVersion || state.activeThread?.id !== tid ||
+        state.activeThread.archived || (state.activeThread.desktopLive && isThreadRunning(state.activeThread)) ||
         !sameDraft(draft, input.value, state.chatAttachments) ||
         (expectedTurnId && currentTurnId(state.activeThread) !== expectedTurnId)) {
       showToast("输入或会话已变化，本次未发送，请核对草稿");
@@ -7667,6 +7926,11 @@ function syncRunningThreadsFromList(threads = []) {
     if (!found || found.live) continue;
     const hasPending = Boolean(state.pendingUserMessages.get(tid)?.length);
     if (hasPending || (now - Number(prev.startedAt || 0)) < 3_500) continue;
+    if (tid !== state.activeThreadId && !isThreadSendProtected(tid)) clearLiveTrackingForThread(tid);
+    if (["failed", "interrupted", "cancelled", "canceled"].includes(found.lastTurnStatus)) {
+      untrackRunningThread(tid);
+      continue;
+    }
     triggerPollingTurnCompleted(tid, {
       provider: found.provider || prev.provider,
       title: found.name || prev.title,
@@ -9177,8 +9441,11 @@ let activityPollTick = 0;
 /* 超轻量实时同步心跳：兜底 SSE 丢包/代理缓冲与电脑端直接执行时的进度同步 */
 function startLiveActivityPolling() {
   if (activityPollTimer) return;
+  void desktopSessions.poll();
   activityPollTimer = setInterval(async () => {
-    if (document.visibilityState === "hidden" || activityPollInFlight) return;
+    if (document.visibilityState === "hidden") return;
+    void desktopSessions.poll();
+    if (activityPollInFlight) return;
     activityPollInFlight = true;
     activityPollTick += 1;
     try {
@@ -9191,7 +9458,8 @@ function startLiveActivityPolling() {
         if (shouldPoll) {
           const version = snapshotVersion;
           const cursorQs = state.activityCursor ? `&cursor=${encodeURIComponent(state.activityCursor)}` : "";
-          const act = await apiGet(`/api/thread/activity?id=${encodeURIComponent(targetId)}${cursorQs}`).catch(() => null);
+          const raw = await apiGet(`/api/thread/activity?id=${encodeURIComponent(targetId)}${cursorQs}`).catch(() => null);
+          const act = desktopSessions.activity(targetId, raw, state.activityCursor);
           if (act && version === snapshotVersion && state.activeThreadId === targetId) {
             const prevLive = Boolean(state.activeThread?.live);
             if (act.cursor) state.activityCursor = act.cursor;
@@ -9205,8 +9473,11 @@ function startLiveActivityPolling() {
 
             if (act.live) {
               state.liveFalseStreakByThread.delete(targetId);
-              if (state.activeThread) state.activeThread.live = true;
-              ensureLiveStartedAt(targetId);
+              if (state.activeThread) {
+                state.activeThread.live = true;
+                state.activeThread.desktopLive = Boolean(act.desktopLive);
+              }
+              ensureLiveStartedAt(targetId, act.activity?.startedAt);
               trackRunningThread(targetId, {
                 provider: state.activeThread?.provider,
                 title: state.activeThread?.name,
@@ -9465,6 +9736,7 @@ function bindSseEvents(listen) {
   listen("thread_prefs_updated", (ev) => {
     try {
       const { threadId, prefs } = JSON.parse(ev.data || "{}");
+      applyThreadFlags(threadId, prefs);
       invalidateSnapshot(threadId);
       if (state.activeThread?.id === threadId && prefs) {
         if (prefs.model !== undefined) state.activeThread.model = prefs.model;
@@ -9497,6 +9769,13 @@ function bindSseEvents(listen) {
       const { requestId, requestVersion, threadId } = JSON.parse(ev.data || "{}");
       invalidateSnapshot(threadId);
       state.pendingRequests = state.pendingRequests.filter((r) => r.id !== requestId || (requestVersion && r.requestVersion !== requestVersion));
+      const remaining = state.pendingRequests.filter((r) => r.threadId === threadId);
+      for (const t of [state.activeThread, state.threads.find((row) => row.id === threadId)]) {
+        if (!t || t.id !== threadId) continue;
+        t.pendingCount = remaining.length;
+        t.blockingPendingCount = remaining.filter((r) => r.isBlocking !== false).length;
+      }
+      scheduleRefreshThreads(100);
       renderThreadList();
       renderApprovalDock();
       renderChatHeader();
@@ -9529,16 +9808,24 @@ function bindSseEvents(listen) {
     } catch {}
   });
 
+  listen("thread_list_changed", () => scheduleRefreshThreads(120));
+  listen("threads_archived", (ev) => {
+    try {
+      const { threadIds, archived } = JSON.parse(ev.data || "{}");
+      if (!Array.isArray(threadIds) || typeof archived !== "boolean") return;
+      for (const id of threadIds) {
+        applyThreadFlags(id, { archived });
+        invalidateSnapshot(id);
+      }
+      scheduleRefreshThreads(120);
+      if (state.showArchived) void readArchivedThreads();
+    } catch {}
+  });
+
   listen("thread_renamed", (ev) => {
     try {
       const { threadId, name } = JSON.parse(ev.data || "{}");
-      const target = state.threads.find((t) => t.id === threadId);
-      if (target) target.name = name;
-      if (state.activeThread?.id === threadId) {
-        state.activeThread.name = name;
-        renderChatHeader();
-      }
-      renderThreadList();
+      applyThreadTitle(threadId, name);
     } catch {}
   });
 
@@ -9556,7 +9843,16 @@ function bindSseEvents(listen) {
     const pName = providerName(evt.provider);
     const started = evt.method === "turn/started" || evt.type === "turn_started";
     const completed = evt.method === "turn/completed" || evt.type === "turn_completed";
-    if (started || completed) invalidateSnapshot(tid);
+    if (started || completed) {
+      invalidateSnapshot(tid);
+      const row = state.threads.find((thread) => thread.id === tid);
+      if (row) {
+        row.live = started;
+        row.desktopLive = false;
+        row.lastTurnStatus = started ? "" : (evt.params?.turn?.status || evt.status || evt.turn?.status || "completed");
+      }
+      if (!row && started) scheduleRefreshThreads(100);
+    }
 
     if (evt.type === "codex_notification") {
       const { method, params } = evt;
@@ -9670,6 +9966,7 @@ function bindSseEvents(listen) {
           renderLiveTurn();
           scheduleActiveThreadReload(100, { force: true });
         }
+        renderThreadList();
         triggerClientTurnCompleted(evt, true);
         scheduleRefreshThreads(300);
         void refreshQuotas();
@@ -9772,6 +10069,7 @@ function bindSseEvents(listen) {
         renderLiveTurn();
         scheduleActiveThreadReload(100, { force: true });
       }
+      renderThreadList();
       triggerClientTurnCompleted(evt, false);
       scheduleRefreshThreads(300);
       void refreshQuotas();
@@ -9817,7 +10115,21 @@ function bindEvents() {
     }
   }, { passive: true });
 
+  const menu = bindThreadMenu({ get: $, change: changeConversation, notify: showToast, canArchive });
+  $("activeThreadMenu")?.addEventListener("click", () => menu.open(state.activeThread));
+  $("archiveViewBtn")?.addEventListener("click", () => {
+    if (state.showArchived) {
+      if (history.state?.archived) history.back();
+      else setArchiveView(false);
+    } else {
+      history.pushState({ view: "home", archived: true }, "");
+      setArchiveView(true);
+    }
+  });
   $("threadListRoot")?.addEventListener("click", (e) => {
+    const edit = e.target.closest("[data-thread-menu]");
+    if (edit) return menu.open(findConversation(edit.dataset.threadMenu));
+    if (e.target.closest("[data-retry-archive]")) return void readArchivedThreads();
     const row = e.target.closest("[data-open-thread]");
     if (!row) return;
     void openThread(row.dataset.openThread);
@@ -9842,6 +10154,7 @@ function bindEvents() {
 
   window.addEventListener("popstate", (ev) => {
     const st = ev.state;
+    if (st?.modal !== "threadMenu" && menu.close(true) && (st?.threadId || "") === (state.activeThreadId || "")) return;
     if (st?.view === "chat" && st.threadId) {
       if (st.modal !== "filePreview" && $("filePreviewModal") && !$("filePreviewModal").hidden) {
         closeFilePreviewModal({ syncHistory: false });
@@ -9854,6 +10167,8 @@ function bindEvents() {
       }
       void openThread(st.threadId, { pushState: false });
     } else {
+      setArchiveView(Boolean(st?.archived));
+      if (!state.activeThreadId && !$("homeView").hidden) return;
       showHomeView({ pushState: false });
     }
   });
@@ -9887,6 +10202,8 @@ function bindEvents() {
   };
 
   const handleMediaOrCodeClick = (e) => {
+    const messageBtn = e.target.closest("[data-copy-message]");
+    if (messageBtn) return copyMessage(messageBtn);
     const toggleCodeBtn = e.target.closest("[data-toggle-code]");
     if (toggleCodeBtn) {
       const block = toggleCodeBtn.closest(".code-block");
@@ -9911,7 +10228,7 @@ function bindEvents() {
     if (copyBtn) {
       const code = copyBtn.closest(".code-block")?.querySelector("pre code")?.textContent || "";
       if (!code) return;
-      navigator.clipboard?.writeText(code)
+      copyMobileText(code)
         .then(() => {
           flashCopyLabel(copyBtn, "已复制");
           showToast("代码已复制");
@@ -9957,7 +10274,7 @@ function bindEvents() {
       ));
       const tsv = rows.join("\n").trim();
       if (!tsv) return;
-      navigator.clipboard?.writeText(tsv)
+      copyMobileText(tsv)
         .then(() => {
           flashCopyLabel(copyTableBtn, "已复制");
           showToast("表格已复制");
@@ -10060,7 +10377,7 @@ function bindEvents() {
   $("filePreviewCopyBtn")?.addEventListener("click", () => {
     const content = state.filePreview?.htmlFullContent || state.filePreview?.meta?.content || "";
     if (!content) return;
-    navigator.clipboard?.writeText(content)
+    copyMobileText(content)
       .then(() => showToast("文件内容已复制"))
       .catch(() => showToast("复制失败"));
   });
@@ -10842,6 +11159,8 @@ function bindEvents() {
 
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
+      void desktopSessions.poll();
+      if (state.showArchived) void readArchivedThreads();
       if (!state.activeThreadId && $("homeView") && $("chatView")) {
         $("chatView").hidden = true;
         $("homeView").hidden = false;
@@ -10870,6 +11189,12 @@ function bindEvents() {
   });
 
   window.LoomaHandleBackPress = () => {
+    if (menu.close()) return true;
+    if (!state.activeThreadId && state.showArchived) {
+      if (history.state?.archived) history.back();
+      else setArchiveView(false);
+      return true;
+    }
     if (document.fullscreenElement || document.webkitFullscreenElement) {
       exitAnyFullscreen();
       return true;

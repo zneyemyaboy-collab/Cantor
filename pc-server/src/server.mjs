@@ -180,19 +180,26 @@ const MIME_TYPES = {
   ".otf": "font/otf",
 };
 
+function isClosedFileResponse(response, error) {
+  if (["ERR_STREAM_PREMATURE_CLOSE", "ECONNRESET", "ERR_STREAM_DESTROYED"].includes(error?.code)) return true;
+  return error?.code === "ERR_STREAM_UNABLE_TO_PIPE" && (response.destroyed || response.writableEnded);
+}
+
 async function sendFileStream(response, filePath, options) {
+  if (response.destroyed || response.writableEnded) return;
   try {
     await pipeline(createReadStream(filePath, options), response);
   } catch (err) {
-    if (!["ERR_STREAM_PREMATURE_CLOSE", "ECONNRESET", "ERR_STREAM_DESTROYED"].includes(err?.code)) throw err;
+    if (!isClosedFileResponse(response, err)) throw err;
   }
 }
 
 async function sendGzippedFileStream(response, filePath) {
+  if (response.destroyed || response.writableEnded) return;
   try {
     await pipeline(createReadStream(filePath), createGzip({ level: 1 }), response);
   } catch (err) {
-    if (!["ERR_STREAM_PREMATURE_CLOSE", "ECONNRESET", "ERR_STREAM_DESTROYED"].includes(err?.code)) throw err;
+    if (!isClosedFileResponse(response, err)) throw err;
   }
 }
 
@@ -742,9 +749,10 @@ export async function createAgentControlServer({
   const spritePhoneArchive = new SpritePhoneArchive({ dataDir });
   spritePhoneArchive.startCleanupTimer();
 
+  const heartbeatMs = 10_000;
   const heartbeat = setInterval(() => {
     if (sseClients.size) broadcastSse("ping", { bootId });
-  }, 15_000);
+  }, heartbeatMs);
   heartbeat.unref?.();
 
   let actualPort = port;
@@ -1157,6 +1165,10 @@ export async function createAgentControlServer({
       if (pathname === "/health" && request.method === "GET") {
         const lite = url.searchParams.get("lite") === "1";
         if (lite || !isAuthorized) {
+          if (lite && canManageRemote && request.headers["x-cantor-probe"] === "host" &&
+              env.AGENT_CONTROL_DAEMON_CONTROL === "1" && typeof hub.hasOngoingWork === "function") {
+            response.setHeader("X-Cantor-Work", hub.hasOngoingWork() ? "busy" : "idle");
+          }
           response.setHeader("Cache-Control", "no-store");
           sendJson(response, 200, {
             ok: true,
@@ -3748,7 +3760,9 @@ export async function createAgentControlServer({
       if (pathname === "/api/thread/archive" && request.method === "POST") {
         const body = await readJsonBody(request);
         context.threadId = body.threadId || "";
-        const result = await hub.archiveThread(body.threadId, body.archived !== false);
+        const result = await hub.archiveThread(body.threadId, body.archived !== false, {
+          onlyIfIdle: body.onlyIfIdle === true,
+        });
         sendJson(response, 200, result, { requestId });
         return;
       }
@@ -3824,6 +3838,7 @@ export async function createAgentControlServer({
         const remoteSnap = bridge.statusSnapshot();
         const initial = {
           bootId,
+          heartbeatMs,
           instanceId: identity.instanceId,
           label: identity.label,
           pendingRequests: hub.allPendingRequests(),
@@ -3997,6 +4012,14 @@ export async function createAgentControlServer({
         return;
       }
 
+      if (pathname === "/api/threads/desktop-activity" && request.method === "GET") {
+        const provider = hub.providerList?.().find((item) => item.id === "deepseek");
+        const entries = await provider?.desktopActivity?.() || [];
+        const active = Array.from(entries, ([id, item]) => ({ id: "deepseek:default:" + id, ...item }));
+        sendJson(response, 200, { ok: true, instanceId: identity.instanceId, active }, { requestId });
+        return;
+      }
+
       if (pathname === "/api/apps" && request.method === "GET") {
         const rawApps = await listLocalApps(appsDir, { instanceId: identity.instanceId });
         const apps = await Promise.all(rawApps.map(async (app) => {
@@ -4009,7 +4032,9 @@ export async function createAgentControlServer({
           }
           return serializeLocalAppForClient(app, { nativeAppAvailable });
         }));
-        sendJson(response, 200, { apps }, { requestId });
+        const observer = hub.providerList?.().some((p) => p.id === "deepseek" && p.desktopActivity);
+        const desktopActivity = observer ? { instanceId: identity.instanceId } : undefined;
+        sendJson(response, 200, { apps, desktopActivity }, { requestId });
         return;
       }
 
@@ -4482,6 +4507,20 @@ if (isMain) {
     await control.start();
     process.stdout.write(`Agent Control listening at ${control.url} (instance=${control.identity.instanceId})\n`);
 
+    // Capture event-loop stalls without collecting prompts, identifiers or
+    // file paths. A stalled main loop cannot service even a local probe.
+    if (process.env.AGENT_CONTROL_DAEMON_CONTROL === "1") {
+      let previous = performance.now();
+      let lastReport = -60_000;
+      setInterval(() => {
+        const now = performance.now();
+        const late = Math.round(now - previous - 4000);
+        previous = now;
+        if (late < 2000 || now - lastReport < 60_000) return;
+        lastReport = now;
+        logLifecycle("eventLoopDelay", "warn", null, "lateMs=" + late);
+      }, 4000).unref();
+    }
     let shuttingDown = false;
     const shutdown = async (reason) => {
       if (shuttingDown) return;

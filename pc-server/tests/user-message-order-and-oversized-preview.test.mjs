@@ -210,6 +210,9 @@ test("mobile.js renders non-steer pending user messages before their target turn
       extractTopLevelFunction(src, "pendingTurnIndex"),
       extractTopLevelFunction(src, "matchesPendingUserItem"),
       extractTopLevelFunction(src, "reconcilePendingUserMessages"),
+      'const MD_COPY_ICON_SVG = "", MD_CHECK_ICON_SVG = "";',
+      extractTopLevelFunction(src, "messageCopyButton"),
+      extractTopLevelFunction(src, "userBubbleHtml"),
       extractTopLevelFunction(src, "renderOptimisticBubbleHtml"),
       extractTopLevelFunction(src, "renderChatStream"),
     ].join("\n\n"),
@@ -242,6 +245,8 @@ test("mobile.js renders non-steer pending user messages before their target turn
   assert.match(renderedParts[0], /is-optimistic/, "pending user message for turn 0 must render BEFORE turn 0 agentMessage");
   assert.match(renderedParts[1], /我会先读完方案和提示词/);
   assert.match(renderedParts[2], /trace-group/);
+  assert.match(renderedParts[1], /data-copy-message="0"/);
+  assert.doesNotMatch(renderedParts[2], /data-copy-message/);
 
   // Once server turn 0 includes the real userMessage with attachments, optimistic bubble reconciles cleanly
   sandbox.state.activeThread.turns[0].items.unshift({
@@ -256,6 +261,7 @@ test("mobile.js renders non-steer pending user messages before their target turn
   sandbox.renderChatStream({ forceDom: true });
   assert.equal(renderedParts.some((h) => h.includes("is-optimistic")), false, "optimistic bubble should reconcile away once persisted");
   assert.match(renderedParts[0], /msg-user-wrap/);
+  assert.doesNotMatch(renderedParts[0], /data-copy-message/, "do not copy hidden attachment prompts");
   assert.match(renderedParts[1], /我会先读完方案和提示词/);
 
   // Case 2: Short prompt (<6 chars) with injected memory/task suffix reconciles instead of lingering below model reply
@@ -277,6 +283,9 @@ test("mobile.js renders non-steer pending user messages before their target turn
   };
   sandbox.renderChatStream({ forceDom: true });
   assert.equal(renderedParts.some((h) => h.includes("is-optimistic")), false, "short prompt with injected suffix must reconcile");
+
+  assert.match(renderedParts[0], /data-copy-message="user"/);
+  assert.match(renderedParts[1], /data-copy-message="0"/);
 
   // Case 3: Steer message renders AFTER the active turn and does NOT falsely match turn 0's original userMessage
   const tid3 = "codex:default:steer-case";

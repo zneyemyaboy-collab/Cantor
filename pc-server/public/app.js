@@ -1,3 +1,4 @@
+import { createSessionState } from "./session-state.js";
 import { t } from "./i18n.js";
 import { apiGet, apiPost, apiRequest, apiUrl, isDemoMode } from "./api-client.js?v=20261203v";
 import { createSharedEventSource } from "./shared-events.js?v=20261207a";
@@ -833,8 +834,26 @@ async function apiPostWithHotFallback(path, body) {
   }
 }
 
+const desktopSessions = createSessionState({
+  get: apiGet,
+  post: apiPost,
+  changed: (ids) => {
+    let updated = false;
+    for (const row of state.threads) {
+      if (ids.has(row.id) && desktopSessions.syncRow(row)) updated = true;
+    }
+    if (updated) renderThreadList();
+    // Do not lose a transition behind an older, coalesced list request.
+    const previous = refreshThreadsPromise;
+    void Promise.resolve(previous).catch(() => {}).then(() => refreshThreads()).catch(() => {});
+    if (ids.has(state.activeThreadId)) scheduleActiveThreadReload(state.activeThreadId, 40);
+  },
+});
+
 async function fetchThreadRead(path) {
-  return apiGetWithHotFallback(path);
+  const data = await apiGetWithHotFallback(path);
+  desktopSessions.apply(data?.thread, data);
+  return data;
 }
 
 function isInternalVoiceThreadClient(thread) {
@@ -4366,7 +4385,7 @@ function renderTopbarAndControls() {
   goalBtn.hidden = false;
   goalBtn.textContent = goalActive ? "关闭 Goal" : "开启 Goal";
 
-  interruptBtn.hidden = !running;
+  interruptBtn.hidden = !running || Boolean(thread.desktopLive);
   renameBtn.hidden = false;
   const pinTicketBtn = $("pinTicketBtn");
   const currentTask = activeThreadTask();
@@ -5870,7 +5889,8 @@ async function openFilePreviewModal(threadId, filePath, lineAnchor = null) {
 function renderComposerControls() {
   const running = isActiveThreadRunning();
   const modeSelect = $("runningSubmitMode");
-  modeSelect.hidden = !running;
+  const observing = running && state.activeThread?.desktopLive;
+  modeSelect.hidden = !running || observing;
   const sub = resolveComposerSubmission({
     hasActiveThread: Boolean(state.activeThreadId),
     isRunning: running,
@@ -5887,8 +5907,8 @@ function renderComposerControls() {
     sendBtn.disabled = true;
     sendBtn.setAttribute("aria-busy", "true");
   } else {
-    sendBtn.textContent = sub.buttonLabel;
-    sendBtn.disabled = !sub.canSubmit;
+    sendBtn.textContent = observing ? "桌面执行中" : sub.buttonLabel;
+    sendBtn.disabled = observing || !sub.canSubmit;
     sendBtn.setAttribute("aria-busy", state.isSubmitting ? "true" : "false");
   }
   const promptInput = $("promptInput");
@@ -6293,6 +6313,7 @@ async function refreshThreads() {
     if ((state.showArchived ? "1" : "0") !== archivedKey) return;
     const prevThreads = state.threads;
     state.threads = (res.threads || []).filter((t) => !isInternalVoiceThreadClient(t));
+    for (const thread of state.threads) desktopSessions.apply(thread);
     if (!state.showArchived) {
       reconcileThreadStatusTrackers(prevThreads, state.threads);
     }
@@ -7046,6 +7067,10 @@ async function copyTextToClipboard(text) {
 
 async function handleSend({ overrideText = null, clearDraft = true, forceGoal = false, includeComposerImages = false } = {}) {
   if (state.isSubmitting) return;
+  if (state.activeThread?.desktopLive && isActiveThreadRunning()) {
+    setComposerStatus("error", "此任务由桌面 Harness 启动，请在桌面引导，草稿已保留", { autoClearMs: 3000 });
+    return;
+  }
   if (state.imageProcessingCount > 0) {
     setComposerStatus("error", "图片正在压缩处理中，请稍候再发送", { autoClearMs: 2500 });
     return;
@@ -17339,6 +17364,12 @@ let activityPollTick = 0;
 
 function startLiveActivityPolling() {
   if (activityPollTimer) return;
+  if (!isDemoMode()) {
+    const observe = () => { if (!document.hidden) void desktopSessions.poll(); };
+    observe();
+    document.addEventListener("visibilitychange", observe);
+    setInterval(observe, 1200);
+  }
   activityPollTimer = setInterval(async () => {
     if (document.visibilityState === "hidden" || activityPollInFlight) return;
     activityPollInFlight = true;
@@ -17349,7 +17380,8 @@ function startLiveActivityPolling() {
         const wasRunning = isActiveThreadRunning();
         if (wasRunning || (state.queuedTurns || []).length > 0 || activityPollTick % 4 === 0) {
           const cursorQs = state.activityCursor ? `&cursor=${encodeURIComponent(state.activityCursor)}` : "";
-          const act = await apiGetWithHotFallback(`api/thread/activity?id=${encodeURIComponent(targetId)}${cursorQs}`).catch(() => null);
+          const raw = await apiGetWithHotFallback(`api/thread/activity?id=${encodeURIComponent(targetId)}${cursorQs}`).catch(() => null);
+          const act = desktopSessions.activity(targetId, raw, state.activityCursor);
           if (state.activeThreadId === targetId && act) {
             const prevLive = Boolean(state.activeThread?.live);
             if (act.cursor) state.activityCursor = act.cursor;
