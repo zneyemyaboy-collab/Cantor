@@ -39,7 +39,8 @@ test("Codex active-writer RPC errors keep queued text and images until idle; gen
     model: "gpt-5.4", effort: "high", permissionMode: "workspace" };
   await assert.rejects(hub.sendTurn(payload), (error) => error.status === 409 && error.code === "thread_busy");
   const queued = await hub.queueTurn(payload);
-  await new Promise((done) => setTimeout(done, 250));
+  // The persisted state and the event arrive separately after the native queue lookup.
+  await waitFor(() => events.some(event => event.eventType === "retry_blocked" && event.entry.id === queued.entry.id));
   const waiting = await waitFor(async () => {
     const list = await hub.listQueuedTurns(threadId);
     return list[0]?.blockedReason ? list : null;
@@ -49,7 +50,6 @@ test("Codex active-writer RPC errors keep queued text and images until idle; gen
   assert.equal(waiting[0].text, payload.text);
   assert.equal(waiting[0].imageCount, 1);
   assert.match(waiting[0].blockedReason, /本地 Codex 客户端/);
-  assert.equal(events.some((event) => event.eventType === "retry_blocked"), true);
   assert.equal(events.some((event) => event.eventType === "failed"), false);
   await rm(errorFile);
   await waitFor(() => events.find((event) => event.eventType === "started" && event.entry.id === queued.entry.id));
