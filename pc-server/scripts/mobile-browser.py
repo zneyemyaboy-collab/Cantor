@@ -758,6 +758,12 @@ def check_gallery(page, prefix, provider, width, errors):
     }""")
     page.locator(f'[data-open-thread="{provider}:b:sample"]').first.click()
     wait('document.querySelector("#chatStream")?.innerText.includes("已输出两组预览")')
+    # The final text can arrive before the thumbnail resources have a layout.
+    wait("""() => {
+      const batch = [...document.querySelectorAll("#chatStream .is-trace-surface.is-grid")];
+      return batch.length === 2 && batch.every(group =>
+        group.getBoundingClientRect().height > 0 && [...group.querySelectorAll("img")].every(img => img.naturalWidth > 0));
+    }""")
     assert page.locator("#chatStream .is-trace-surface.is-grid:visible").count()==2
     assert page.locator("#chatStream .is-trace-surface img").count()==4
     assert "生成了 3 张图片" not in page.inner_text("#chatStream")

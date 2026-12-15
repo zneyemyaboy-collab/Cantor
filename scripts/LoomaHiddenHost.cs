@@ -34,6 +34,11 @@ internal static class LoomaHiddenHost
             string instance = @"Local\LoomaPcDaemon_" + options.Port;
             if (options.Stop)
             {
+                // A descendant can outlive its parent but still belong to the host job.
+                // Never let that job remove its own recovery owner.
+                if (Environment.GetEnvironmentVariable("AGENT_CONTROL_DAEMON_CONTROL") == "1" &&
+                    Environment.GetEnvironmentVariable("PORT") == options.Port.ToString(CultureInfo.InvariantCulture))
+                    return 2;
                 EventWaitHandle signal;
                 if (!EventWaitHandle.TryOpenExisting(instance + "_Stop", out signal)) return 1;
                 using (signal) return signal.Set() ? 0 : 1;

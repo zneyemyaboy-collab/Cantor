@@ -1,13 +1,13 @@
 import { icon, effortChoices, effortTone, speedChoices, preferenceChange, matchesThread, renderIcons, mountEffort, bindSheetNavigation } from "./mobile-dusk.js?v=20261215f5";
-import { createSessionState } from "./session-state.js";
-import { bindThreadMenu, groupConversations, copyMobileText, createThreadTitles } from "./mobile-conversation.js";
-import { createMobileBalance, balanceTime, readQuotaSnapshot } from "./mobile-balance.js?v=20261215d1";
-import { createQuotaMonitor, quotaWarningText, isLegacyQuotaNotice, isOldBalance } from "./quota-alerts.js";
-import { createHistory, createReads, createRefreshTimer, quotaFor, retainQuota, sameDraft, canQueueAfterSteer } from "./mobile-sync.js";
-import { fitsShare, unpackShare } from "./mobile-share.js";
-import { uploadAttachments } from "./mobile-upload.js";
-import { createMobileTransport, mobileBase, createId } from "./mobile-transport.js?v=20261215f7";
-import { bindMobileRealtime, isWeChatCaptureNetworkError, recoverWeChatCaptureResult } from "./mobile-realtime.js?v=20261215d1";
+import { createSessionState } from "./session-state.js?v=58eef9410fb1";
+import { bindThreadMenu, groupConversations, copyMobileText, createThreadTitles } from "./mobile-conversation.js?v=1d0a5e4e156f";
+import { createMobileBalance, balanceTime, readQuotaSnapshot } from "./mobile-balance.js?v=bd4c63e1dc17";
+import { createQuotaMonitor, quotaWarningText, isLegacyQuotaNotice, isOldBalance } from "./quota-alerts.js?v=c0afda8b9801";
+import { createHistory, createReads, createRefreshTimer, quotaFor, retainQuota, sameDraft, canQueueAfterSteer } from "./mobile-sync.js?v=2ad561e16e58";
+import { fitsShare, unpackShare } from "./mobile-share.js?v=b7b41a58b989";
+import { uploadAttachments } from "./mobile-upload.js?v=56f38cefdfdd";
+import { createMobileTransport, mobileBase, createId } from "./mobile-transport.js?v=20261215f8";
+import { bindMobileRealtime, isWeChatCaptureNetworkError, recoverWeChatCaptureResult } from "./mobile-realtime.js?v=20261215f8";
 
 const ALLOWED_PROVIDERS = new Set(["codex", "antigravity", "deepseek"]);
 
@@ -5272,7 +5272,7 @@ async function pasteIntoComposer(scope) {
   const start = input.selectionStart, end = input.selectionEnd;
   input.focus({ preventScroll: true });
   try {
-    const value = await navigator.clipboard.readText();
+    const value = await holdLineFor(navigator.clipboard.readText());
     if (initial !== input.value || currentView !== viewVersion || version !== newTaskVersion || !input.getClientRects().length) return;
     if (!value) return showToast("剪贴板中没有文字");
     input.setRangeText(value, start, end, "end");
@@ -7093,17 +7093,28 @@ async function compressImageToBlob(file) {
   }
 }
 
+// Cover file preparation, gaps between upload chunks, and asynchronous imports.
+let draftOperations = 0;
+async function holdLineFor(operation) {
+  draftOperations++;
+  try {
+    return await operation;
+  } finally {
+    draftOperations--;
+  }
+}
+
 function prewarmChatAttachment(item, threadId) {
   if (!item || !item.file || !threadId || item._preupload) return;
   const controller = typeof AbortController === "function" ? new AbortController() : null;
   item._preuploadAbort = controller;
-  const promise = uploadAttachments(threadId, [item], {
+  const promise = holdLineFor(uploadAttachments(threadId, [item], {
     post: apiPost,
     read: readFileAsDataUrl,
     compress: compressImageIfNeeded,
     compressBlob: compressImageToBlob,
     signal: controller?.signal,
-  }).then((res) => {
+  })).then((res) => {
     if (controller?.signal?.aborted) return null;
     return {
       threadId,
@@ -7263,7 +7274,7 @@ async function uploadAndPrepareAttachments(threadId, items) {
     if (missingIndices.length) {
       const missingItems = missingIndices.map((idx) => items[idx]);
       const totalSize = missingItems.reduce((size, item) => size + item.file.size, 0);
-      const uploaded = await uploadAttachments(resolvedTid, missingItems, {
+      const uploaded = await holdLineFor(uploadAttachments(resolvedTid, missingItems, {
         post: apiPost,
         read: readFileAsDataUrl,
         compress: compressImageIfNeeded,
@@ -7273,7 +7284,7 @@ async function uploadAndPrepareAttachments(threadId, items) {
             showToast(`正在上传附件 ${Math.floor(100 * bytes / totalSize)}%`, 1600);
           }
         },
-      });
+      }));
       let imgCursor = 0;
       missingIndices.forEach((origIdx, localIdx) => {
         const src = items[origIdx];
@@ -10437,10 +10448,35 @@ async function applyWeChatImport({ autoSend = true } = {}) {
   }
 }
 
+// A native line switch replaces this page. Expose only a synchronous yes/no,
+// including drafts on other threads and detached answer cards retained by the UI.
+window.LoomaCanSwitchLine = (manual = false) => {
+  if (manual !== true && state.sseConnected) return false;
+  if (mobileApi.hasOutstanding?.() !== false || draftOperations || dictation || wxCaptureRequestId ||
+      chatSends.size || approvalsInFlight.size || queueActions.size || preferenceSaves.size ||
+      $("submitNewTaskBtn")?.disabled) return false;
+  if (chatDrafts.size || heldDrafts.size || state.lockConflict || wxReviewSnapshot ||
+      state.chatAttachments.length || state.newAttachments.length ||
+      state.wxAttachments.length || state.wxCapturedFiles.length) return false;
+  if ($("promptInput")?.value !== "" || $("newPromptInput")?.value !== "" || $("wxRawTextInput")?.value !== "" ||
+      $("newWsNameInput")?.value || $("notifyWebhookSecretInput")?.value ||
+      $("notifyWebhookUrlInput")?.dataset?.editing ||
+      ($("threadDialog")?.open && !$("renameForm")?.hidden) ||
+      (!$("wechatImportBackdrop")?.hidden && $("wxTargetKeyword")?.value) ||
+      (!$("newSheetBackdrop")?.hidden && $("newCwdInput")?.value)) return false;
+  for (const card of approvalCards.values()) {
+    if (card.querySelector("input:checked")) return false;
+    for (const field of card.querySelectorAll("[data-q-free]")) {
+      if (field.value) return false;
+    }
+  }
+  return true;
+};
+
 let shareImports = Promise.resolve();
 function consumeNativeSharedPayload() {
   const view = viewVersion;
-  shareImports = shareImports.then(() => importShare(view)).catch(() => {
+  shareImports = holdLineFor(shareImports.then(() => importShare(view))).catch(() => {
     showToast("读取系统分享失败，请重试");
   });
   return shareImports;
@@ -10642,26 +10678,30 @@ function startLiveActivityPolling() {
   }, 1200);
 }
 
+function refreshAfterServerRestart() {
+  // Discard in-flight snapshots and the old activity cursor, without opening
+  // a new view or clearing the composer's draft.
+  listRevision++;
+  invalidateSnapshot(state.activeThreadId);
+  state.activityCursor = "";
+  // The new host may now publish speed tiers. Invalidate the old catalog
+  // before the next tap, even when ready arrived on a new EventSource.
+  if (state.pickerMode) closePickerSheet();
+  profileReads.clear({ keepForced: "quota" });
+  state.modelsByProvider.clear();
+  state.modelsFetchedAt.clear();
+  const ctx = controlContext($("newSheetBackdrop").hidden ? "chat" : "new");
+  if (ctx) void ensureModelsLoaded(ctx.provider, { profileId: ctx.profileId }).then(() => {
+    if (contextStillOpen(ctx)) paintChips(controlContext(ctx.scope));
+  });
+}
+
 /* SSE 实时流监听 */
 function bindSseEvents(listen) {
-  let lastBoot = "";
   listen("ready", (ev) => {
     recoverPendingCommands();
     try {
       const data = JSON.parse(ev.data || "{}");
-      if (data.bootId && lastBoot && data.bootId !== lastBoot) {
-        // The replacement host may now publish speed tiers. Do not wait for
-        // a minute-old catalog or apply a stale tap from the previous host.
-        if (state.pickerMode) closePickerSheet();
-        profileReads.clear({ keepForced: "quota" });
-        state.modelsByProvider.clear();
-        state.modelsFetchedAt.clear();
-        const ctx = controlContext($("newSheetBackdrop").hidden ? "chat" : "new");
-        if (ctx) void ensureModelsLoaded(ctx.provider, { profileId: ctx.profileId }).then(() => {
-          if (contextStillOpen(ctx)) paintChips(controlContext(ctx.scope));
-        });
-      }
-      if (data.bootId) lastBoot = data.bootId;
       if (Array.isArray(data.pendingRequests)) {
         if (!state.loadingThreadId) invalidateSnapshot(state.activeThreadId);
         state.pendingRequests = data.pendingRequests;
@@ -12378,7 +12418,8 @@ async function boot() {
       state.sseConnected = status === "online";
       setConnDot(status);
     },
-    onSync: ({ httpOnly = false } = {}) => {
+    onSync: ({ httpOnly = false, restarted = false } = {}) => {
+      if (restarted) refreshAfterServerRestart();
       recoverPendingCommands();
       if (httpOnly) {
         // Activity already polls every 1.2 s. Refresh the full view to pick up
@@ -12401,22 +12442,21 @@ async function boot() {
       });
     },
   });
+  const initialThread = new URLSearchParams(window.location.search).get("thread");
+  if (initialThread) {
+    history.replaceState({ view: "chat", threadId: initialThread }, "", connectionBase + "/m?thread=" + encodeURIComponent(initialThread));
+  } else {
+    history.replaceState({ view: "home" }, "", connectionBase + "/m");
+  }
+  // Give the visible view the first HTTP slot on high-latency links.
+  const visibleView = initialThread ? openThread(initialThread, { pushState: false }) : refreshThreads({ silent: true });
+  if (initialThread) void refreshThreads({ silent: true });
   startLiveActivityPolling();
   recoverPendingCommands();
   void consumeNativeSharedPayload();
   void syncWeChatInboxFromServer();
-
-  const params = new URLSearchParams(window.location.search);
-  const initialThread = params.get("thread");
   void refreshQuotas();
-  if (initialThread) {
-    history.replaceState({ view: "chat", threadId: initialThread }, "", `${connectionBase}/m?thread=${encodeURIComponent(initialThread)}`);
-    void refreshThreads({ silent: true });
-    await openThread(initialThread, { pushState: false });
-  } else {
-    history.replaceState({ view: "home" }, "", connectionBase + "/m");
-    await refreshThreads({ silent: true });
-  }
+  await visibleView;
 }
 
 void boot();

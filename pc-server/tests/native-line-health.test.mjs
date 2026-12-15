@@ -2,33 +2,43 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
+import { stripTypeScriptTypes } from "node:module";
 
 const ets = new URL("../../harmony-app/entry/src/main/ets/", import.meta.url);
 const index = await readFile(new URL("pages/Index.ets", ets), "utf8");
 const health = await readFile(new URL("model/LineHealth.ets", ets), "utf8");
 
-// Execute the ArkTS line coordinator with synthetic lifecycle and HTTP callbacks.
-// Only the method declaration carries ArkTS types.
+const healthCode = stripTypeScriptTypes(health.replace(/^import .+$/gm, "").replace(/^export /gm, ""));
+const coordinator = stripTypeScriptTypes("class Page {" +
+  index.slice(index.indexOf("  private noteNavigationFailure("), index.indexOf("  aboutToAppear(): void")) +
+  "\n}");
+
+// Exercise actual ArkTS method bodies with synthetic lifecycle, timers and HTTP callbacks.
 function harness() {
-  const start = index.indexOf("private async checkActiveLine(");
-  const body = start < 0 ? "" : index.slice(start).match(/\{([\s\S]*?)\n  \}/)?.[1];
-  assert.ok(body);
+  const timers = new Map();
+  let timerId = 0;
   const ctx = {
     probeLine: async () => ({ lineId: "pc", latencyMs: 10 }),
     findHealthyAlternate: async () => null,
+    setTimeout(fn, delay) { timers.set(++timerId, { fn, delay }); return timerId; },
+    clearTimeout(id) { timers.delete(id); },
+    lineKind: () => "test",
   };
-  const check = vm.runInNewContext("(async function check(epoch) {" + body + "})", ctx);
+  const page = vm.runInNewContext(coordinator + "\n; new Page()", ctx);
   const delays = [];
-  const app = {
+  const app = Object.assign(page, {
     activeProfile: { id: "primary" }, lineCheckEpoch: 0, linePageVisible: true, lineFailures: 0,
-    lineRecoveryAttempted: false, lineNavigationFailed: false, isLoading: false,
+    lineNavigationFailed: false, isLoading: false, navigationFailures: 0, navigationEpoch: 0,
+    pageLoaded: false, webAttached: false, webController: { runJavaScript: async () => "0", stop() {} },
+    pageGeneration: 0, loadErrorMessage: "", switchingLine: false,
     lineRecoveryDelayMs: 1000, lineLatencyMs: -1, reloads: 0, profiles: [],
     store: { getLineId: () => "pc", rememberLineId() {}, setActiveProfile() {} },
     reloadCurrent() { this.reloads++; },
+    connectToProfile(profile) { this.activeProfile = profile; this.lineCheckEpoch++; },
     scheduleLineCheck(delay) { delays.push(delay); },
     showTip() {},
-  };
-  return { app, ctx, delays, run: () => check.call(app, app.lineCheckEpoch) };
+  });
+  return { app, ctx, delays, timers, run: () => app.checkActiveLine(app.lineCheckEpoch) };
 }
 
 test("Harmony continues monitoring after a successful network check reloads a failed page", async () => {
@@ -68,18 +78,181 @@ test("Harmony ignores a delayed probe and a delayed failover after the user leav
   assert.equal(app.activeProfile.id, "primary");
 });
 
-test("Harmony automatic failover requires a known machine, prefers LAN and excludes unpaired alternatives", async () => {
-  const src = health.slice(health.indexOf("export async function findHealthyAlternate"));
-  const body = src.slice(src.indexOf("{")+1, src.lastIndexOf("}")).replace(/: ConnectionProfile\b|: LineHealth \| null\b/g, "");
+test("Harmony failover requires a known machine, prefers LAN on ties and excludes unpaired alternatives", async () => {
   const profiles = [{ id: "home" }, { id: "lan", kind: "lan" }, { id: "other" }, { id: "auth" }];
-  const fn = vm.runInNewContext("(async function alternate(profiles, current, lineId) {" + body + "})", {
-    priority: p => p.kind === "lan" ? 0 : 1,
-    probeLine: async p => ({ lineId: p.id === "other" ? "elsewhere" : "pc", profile: { ...p, pairUrl: "" },
-      latencyMs: p.id === "auth" ? 1 : 20, authRequired: p.id === "auth" }),
+  const fn = vm.runInNewContext(healthCode + "\n; findHealthyAlternate");
+  const probe = async p => ({ lineId: p.id === "other" ? "elsewhere" : "pc", profile: { ...p, pairUrl: "" },
+    latencyMs: p.id === "auth" ? 1 : 20, authRequired: p.id === "auth" });
+  assert.equal((await fn([...profiles, {id:"fixed"}], profiles[0], "pc", probe)).profile.id, "lan");
+  assert.equal(await fn(profiles.slice(2), profiles[0], "pc", probe), null);
+  assert.equal(await fn(profiles, profiles[0], "", probe), null);
+});
+
+test("a healthy same-machine line wins before a slow LAN probe or a dead route returns", async () => {
+  const fn = vm.runInNewContext(healthCode + "\n; findHealthyAlternate");
+  const profiles = [{id:"home"}, {id:"lan",kind:"lan"}, {id:"broken"}, {id:"other"}, {id:"fast"}];
+  let release;
+  const probe = async profile => {
+    if (profile.id === "lan") return new Promise(done => { release = done; });
+    if (profile.id === "broken") throw new Error("offline");
+    return { profile, lineId:profile.id === "other" ? "foreign" : "pc", latencyMs:55 };
+  };
+  const winner = await Promise.race([fn(profiles, profiles[0], "pc", probe),
+    new Promise(resolve => setImmediate(() => resolve(null)))]);
+  release({profile:profiles[1],lineId:"pc",latencyMs:2200});
+  assert.equal(winner?.profile.id, "fast");
+  assert.equal(await fn([profiles[2]], profiles[0], "pc", probe), null);
+});
+
+test("overlapping probes share one request without memoizing a completed result", async () => {
+  let requests = 0;
+  const fn = vm.runInNewContext(healthCode + "\n; probeLine", {
+    profileBase: p => p.origin,
+    http: { RequestMethod:{ GET:"GET" }, HttpDataType:{ STRING:"STRING" }, createHttp:() => ({
+      async request() { requests++; return {responseCode:200,result:'{"ok":true,"service":"agent-control"}'}; },
+      destroy() {},
+    }) },
   });
-  assert.equal((await fn(profiles, profiles[0], "pc")).profile.id, "lan");
-  assert.equal(await fn(profiles.slice(2), profiles[0], "pc"), null);
-  assert.equal(await fn(profiles, profiles[0], ""), null);
+  const p = { id:"demo",origin:"https://demo.invalid",pairUrl:"https://demo.invalid/m" };
+  const reads = await Promise.all(Array.from({length:20}, () => fn(p)));
+  assert.ok(reads.every(row => row !== null));
+  assert.equal(requests, 1);
+  await fn(p);
+  assert.equal(requests, 2);
+});
+
+test("saved WebView sessions skip the pairing redirect, retaining first pair and deep links", async () => {
+  let cookie = "";
+  const fn = vm.runInNewContext(healthCode + "\n; navigationUrl", {
+    profileBase: p => p.origin + "/i/demo",
+    webview: { WebCookieManager: { fetchCookieSync: () => cookie } },
+  });
+  const profile = {origin:"https://demo.invalid",pairUrl:"https://demo.invalid/connect/demo/fixture"};
+  assert.equal(fn(profile,false), profile.pairUrl);
+  cookie = "fixture";
+  assert.equal(fn(profile,false), "https://demo.invalid/i/demo/m");
+  assert.equal(fn(profile,true), profile.pairUrl);
+  profile.pairUrl += "?thread=demo";
+  assert.equal(fn(profile,false), profile.pairUrl);
+});
+
+test("navigation deadlines recover a hung page, ignore stale generations and protect a live editor", async () => {
+  for (const status of ["0", "1", "2"]) {
+    const {app, delays, timers, run} = harness();
+    app.webAttached = app.isLoading = true;
+    app.webController.runJavaScript = async () => status;
+    app.watchNavigation();
+    const stale = app.navigationEpoch;
+    app.watchNavigation();
+    assert.equal(timers.size,1);
+    assert.equal(timers.get(app.navigationTimer).delay,12000);
+    await app.checkNavigationDeadline(stale);
+    assert.equal(app.isLoading,true);
+    await app.checkNavigationDeadline(app.navigationEpoch);
+    assert.equal(app.isLoading,false);
+    assert.equal(app.lineNavigationFailed,status==="0");
+    if (status === "0") assert.deepEqual(delays,[1000]);
+    await run();
+    assert.equal(app.reloads, status==="0"?1:0);
+  }
+});
+
+test("automatic and manual alternate checks guard drafts and never select a previously different machine", async () => {
+  for (const manual of [false,true]) {
+    for (const status of ["0","1","2"]) {
+      const {app,ctx,run} = harness();
+      app.profiles=[app.activeProfile,{id:"other"},{id:"backup"}];
+      app.store.getLineId = id => id === "other" ? "foreign" : "pc";
+      app.pageLoaded = app.webAttached = true;
+      app.webController.runJavaScript = async () => status;
+      app.lineFailures=1;
+      ctx.probeLine = async () => null;
+      ctx.findHealthyAlternate = async profiles => {
+        assert.ok(!profiles.some(p=>p.id==="other"));
+        return { profile:profiles.find(p=>p.id==="backup"),latencyMs:12 };
+      };
+      if (manual) await app.chooseAlternate();
+      else await run();
+      assert.equal(app.activeProfile.id,status==="2"?"backup":"primary");
+      assert.equal(app.reloads,0);
+    }
+  }
+});
+
+test("repeated page errors can switch to a working same-machine route even with healthy HTTP", async () => {
+  const {app,ctx,run} = harness();
+  app.profiles = [app.activeProfile,{id:"backup"}];
+  app.navigationFailures = 2;
+  app.lineNavigationFailed = true;
+  ctx.findHealthyAlternate = async () => ({profile:app.profiles[1],latencyMs:44});
+  await run();
+  assert.equal(app.activeProfile.id,"backup");
+  assert.equal(app.reloads,0);
+});
+
+test("unbooted mobile HTML retries, while a working legacy page and user input stay intact", async () => {
+  for (const state of ["missing-script", "legacy", "draft", "modern"]) {
+    const {app,delays} = harness();
+    app.webAttached = app.pageLoaded = true;
+    const window = {};
+    if (state === "legacy") window.LoomaOpenThread = () => {};
+    if (state === "modern") window.LoomaCanSwitchLine = () => true;
+    const document = {querySelectorAll: () => [{value:state==="draft"?"keep":""}]};
+    app.webController.runJavaScript = async script => String(vm.runInNewContext(script, {window,document}));
+    await app.verifyMobileShell(app.pageGeneration - 1);
+    assert.equal(app.pageLoaded,true);
+    await app.verifyMobileShell(app.pageGeneration);
+    assert.equal(app.pageLoaded,state !== "missing-script");
+    assert.equal(app.lineNavigationFailed,state === "missing-script");
+    assert.deepEqual(delays,state === "missing-script" ? [1000] : []);
+  }
+});
+
+test("line manager marks deliberate switches and respects page refusal even for manual actions", async () => {
+  const {app} = harness();
+  app.webAttached = app.pageLoaded = true;
+  const backup = {id:"backup"};
+  app.profiles = [app.activeProfile,backup];
+  const flags = [];
+  let draft = true;
+  const window = {LoomaCanSwitchLine: manual => { flags.push(manual); return manual && !draft; }};
+  app.webController.runJavaScript = async script => String(vm.runInNewContext(script, {window}));
+  assert.equal(await app.pageSwitchState(),"1");
+  await app.selectLine(backup);
+  assert.equal(app.activeProfile.id,"primary");
+  draft=false;
+  await app.selectLine(backup);
+  assert.equal(app.activeProfile.id,"backup");
+  assert.deepEqual(flags,[false,true,true]);
+});
+
+test("repeated taps wait for a single selection and a late result cannot replace a newer page", async () => {
+  const {app,ctx} = harness();
+  const backup = {id:"backup"};
+  app.profiles = [app.activeProfile,backup];
+  let finish, calls = 0;
+  ctx.findHealthyAlternate = () => {
+    calls++;
+    return new Promise(done => {finish=done;});
+  };
+  const requests = Array.from({length:20}, () => app.chooseAlternate());
+  assert.equal(calls,1);
+  app.pageGeneration++;
+  finish({profile:backup,latencyMs:23});
+  await Promise.all(requests);
+  assert.equal(app.activeProfile.id,"primary");
+  assert.equal(app.switchingLine,false);
+});
+
+test("failed foreground checks back off and a healthy route restores regular polling", async () => {
+  const {ctx,delays,run} = harness();
+  ctx.probeLine=async()=>null;
+  for(let i=0;i<6;i++) await run();
+  ctx.probeLine=async()=>({lineId:"pc",latencyMs:20});
+  await run();
+  ctx.probeLine=async()=>null;
+  await run();
+  assert.deepEqual(delays,[1500,3000,6000,12000,15000,15000,15000,1500]);
 });
 
 test("Harmony keeps two PCs on one relay separate across pairing, re-pairing and late page callbacks", async () => {

@@ -3,6 +3,7 @@ export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync
 }) {
   let heartbeatMs = 35_000;
   const graceMs = 12_000;
+  const handshakeMs = 12_000;
   let source = null;
   let lastActivity = 0;
   let bootId = "";
@@ -39,14 +40,21 @@ export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync
     old?.close();
   }
 
-  function startGraceTimer(delay) {
+  function stopGraceTimer() {
     clearTimer(graceTimer);
-    graceTimer = setTimer(async () => {
+    graceTimer = undefined;
+  }
+
+  function ensureGraceTimer() {
+    if (graceTimer != null || !isVisible() || outageSince === undefined) return;
+    const timer = setTimer(async () => {
       const outage = outageSince;
       const epoch = lifecycle;
       if (!isVisible() || outage === undefined) return;
       const result = await checkHealth();
-      if (epoch !== lifecycle || !isVisible() || outageSince !== outage) return;
+      if (graceTimer !== timer || epoch !== lifecycle || !isVisible()) return;
+      graceTimer = undefined;
+      if (outageSince !== outage) return ensureGraceTimer();
       if (!result && !alerted) {
         alerted = true;
         onState("error");
@@ -56,22 +64,26 @@ export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync
       } else if (result) {
         onSync({ httpOnly: true });
       }
-      startGraceTimer(graceMs);
-    }, delay);
+      ensureGraceTimer();
+    }, graceMs);
+    graceTimer = timer;
+  }
+
+  function queueRetry() {
+    // An outage may outlive a backgrounded WebView's timers. Keep exactly
+    // one retry pending while visible, even if the first HTTP probe fails.
+    if (!isVisible() || source || retryTimer != null) return;
+    retryTimer = setTimer(open, retryDelay);
+    retryDelay = Math.min(retryDelay * 2, 15_000);
   }
 
   function disconnect() {
     closeSource();
     connected = false;
     onState(alerted ? "error" : "reconnecting");
-    if (outageSince === undefined) {
-      outageSince = now();
-      startGraceTimer(graceMs);
-    }
-    clearTimer(retryTimer);
-    if (!isVisible()) return;
-    retryTimer = setTimer(open, retryDelay);
-    retryDelay = Math.min(retryDelay * 2, 15_000);
+    if (outageSince === undefined) outageSince = now();
+    ensureGraceTimer();
+    queueRetry();
   }
 
   function armWatchdog() {
@@ -110,13 +122,14 @@ export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync
     retryDelay = 1_000;
     outageSince = undefined;
     alerted = false;
-    clearTimer(graceTimer);
+    stopGraceTimer();
     onState("online");
-    if (recovered || restarted) onSync();
+    if (recovered || restarted) onSync({ restarted });
   }
 
   function open() {
     clearTimer(retryTimer);
+    retryTimer = undefined;
     if (!isVisible()) return;
     closeSource();
     try {
@@ -127,7 +140,9 @@ export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync
     }
     const current = source;
     lastActivity = now();
-    armWatchdog();
+    // The server sends ready immediately. Waiting for two missed pings only
+    // makes sense after the stream has actually delivered an event.
+    watchdog = setTimer(disconnect, handshakeMs);
 
     const listen = (name, handler, lifecycle = false) => {
       current.addEventListener(name, (event) => {
@@ -166,6 +181,7 @@ export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync
 
   async function resume() {
     if (!isVisible() || resuming) return;
+    ensureGraceTimer();
     resuming = true;
     const current = source;
     const epoch = lifecycle;
@@ -178,8 +194,17 @@ export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync
       onSync();
       return;
     }
-    if (!result) {
+    if (current && !connected && now() - lastActivity < handshakeMs) {
+      // A pageshow, online and visibilitychange burst must not keep closing
+      // the same in-progress handshake. Its own deadline bounds this wait.
+      if (result && alerted) recoveredHttp();
+    } else if (!result) {
+      // A short-lived HTTP failure is not a loss of a stream that delivered
+      // an event within one heartbeat. Its silence watchdog remains armed.
+      const pingMs = heartbeatMs === 25_000 ? 10_000 : 15_000;
+      if (current && connected && !networkChanged && now() - lastActivity < pingMs) return;
       if (current || outageSince === undefined) disconnect();
+      else queueRetry();
     } else {
       if (alerted) recoveredHttp();
       const newBoot = Boolean(result.bootId && bootId && result.bootId !== bootId);
@@ -192,13 +217,11 @@ export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync
         onSync();
       }
     }
-    if (outageSince !== undefined) {
-      startGraceTimer(Math.max(0, outageSince + graceMs - now()));
-    }
   }
 
   function invalidateProbe() {
     lifecycle++;
+    if (!isVisible() || healthRequest) stopGraceTimer();
     healthRequest = undefined;
     resuming = false;
   }
@@ -206,7 +229,8 @@ export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync
   document.addEventListener("visibilitychange", () => {
     if (!isVisible()) {
       invalidateProbe();
-      clearTimer(graceTimer);
+      clearTimer(retryTimer);
+      retryTimer = undefined;
     } else void resume();
   });
   window.addEventListener("offline", () => {

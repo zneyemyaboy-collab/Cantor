@@ -5,13 +5,17 @@ function Get-LoomaHostExecutable {
   # Always prefer staging the compiled host under LocalAppData so .NET Framework trust /
   # SmartScreen / dot-prefixed checkout paths (e.g. .gemini) never sandbox or hang Task Scheduler,
   # and so tools\LoomaHiddenHost.exe is never locked during future rebuilds.
-  $buildHash = (Get-FileHash -LiteralPath $build -Algorithm SHA256).Hash.Substring(0, 16)
+  $digest = (Get-FileHash -LiteralPath $build -Algorithm SHA256).Hash
+  $buildHash = $digest.Substring(0, 16)
   $directory = Join-Path $env:LOCALAPPDATA "Looma\bin\$buildHash"
   $localExe = Join-Path $directory 'LoomaHiddenHost.exe'
   try {
     New-Item -ItemType Directory -Path $directory -Force | Out-Null
     if (-not (Test-Path -LiteralPath $localExe -PathType Leaf)) {
       Copy-Item -LiteralPath $build -Destination $localExe -Force
+    }
+    if ((Get-FileHash -LiteralPath $localExe -Algorithm SHA256).Hash -ne $digest) {
+      throw 'Staged supervisor does not match the build.'
     }
     Unblock-File -LiteralPath $localExe -ErrorAction SilentlyContinue
     if (Test-LoomaHostExecutable -Executable $localExe) { return $localExe }

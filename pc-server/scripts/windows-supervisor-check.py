@@ -33,15 +33,31 @@ def wait_for(check, timeout=12):
     raise TimeoutError(check.__name__)
 
 
-def healthy(port):
+def health(port):
     conn = http.client.HTTPConnection(HOST, port, timeout=.45)
     try:
-        conn.request("GET", "/health?lite=1")
+        conn.request("GET", "/health?lite=1", headers={"X-Cantor-Probe": "host"})
         response = conn.getresponse()
         doc = json.loads(response.read())
-        return response.status == 200 and doc.get("ok") and doc.get("service") == "agent-control"
+        if response.status == 200 and doc.get("ok") and doc.get("service") == "agent-control":
+            return {**doc, "reload": response.getheader("X-Cantor-Reload"),
+                    "work": response.getheader("X-Cantor-Work")}
     except (ConnectionError, OSError, ValueError, http.client.HTTPException):
         return False
+    finally:
+        conn.close()
+
+
+def request_reload(port, boot_id):
+    conn = http.client.HTTPConnection(HOST, port, timeout=8)
+    try:
+        conn.request("POST", "/api/update/restart", json.dumps({"bootId": boot_id}),
+                     headers={"Content-Type": "application/json"})
+        response = conn.getresponse()
+        doc = json.loads(response.read())
+        assert response.status == 200, (response.status, doc.get("error", {}).get("code"))
+        assert doc["ok"] and doc["restarting"] and doc["status"]["restartPending"]
+        assert doc["bootId"] == boot_id
     finally:
         conn.close()
 
@@ -55,7 +71,25 @@ def run(lab, blocker):
     win = Path(os.environ["WINDIR"])
     for sub in ["mock", "local", "roaming", "tmp"]:
         (lab / sub).mkdir()
+    # Only the next test server process, never a provider or worker thread,
+    # consumes this one-shot marker. No production source changes are needed.
+    injector = lab / "startup-failure.cjs"
+    armed = lab / "fail-next"
+    failed = lab / "failed-once"
+    injector.write_text("""
+const fs = require("node:fs");
+const path = require("node:path");
+const marker = path.join(__dirname, "fail-next");
+if (require("node:worker_threads").isMainThread &&
+    path.basename(process.argv[1] || "") === "server.mjs" && fs.existsSync(marker) &&
+    Number(fs.readFileSync(marker, "utf8")) !== process.pid) {
+  fs.unlinkSync(marker);
+  fs.writeFileSync(path.join(__dirname, "failed-once"), String(process.pid), {flag: "wx"});
+  process.exit(42);
+}
+""", encoding="utf-8")
     env.update(PATH=os.pathsep.join(map(str, [NODE.parent, win / "System32", win])),
+               NODE_OPTIONS='--require="' + injector.as_posix() + '"',
                USERPROFILE=str(lab), HOME=str(lab), TEMP=str(lab / "tmp"), TMP=str(lab / "tmp"),
                LOCALAPPDATA=str(lab / "local"), APPDATA=str(lab / "roaming"),
                CODEX_BIN=mock, CLAUDE_BIN=mock, AGY_BIN=mock, DEEPSEEK_BIN=mock,
@@ -102,10 +136,13 @@ def run(lab, blocker):
         pid = doc and doc.get("nodePid")
         if not pid or pid in children:
             return None
-        proc = psutil.Process(pid)
-        assert proc.ppid() == supervisor.pid and Path(proc.exe()).samefile(NODE)
-        assert Path(proc.cwd()).samefile(PC) and proc.cmdline()[1:] == ["src/server.mjs"]
-        assert proc.create_time() >= psutil.Process(supervisor.pid).create_time()
+        try:
+            proc = psutil.Process(pid)
+            assert proc.ppid() == supervisor.pid and Path(proc.exe()).samefile(NODE)
+            assert Path(proc.cwd()).samefile(PC) and proc.cmdline()[1:] == ["src/server.mjs"]
+            assert proc.create_time() >= psutil.Process(supervisor.pid).create_time()
+        except psutil.NoSuchProcess:
+            return None
         children.append(pid)
         return proc
 
@@ -114,6 +151,34 @@ def run(lab, blocker):
             subprocess.run([exe, "--stop", "--port", str(port)], check=True, timeout=6, **opts)
             assert supervisor.wait(timeout=10) == 0
 
+    def reload_node(current, fail_once=False):
+        before = wait_for(lambda: health(port))
+        assert before["reload"] == "supervised-node-v1" and before["work"] == "idle"
+        assert owned_state()["nodePid"] == current.pid and current.is_running()
+        assert any(c.status == "LISTEN" and c.laddr == (HOST, port) for c in current.net_connections())
+        if fail_once:
+            armed.write_text(str(current.pid), encoding="ascii")
+        start = CLOCK()
+        request_reload(port, before["bootId"])
+        current.wait(timeout=10)
+        if fail_once:
+            # Do not mistake the transient startup failure for a working replacement.
+            wait_for(lambda: (owned_state() or {}).get("lastExitCode") == 42, timeout=20)
+            assert failed.is_file() and not armed.exists()
+            failed_pid = int(failed.read_text("ascii"))
+            assert failed_pid not in children and not psutil.pid_exists(failed_pid)
+            children.append(failed_pid)
+        new = wait_for(owned_child, timeout=20)
+        after = wait_for(lambda: health(port))
+        state = owned_state()
+        assert state["nodePid"] == new.pid and new.is_running()
+        assert state["lastExitCode"] == (42 if fail_once else 0)
+        assert after["bootId"] != before["bootId"] and after["lineId"] == before["lineId"]
+        assert after["reload"] == "supervised-node-v1"
+        assert any(c.status == "LISTEN" and c.laddr == (HOST, port) for c in new.net_connections())
+        report["failedStartupRecoveryMs" if fail_once else "supervisedReloadMs"] = round(1000 * (CLOCK() - start))
+        return new
+
     try:
         assert wait_for(owned_state)["nodePid"] is None
         assert blocker.getsockname() == (HOST, port)
@@ -121,7 +186,7 @@ def run(lab, blocker):
         blocker.close()
         start = CLOCK()
         first = wait_for(owned_child)
-        wait_for(lambda: healthy(port))
+        wait_for(lambda: health(port))
         report["initialHealthMs"] = round(1000 * (CLOCK() - start))
         host_dir = next(p for p in states if p.is_file()).parents[1]
         assert (host_dir / "data" / "instance.json").is_file()
@@ -133,16 +198,26 @@ def run(lab, blocker):
         report["singleton"] = True
         start = CLOCK()
         first.kill()
-        wait_for(owned_child)
+        replacement = wait_for(owned_child)
         report["replacementMs"] = round(1000 * (CLOCK() - start))
-        wait_for(lambda: healthy(port))
+        wait_for(lambda: health(port))
         report["recoveredHealthMs"] = round(1000 * (CLOCK() - start))
+        reloaded = reload_node(replacement)
+        recovered = reload_node(reloaded, fail_once=True)
+        report["sameHostNewBoot"] = True
+        child_env = {**env, "AGENT_CONTROL_DAEMON_CONTROL": "1", "PORT": str(port)}
+        assert owned_state()["nodePid"] == recovered.pid
+        blocked = subprocess.run([exe, "--stop", "--port", str(port)], timeout=6,
+                                 **{**opts, "env": child_env})
+        assert blocked.returncode == 2
+        assert owned_state()["nodePid"] == recovered.pid and recovered.is_running() and health(port)
+        report["nestedStopBlocked"] = True
         start = CLOCK()
         stop()
         report["stopMs"] = round(1000 * (CLOCK() - start))
         wait_for(lambda: not any(psutil.pid_exists(pid) for pid in children))
         assert get_state()["hostPid"] is None and get_state()["nodePid"] is None
-        assert not healthy(port)
+        assert not health(port)
         report["remainingChildren"] = 0
         report["lastExitCode"] = get_state()["lastExitCode"]
         print(json.dumps(report), flush=True)

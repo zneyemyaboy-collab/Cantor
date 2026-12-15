@@ -707,12 +707,28 @@ export async function createAgentControlServer({
   });
 
   let closeServerResources = null;
+  let activeWrites = 0;
+  let drainingForRestart = false;
+  const hasLocalWork = () => drainingForRestart || activeWrites > 0 || weeklyCompactRunning
+    || hub.hasOngoingWork?.() !== false
+    || terminalService.listSessions().some((session) => session.status === "running")
+    || humanVerify.listPending().length > 0;
+  const supervisedRestart = updateServiceOptions?.onSupervisedRestart || updateServiceOptions?.restartService;
   const effectiveEnv = Number(port) > 0 ? { ...env, PORT: String(port) } : env;
   const updateService = new UpdateService({
     dataDir,
     env: effectiveEnv,
     ...(updateServiceOptions || {}),
     canAutoUpdateIdle: async () => {
+      if (updateService.supervisedRestartAvailable) {
+        if (hasLocalWork()) return false;
+        if (updateServiceOptions?.canAutoUpdateIdle && !(await updateServiceOptions.canAutoUpdateIdle())) return false;
+        const { totals } = await hub.getTelemetry();
+        if (totals?.runningCount !== 0 || totals.queuedCount !== 0) return false;
+        const deepseek = hub.providerList?.().find((item) => item.id === "deepseek");
+        if (deepseek?.desktopActivity && (await deepseek.desktopActivity()).size !== 0) return false;
+        return !hasLocalWork();
+      }
       if (typeof updateServiceOptions?.canAutoUpdateIdle === "function") {
         return updateServiceOptions.canAutoUpdateIdle();
       }
@@ -723,6 +739,16 @@ export async function createAgentControlServer({
     onUnattendedRestart: async () => {
       await closeServerResources?.();
     },
+    onSupervisedRestart: supervisedRestart && (async (context) => {
+      // No await between the last check and closing admission to new work.
+      if (hasLocalWork()) throw new Error("检测到新任务，已取消重启，请在空闲后重试");
+      drainingForRestart = true;
+      try {
+        await supervisedRestart(context);
+      } finally {
+        drainingForRestart = false;
+      }
+    }),
     onStatusChange: (snap) => broadcastSse("update_status", snap),
   });
   await updateService.load();
@@ -1035,6 +1061,7 @@ export async function createAgentControlServer({
   });
 
   const server = http.createServer(async (request, response) => {
+    let countedWrite = false;
     const requestId = randomUUID().slice(0, 8);
     const context = {
       requestId,
@@ -1167,7 +1194,10 @@ export async function createAgentControlServer({
         if (lite || !isAuthorized) {
           if (lite && canManageRemote && request.headers["x-cantor-probe"] === "host" &&
               env.AGENT_CONTROL_DAEMON_CONTROL === "1" && typeof hub.hasOngoingWork === "function") {
-            response.setHeader("X-Cantor-Work", hub.hasOngoingWork() ? "busy" : "idle");
+            if (updateService.supervisedRestartAvailable) {
+              response.setHeader("X-Cantor-Reload", "supervised-node-v1");
+            }
+            response.setHeader("X-Cantor-Work", hasLocalWork() ? "busy" : "idle");
           }
           response.setHeader("Cache-Control", "no-store");
           sendJson(response, 200, {
@@ -1227,6 +1257,17 @@ export async function createAgentControlServer({
           },
         }, { requestId });
         return;
+      }
+
+      if (!["GET", "HEAD", "OPTIONS"].includes(request.method)) {
+        if (drainingForRestart) {
+          sendJson(response, 503, { error: { code: "service_restarting", message: "服务正在重启，请重连后重试" } }, { requestId });
+          return;
+        }
+        if (updateService.supervisedRestartAvailable && !pathname.startsWith("/api/update/")) {
+          countedWrite = true;
+          activeWrites += 1;
+        }
       }
 
       const scopedShareApp = trustedBridge
@@ -4143,8 +4184,12 @@ export async function createAgentControlServer({
 
       if (pathname === "/api/update/restart" && request.method === "POST") {
         const body = await readJsonBody(request);
+        if (body?.bootId && body.bootId !== bootId) {
+          sendJson(response, 409, { error: { code: "boot_changed", message: "服务已重启，请刷新状态后再操作" } }, { requestId });
+          return;
+        }
         const result = await updateService.restartService({ reason: body?.reason || "manual" });
-        sendJson(response, 200, result, { requestId });
+        sendJson(response, 200, { ...result, bootId }, { requestId });
         return;
       }
 
@@ -4294,6 +4339,8 @@ export async function createAgentControlServer({
           message: error?.message || "Agent Control 服务处理失败",
         },
       }, { requestId });
+    } finally {
+      if (countedWrite) activeWrites -= 1;
     }
   });
 
@@ -4506,7 +4553,10 @@ if (isMain) {
   try {
     const tunnelToken = process.env.CLOUDFLARED_TUNNEL_TOKEN;
     delete process.env.CLOUDFLARED_TUNNEL_TOKEN;
-    const control = await createAgentControlServer({ tunnelToken });
+    const control = await createAgentControlServer({
+      tunnelToken,
+      updateServiceOptions: { onSupervisedRestart: () => shutdown("supervised-node-reload") },
+    });
     await control.start();
     process.stdout.write(`Agent Control listening at ${control.url} (instance=${control.identity.instanceId})\n`);
 

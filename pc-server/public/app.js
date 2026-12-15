@@ -732,6 +732,9 @@ const state = {
   fixedTunnelStatus: null,
   fixedTunnelBusy: false,
   updateStatus: null,
+  serviceBootId: "",
+  serviceInstanceId: "",
+  restartRequest: null,
   updateChecking: false,
   updateApplying: false,
   desktopUpdating: false,
@@ -8433,6 +8436,7 @@ function bindEventSourceListeners(es) {
   });
 
   es.addEventListener("ready", (ev) => {
+    if (state.eventSource !== es) return;
     state.sseConnected = true;
     sseReconnectAttempt = 0;
     clearSseReconnectTimer();
@@ -8444,6 +8448,8 @@ function bindEventSourceListeners(es) {
     }
     resyncStateAfterSseReconnect();
     const data = JSON.parse(ev.data || "{}");
+    state.serviceBootId = data.bootId || "";
+    state.serviceInstanceId = data.instanceId || "";
     if (Array.isArray(data.pendingRequests)) {
       state.pendingRequests = data.pendingRequests;
       state.pendingRequestsSynced = true;
@@ -8499,6 +8505,7 @@ function bindEventSourceListeners(es) {
   });
 
   es.addEventListener("update_status", (ev) => {
+    if (state.eventSource !== es) return;
     try {
       const snap = JSON.parse(ev.data || "{}");
       applyUpdateStatusSnapshot(snap);
@@ -9316,6 +9323,21 @@ function bindEventSourceListeners(es) {
 
 const UPDATE_RESTART_FLAG_KEY = "agentControl.restartingForUpdate";
 
+function pendingRestart() {
+  if (state.restartRequest) return state.restartRequest;
+  try {
+    return JSON.parse(sessionStorage.getItem(UPDATE_RESTART_FLAG_KEY) || "null");
+  } catch {
+    clearPendingRestart();
+    return null;
+  }
+}
+
+function clearPendingRestart() {
+  state.restartRequest = null;
+  try { sessionStorage.removeItem(UPDATE_RESTART_FLAG_KEY); } catch {}
+}
+
 function formatUpdateTimestamp(msOrSec) {
   const num = Number(msOrSec);
   if (!Number.isFinite(num) || num <= 0) return "尚未检查";
@@ -9356,6 +9378,7 @@ function renderUpdateIndicators() {
   const hasUpdate = hasRepoUpdate || desktopNeedsUpdate;
   const isBusy = Boolean(
     state.updateChecking
+    || state.restartRequest
     || state.updateApplying
     || state.desktopUpdating
     || snap?.checking
@@ -9505,6 +9528,7 @@ function renderUpdateModal() {
   const label = updateStateLabel(snap);
   const isBusy = Boolean(
     state.updateChecking
+    || state.restartRequest
     || state.updateApplying
     || state.desktopUpdating
     || snap?.checking
@@ -9706,7 +9730,7 @@ function renderUpdateModal() {
 
   if (restartBtn) {
     restartBtn.disabled = isBusy;
-    restartBtn.textContent = snap?.restartPending ? "重启服务中…" : "重启服务";
+    restartBtn.textContent = state.restartRequest || snap?.restartPending ? "重启服务中…" : "重启服务";
   }
   if (checkBtn) {
     checkBtn.disabled = isBusy;
@@ -9725,35 +9749,47 @@ function renderUpdateModal() {
 function applyUpdateStatusSnapshot(snap, { fromReconnectReady = false } = {}) {
   if (!snap || typeof snap !== "object") return;
   const prevHasUpdate = Boolean(state.updateStatus?.hasUpdate);
+  const failed = snap.phase === "error";
+  const pending = (fromReconnectReady || failed) && pendingRestart();
+  if (failed) clearPendingRestart();
   state.updateStatus = snap;
   renderUpdateIndicators();
   if ($("updateModal")?.open) {
     renderUpdateModal();
   }
 
-  if (fromReconnectReady) {
-    try {
-      const rawPending = sessionStorage.getItem(UPDATE_RESTART_FLAG_KEY);
-      if (rawPending) {
-        const parsed = JSON.parse(rawPending);
-        const currentMeta = document.querySelector('meta[name="ac-ui-version"]')?.getAttribute("content") || "";
-        const shaChanged = parsed?.prevSha && snap.localSha && parsed.prevSha !== snap.localSha;
-        const uiChanged = snap.uiVersion && currentMeta && snap.uiVersion !== currentMeta;
-        const manualRestart = Boolean(parsed?.manualRestart);
-        if (!snap.updating && !snap.restartPending && (shaChanged || uiChanged || manualRestart)) {
-          sessionStorage.removeItem(UPDATE_RESTART_FLAG_KEY);
-          if (uiChanged && !($("promptInput")?.value || "").trim() && !state.editingQueueItem && !state.images.length && !state.attachedFiles?.length) {
-            location.reload();
-            return;
-          }
-          showToastBanner(manualRestart ? "后台服务已重启完成" : "RemoDeck 已更新完成", {
-            detail: snap.localShortSha ? `当前版本 ${snap.localShortSha}` : "服务已重新启动",
-          });
-        }
-      }
-    } catch {
-      try { sessionStorage.removeItem(UPDATE_RESTART_FLAG_KEY); } catch {}
+  if (failed) {
+    if (pending?.manualRestart) {
+      showToastBanner("重启服务失败", { detail: snap.phaseMessage || snap.lastError || "重启未完成", error: true });
     }
+    return;
+  }
+  if (fromReconnectReady) {
+    if (!pending || snap.updating || snap.restartPending) return;
+    const currentMeta = document.querySelector('meta[name="ac-ui-version"]')?.getAttribute("content") || "";
+    const uiChanged = snap.uiVersion && currentMeta && snap.uiVersion !== currentMeta;
+    if (pending.manualRestart) {
+      // A reconnect alone (or changed files on disk) does not prove a restart.
+      if ((pending.instanceId && pending.instanceId !== state.serviceInstanceId) ||
+          (!pending.prevBootId && !state.restartRequest)) return clearPendingRestart();
+      // A new boot can race a stale POST's 409. Wait for the HTTP receipt.
+      if (state.restartRequest) {
+        state.restartRequest.readySnapshot = snap;
+        return;
+      }
+      if (!pending.prevBootId || !state.serviceBootId || pending.prevBootId === state.serviceBootId) return;
+    } else {
+      const shaChanged = pending.prevSha && snap.localSha && pending.prevSha !== snap.localSha;
+      if (!shaChanged && !uiChanged) return;
+    }
+    clearPendingRestart();
+    if (uiChanged && !($("promptInput")?.value || "").trim() && !state.editingQueueItem && !state.images.length && !state.attachedFiles?.length) {
+      location.reload();
+      return;
+    }
+    showToastBanner(pending.manualRestart ? "后台服务已重启完成" : "RemoDeck 已更新完成", {
+      detail: snap.localShortSha ? `当前版本 ${snap.localShortSha}` : "服务已重新启动",
+    });
   } else if (!prevHasUpdate && snap.hasUpdate && snap.behindCount > 0) {
     showToastBanner("发现 RemoDeck 新版本", {
       detail: `领先 ${snap.behindCount} 个提交，点击右上角菜单或侧栏底部即可一键更新`,
@@ -9848,34 +9884,43 @@ async function triggerApplyUpdate() {
 }
 
 async function triggerRestartService() {
-  if (state.updateApplying || state.desktopUpdating || state.updateStatus?.restartPending) return;
+  if (state.restartRequest || state.updateApplying || state.desktopUpdating || state.updateStatus?.restartPending) return;
   const anyRunning = Number(state.telemetry?.totals?.runningCount || 0) > 0;
   if (anyRunning && !window.confirm("当前仍有智能体正在运行，立即重启服务会中断活跃流式输出。确定现在重启吗？")) {
     return;
   }
+  const request = { manualRestart: true, prevBootId: state.serviceBootId, instanceId: state.serviceInstanceId };
+  state.restartRequest = request;
+  renderUpdateIndicators();
+  if ($("updateModal")?.open) renderUpdateModal();
   try {
-    sessionStorage.setItem(UPDATE_RESTART_FLAG_KEY, JSON.stringify({
-      manualRestart: true,
-      prevSha: state.updateStatus?.localSha || "",
-      prevUiVersion: document.querySelector('meta[name="ac-ui-version"]')?.getAttribute("content") || "",
-    }));
-  } catch {}
-  try {
-    const res = await apiPost("api/update/restart", { reason: "manual" }, { timeoutMs: 15_000 });
+    const res = await apiPost("api/update/restart", { reason: "manual", bootId: request.prevBootId || undefined }, { timeoutMs: 15_000 });
+    if (state.restartRequest !== request) return;
+    const { readySnapshot, ...receipt } = request;
+    receipt.prevBootId = res?.bootId || receipt.prevBootId;
+    state.restartRequest = null;
+    try { sessionStorage.setItem(UPDATE_RESTART_FLAG_KEY, JSON.stringify(receipt)); } catch {}
+    if (readySnapshot && receipt.prevBootId && state.serviceBootId && receipt.prevBootId !== state.serviceBootId) {
+      applyUpdateStatusSnapshot(readySnapshot, { fromReconnectReady: true });
+      return;
+    }
     if (res?.status) applyUpdateStatusSnapshot(res.status);
+    if (res?.status?.phase === "error") return;
     showToastBanner("正在重启后台服务", {
       detail: res?.message || "页面将在服务恢复后自动重连",
     });
   } catch (error) {
-    try { sessionStorage.removeItem(UPDATE_RESTART_FLAG_KEY); } catch {}
+    if (state.restartRequest !== request) return;
+    clearPendingRestart();
     const errMsg = Number(error?.status) === 404
       ? "当前后台进程尚未加载重启接口，请先在终端执行一次 restart"
       : formatActionError(error, "重启失败");
     if (state.updateStatus) {
-      state.updateStatus = { ...state.updateStatus, phase: "error", phaseMessage: errMsg, lastError: errMsg };
+      state.updateStatus = { ...state.updateStatus, restartPending: false, phase: "error", phaseMessage: errMsg, lastError: errMsg };
     }
     showToastBanner("重启服务失败", { detail: errMsg, error: true });
   } finally {
+    if (state.restartRequest === request) state.restartRequest = null;
     renderUpdateIndicators();
     if ($("updateModal")?.open) renderUpdateModal();
   }

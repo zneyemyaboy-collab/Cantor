@@ -2,7 +2,13 @@
 
 > Plain-language English release notes for end users covering key additions, improvements, and fixes in each version. Keep this file in sync with `RELEASE_NOTES.md` whenever user-visible changes ship; the in-app "Version & Updates" modal loads it automatically for non-Chinese UI locales.
 
-## v0.2.10 (2026-12-12) — HarmonyOS connections, progress and delivery receipts
+## v0.2.10 (2026-12-15) — HarmonyOS connections, progress and delivery receipts
+
+### Connection and recovery
+
+- Mobile loads the visible conversation or list first and reuses downloaded modules. Live updates reconnect after an interruption or a return to the foreground without creating duplicate connections.
+- HarmonyOS can use the first healthy alternate route to the same computer. Drafts, attachments and pending actions keep the current page open.
+- On supervised Windows installations, reloading checks active work and queues again and keeps the supervisor running. The console confirms success only after a new service on the same computer responds.
 
 ### Added
 

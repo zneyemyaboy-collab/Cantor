@@ -39,6 +39,7 @@ const MAX_CHECK_INTERVAL_HOURS = 168;
 const DEFAULT_INITIAL_DELAY_MS = 12_000;
 const DEFAULT_IDLE_RETRY_MS = 60_000;
 const DEFAULT_RESTART_DELAY_MS = 650;
+const SUPERVISED_IDLE_TIMEOUT_MS = 4_000;
 
 export function updateStatePath(dataDir = defaultDataDir()) {
   return resolve(dataDir, "update-state.json");
@@ -492,6 +493,10 @@ function defaultNpmRunner(rootDir, args, { env = process.env, platform = process
   return execFileAsync(prepared.command, prepared.args, prepared.options);
 }
 
+function supervisedByWindowsHost(platform, env) {
+  return normalizePlatform(platform) === "win32" && env?.AGENT_CONTROL_DAEMON_CONTROL === "1";
+}
+
 export function detectManagedService({
   platform = process.platform,
   env = process.env,
@@ -516,6 +521,9 @@ export function detectManagedService({
     };
   }
   if (norm === "win32") {
+    if (supervisedByWindowsHost(norm, env)) {
+      return { managed: true, kind: "looma-host", target: "" };
+    }
     const vbsPath = resolve(dataDir, "bin", "run-hidden.vbs");
     return {
       managed: existsSync(vbsPath),
@@ -978,6 +986,7 @@ export class UpdateService {
   #relaunchDesktopApp;
   #restartService;
   #onUnattendedRestart;
+  #supervised;
   #canAutoUpdateIdle;
   #onStatusChange;
   #initialDelayMs;
@@ -1060,6 +1069,7 @@ export class UpdateService {
   #phase = "idle";
   #phaseMessage = "";
   #restartPending = false;
+  #restartTimer = null;
   #desktopRebuildSuggested = false;
   #checkInFlight = null;
   #checkTimer = null;
@@ -1082,6 +1092,7 @@ export class UpdateService {
     execDesktopBuild = null,
     relaunchDesktopApp = null,
     restartService = null,
+    onSupervisedRestart = null,
     onUnattendedRestart = null,
     canAutoUpdateIdle = null,
     onStatusChange = () => {},
@@ -1108,9 +1119,14 @@ export class UpdateService {
     this.#hasCustomDesktopBuild = typeof execDesktopBuild === "function";
     this.#execDesktopBuild = execDesktopBuild || ((opts) => this.#defaultExecDesktopBuild(opts));
     this.#relaunchDesktopApp = relaunchDesktopApp || ((opts) => this.#defaultRelaunchDesktopApp(opts));
-    this.#restartService = restartService || ((ctx) => this.#defaultRestartService(ctx));
+    // The Windows host owns the entire job. Stopping its task from inside
+    // that job would also kill the very process meant to start it again.
+    this.#supervised = supervisedByWindowsHost(platform, env);
+    this.#restartService = this.#supervised
+      ? onSupervisedRestart || restartService
+      : restartService || ((ctx) => this.#defaultRestartService(ctx));
     this.#onUnattendedRestart = onUnattendedRestart;
-    this.#canAutoUpdateIdle = canAutoUpdateIdle || (() => true);
+    this.#canAutoUpdateIdle = canAutoUpdateIdle || (() => !this.#supervised);
     this.#onStatusChange = onStatusChange;
   }
 
@@ -1521,7 +1537,7 @@ export class UpdateService {
   }
 
   async #tryAutoApplyWhenIdle() {
-    if (this.#closed || !this.#config.autoUpdateEnabled || this.#updating) {
+    if (this.#closed || !this.#config.autoUpdateEnabled || this.#updating || this.#restartPending) {
       this.#autoApplyPending = false;
       return;
     }
@@ -1531,7 +1547,12 @@ export class UpdateService {
     }
     let isIdle = false;
     try {
-      isIdle = Boolean(await this.#canAutoUpdateIdle());
+      if (this.#supervised) {
+        await this.#requireSupervisedIdle();
+        isIdle = true;
+      } else {
+        isIdle = Boolean(await this.#canAutoUpdateIdle());
+      }
     } catch {
       isIdle = false;
     }
@@ -1575,6 +1596,7 @@ export class UpdateService {
   }
 
   async checkForUpdates({ silent = false, triggerAutoApply = true } = {}) {
+    if (this.#restartPending) return this.statusSnapshot();
     if (this.#checkInFlight) return this.#checkInFlight;
 
     let shouldTriggerAutoApply = false;
@@ -1843,10 +1865,55 @@ export class UpdateService {
     }
   }
 
-  async applyDesktopUpdate({ reason = "manual", relaunchIfRunning = true, openAfterBuild } = {}) {
-    if (this.#updating || this.#desktopUpdating) {
-      throw Object.assign(new Error("正在执行更新，请稍候完成"), { status: 409 });
+  get supervisedRestartAvailable() {
+    return this.#supervised && typeof this.#restartService === "function" && !this.#closed;
+  }
+
+  #assertOperationAvailable() {
+    if (this.#closed || this.#updating || this.#desktopUpdating || this.#restartPending || (this.#supervised && this.#checking)) {
+      throw Object.assign(new Error("当前正在更新或重启中，请稍候"), { status: 409, code: "update_in_progress" });
     }
+  }
+
+  async #requireSupervisedIdle() {
+    if (!this.#supervised) return;
+    if (!this.supervisedRestartAvailable) {
+      throw Object.assign(new Error("当前服务未接入守护重启，已取消操作"), { status: 503, code: "restart_unavailable" });
+    }
+    let idle, timer;
+    try {
+      // A stuck provider must not hold the update lock indefinitely.
+      idle = await Promise.race([
+        this.#canAutoUpdateIdle(),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("idle probe timeout")), SUPERVISED_IDLE_TIMEOUT_MS);
+          timer.unref?.();
+        }),
+      ]);
+    } catch {
+      throw Object.assign(new Error("无法确认会话空闲，已取消操作，请稍后重试"), { status: 503, code: "idle_check_failed" });
+    } finally {
+      clearTimeout(timer);
+    }
+    if (idle !== true || this.#closed) {
+      throw Object.assign(new Error("当前仍有任务、待处理请求或排队消息，已取消操作，请在空闲后重试"), {
+        status: 409, code: "service_busy",
+      });
+    }
+  }
+
+  async applyDesktopUpdate(options = {}) {
+    this.#assertOperationAvailable();
+    this.#desktopUpdating = true;
+    try {
+      await this.#requireSupervisedIdle();
+      return await this.#applyDesktopUpdate(options);
+    } finally {
+      this.#desktopUpdating = false;
+    }
+  }
+
+  async #applyDesktopUpdate({ reason = "manual", relaunchIfRunning = true, openAfterBuild } = {}) {
     const normPlatform = normalizePlatform(this.#platform);
     if (!["darwin", "linux", "win32"].includes(normPlatform)) {
       throw Object.assign(new Error("当前操作系统暂不支持更新桌面 App 壳子"), { status: 400 });
@@ -1862,6 +1929,7 @@ export class UpdateService {
       });
     }
     const shouldOpen = typeof openAfterBuild === "boolean" ? openAfterBuild : Boolean(relaunchIfRunning);
+    await this.#requireSupervisedIdle();
     const res = await this.#runDesktopBuildAndInstall({ reason, relaunchIfRunning: shouldOpen });
     return {
       ...res,
@@ -1870,12 +1938,10 @@ export class UpdateService {
   }
 
   async applyUpdate({ reason = "manual" } = {}) {
-    if (this.#updating || this.#desktopUpdating) {
-      throw Object.assign(new Error("正在更新中，请稍候完成"), { status: 409 });
-    }
-
+    this.#assertOperationAvailable();
     this.#updating = true;
     try {
+      await this.#requireSupervisedIdle();
       await this.checkForUpdates({ silent: reason === "auto", triggerAutoApply: false });
       const preSnap = this.statusSnapshot();
 
@@ -1920,6 +1986,7 @@ export class UpdateService {
       this.#emitStatus();
 
       const beforeHash = await readManifestHash(this.#rootDir);
+      await this.#requireSupervisedIdle();
       if (this.#remoteInfo.historyRewritten) {
         await this.#git(["reset", "--hard", `origin/${preSnap.branch}`], { timeoutMs: 45_000 });
       } else {
@@ -1989,18 +2056,7 @@ export class UpdateService {
       this.#updating = false;
       const postSnap = this.#emitStatus();
 
-      const timer = setTimeout(() => {
-        void Promise.resolve(this.#restartService({
-          reason,
-          fromSha,
-          toSha,
-          desktopChanged,
-          desktopRebuilt,
-          managedService: this.#repoInfo.managedService,
-          serviceKind: this.#repoInfo.serviceKind,
-        })).catch(() => {});
-      }, this.#restartDelayMs);
-      timer.unref?.();
+      this.#scheduleRestart({ reason, fromSha, toSha, desktopChanged, desktopRebuilt });
 
       return {
         ok: true,
@@ -2022,39 +2078,64 @@ export class UpdateService {
       this.#phase = "error";
       this.#phaseMessage = msg;
       await this.#saveState();
+      this.#updating = false;
       this.#emitStatus();
-      throw Object.assign(new Error(msg), { status: Number(error?.status) || 500 });
+      throw Object.assign(new Error(msg), { status: Number(error?.status) || 500, code: error?.code });
     } finally {
       this.#updating = false;
     }
   }
 
   async restartService({ reason = "manual" } = {}) {
-    if (this.#updating || this.#restartPending) {
-      throw Object.assign(new Error("当前正在更新或重启中，请稍候"), { status: 409 });
+    this.#assertOperationAvailable();
+    // Reserve this operation before the first await, including the idle probe.
+    this.#restartPending = true;
+    try {
+      await this.#requireSupervisedIdle();
+    } catch (error) {
+      this.#restartPending = false;
+      throw error;
     }
     this.#persisted.lastError = "";
-    this.#restartPending = true;
     this.#phase = "restarting";
     this.#phaseMessage = "正在平滑重启后台服务…";
     await this.#saveState();
     const postSnap = this.#emitStatus();
 
-    const timer = setTimeout(() => {
-      void Promise.resolve(this.#restartService({
-        reason,
-        managedService: this.#repoInfo.managedService,
-        serviceKind: this.#repoInfo.serviceKind,
-      })).catch(() => {});
-    }, this.#restartDelayMs);
-    timer.unref?.();
+    this.#scheduleRestart({ reason });
 
     return {
       ok: true,
       restarting: true,
-      message: "后台服务正在重启，页面将在重连后自动恢复",
+      message: "重启请求已受理，正在等待新服务连接",
       status: postSnap,
     };
+  }
+
+  #scheduleRestart(context) {
+    if (this.#closed) return;
+    this.#restartTimer = setTimeout(async () => {
+      this.#restartTimer = null;
+      try {
+        // A new turn can arrive between sending the HTTP reply and this timer.
+        await this.#requireSupervisedIdle();
+        if (this.#closed) return;
+        await this.#restartService({
+          ...context,
+          managedService: this.#supervised || this.#repoInfo.managedService,
+          serviceKind: this.#supervised ? "looma-host" : this.#repoInfo.serviceKind,
+        });
+      } catch (error) {
+        if (this.#closed) return;
+        this.#restartPending = false;
+        this.#phase = "error";
+        this.#phaseMessage = error?.message || "后台服务重启失败，请稍后重试";
+        this.#persisted.lastError = this.#phaseMessage;
+        this.#emitStatus();
+        await this.#saveState();
+      }
+    }, this.#restartDelayMs);
+    this.#restartTimer.unref?.();
   }
 
   async #defaultRestartService() {
@@ -2092,6 +2173,8 @@ export class UpdateService {
 
   close() {
     this.#closed = true;
+    clearTimeout(this.#restartTimer);
+    this.#restartTimer = null;
     this.#clearTimers();
   }
 }

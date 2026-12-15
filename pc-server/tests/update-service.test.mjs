@@ -167,6 +167,42 @@ test("UpdateService detects remote commits, blocks dirty apply, and updates clea
   assert.equal(loadedState.lastUpdatedToSha, restartCtx.toSha);
 });
 
+test("managed updates recheck activity before changing files and before restarting the server", async (t) => {
+  const { authorDir, appDir, dataDir } = await setupLocalGitRemoteFixture(t);
+  const oldHead = gitSync(appDir, ["rev-parse", "HEAD"]);
+  await writeFile(resolve(authorDir, "package.json"), JSON.stringify({ name: "agent-control", version: "0.2.0" }), "utf8");
+  gitSync(authorDir, ["add", "package.json"]);
+  gitSync(authorDir, ["commit", "-m", "test update"]);
+  gitSync(authorDir, ["push", "origin", "main"]);
+  let idle = true;
+  let blockPull = true;
+  let restarts = 0;
+  const service = new UpdateService({
+    rootDir: appDir, dataDir, platform: "win32", restartDelayMs: 5,
+    env: { AGENT_CONTROL_DAEMON_CONTROL: "1", USERPROFILE: dataDir, HOME: dataDir },
+    execGit: async (args) => ({ stdout: gitSync(appDir, args) }),
+    execNpm: async () => { idle = false; },
+    canAutoUpdateIdle: () => idle,
+    onStatusChange: (snap) => { if (blockPull && snap.phase === "pulling") idle = false; },
+    onSupervisedRestart: () => restarts++,
+  });
+  deferCleanup(t, () => service.close());
+  await service.load();
+  await assert.rejects(service.applyUpdate(), { status: 409, code: "service_busy" });
+  assert.equal(gitSync(appDir, ["rev-parse", "HEAD"]), oldHead);
+  blockPull = false;
+  idle = true;
+  const accepted = await service.applyUpdate();
+  assert.equal(accepted.updated, true);
+  assert.notEqual(gitSync(appDir, ["rev-parse", "HEAD"]), oldHead);
+  for (let n = 0; n < 150 && service.statusSnapshot().restartPending; n++) {
+    await new Promise((done) => setTimeout(done, 10));
+  }
+  assert.equal(service.statusSnapshot().phase, "error");
+  assert.equal(service.statusSnapshot().restartPending, false);
+  assert.equal(restarts, 0);
+});
+
 test("HTTP /api/update/* endpoints and SSE ready payload expose check, config, and apply controls", async (t) => {
   const { authorDir, appDir, dataDir } = await setupLocalGitRemoteFixture(t);
   let restartCalled = false;

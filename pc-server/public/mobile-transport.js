@@ -6,6 +6,11 @@ export function mobileBase(pathname = globalThis.location?.pathname || "") {
 
 const replyRoutes = new Set(["/api/server-request", "/api/approval"]);
 const deliveryRoutes = new Set(["/api/turn", "/api/thread/new", "/api/thread/queue", ...replyRoutes]);
+// These reads use POST for their filters. A stalled probe must not prevent failover.
+const probeRoutes = new Set([
+  "/api/thread/files/probe", "/api/quotas/refresh",
+  "/apps/cantor-harness-balance/api/balance", "/apps/cantor-session-state/api/status",
+]);
 const etagSnapshotRoute = /^\/api\/(?:threads(?:\/search)?|thread(?:\/(?:turn|file))?|providers|quotas)(?:\?|$)/;
 const MAX_ETAG_CACHE_ENTRIES = 48;
 const MAX_ETAG_CACHE_CHARS = 1_000_000;
@@ -30,6 +35,7 @@ export function createMobileTransport({
   const storageKey = "cantor-pending-v1:" + base;
   const outstanding = new Map();
   const sending = new Set();
+  let pendingWrites = 0;
   const etagCache = new Map();
   let checking = false;
   try {
@@ -133,7 +139,13 @@ export function createMobileTransport({
     if (!deliveryRoutes.has(path)) {
       const timeout = path === "/api/thread/upload" ? 120_000 : path === "/api/wechat/capture" ? 600_000
         : path === "/api/thread/queue/cancel" ? 8_000 : path === "/api/voice/transcribe" ? 45_000 : 30_000;
-      return request(path, body, timeout);
+      if (probeRoutes.has(path)) return request(path, body, timeout);
+      pendingWrites++;
+      try {
+        return await request(path, body, timeout);
+      } finally {
+        pendingWrites--;
+      }
     }
     const id = makeId();
     outstanding.set(id, { id, time: Date.now() });
@@ -189,5 +201,9 @@ export function createMobileTransport({
       checking = false;
     }
   }
-  return { get, post, recover };
+  // Include uncertain deliveries even after the POST has stopped waiting for a reply.
+  function hasOutstanding() {
+    return pendingWrites > 0 || sending.size > 0 || outstanding.size > 0;
+  }
+  return { get, post, recover, hasOutstanding };
 }

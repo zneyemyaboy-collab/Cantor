@@ -10,6 +10,7 @@ function createHarness() {
   const states = [];
   const notices = [];
   const syncs = [];
+  const syncOptions = [];
   const window = new EventTarget();
   const document = Object.assign(new EventTarget(), { visibilityState: "visible" });
   const flush = () => new Promise((resolve) => setImmediate(resolve));
@@ -47,11 +48,11 @@ function createHarness() {
     },
     onState: (state) => states.push(state),
     onOffline: () => notices.push(time),
-    onSync: () => syncs.push(time),
+    onSync: (options = {}) => { syncs.push(time); syncOptions.push(options); },
   });
 
   return {
-    created, states, notices, syncs, document, window, flush, control,
+    created, states, notices, syncs, syncOptions, document, window, flush, control,
     setHealth: (result) => { health = result; },
     get probes() { return probes; },
     async advance(ms) {
@@ -70,6 +71,116 @@ function createHarness() {
     },
   };
 }
+
+test("a failed foreground probe cannot strand a stream lost while the phone was asleep", async () => {
+  for (const loss of ["error", "host_offline", "offline", "retry-before-hide"]) {
+    const t = createHarness();
+    t.created[0].emit("ready", { bootId: "A" });
+    if (loss === "retry-before-hide") t.created[0].emit("error");
+    t.document.visibilityState = "hidden";
+    t.document.dispatchEvent(new Event("visibilitychange"));
+    if (loss === "offline") t.window.dispatchEvent(new Event("offline"));
+    else if (loss !== "retry-before-hide") t.created[0].emit(loss);
+    await t.advance(30_000);
+    assert.equal(t.created.length, 1);
+    assert.equal(t.probes, 0);
+    t.document.visibilityState = "visible";
+    t.document.dispatchEvent(new Event("visibilitychange"));
+    await t.flush();
+    assert.equal(t.probes, 1);
+    await t.advance(500);
+    assert.equal(t.probes, 1, "background time must not cause immediate repeated probes");
+    assert.equal(t.notices.length, 0);
+    t.setHealth({ bootId: "A" });
+    await t.advance(2_000);
+    assert.equal(t.created.length, 2, loss);
+    t.created[1].emit("ready", { bootId: "A" });
+    await t.advance(12_000);
+    assert.equal(t.created.length, 2);
+    assert.equal(t.states.at(-1), "online");
+    assert.equal(t.notices.length, 0);
+  }
+});
+
+test("one failed foreground HTTP check does not tear down a recently active stream", async () => {
+  const t = createHarness();
+  t.created[0].emit("ready", { bootId: "A", heartbeatMs: 10_000 });
+  await t.advance(4_000);
+  t.window.dispatchEvent(new Event("pageshow"));
+  await t.flush();
+  assert.equal(t.created[0].closed, false);
+  assert.equal(t.states.at(-1), "online");
+  await t.advance(21_000);
+  assert.equal(t.created[0].closed, true, "a genuinely silent stream still times out");
+});
+
+test("a network change during the HTTP fallback probe cannot stop later checks", async () => {
+  const t = createHarness();
+  let finish;
+  t.created[0].emit("ready", { bootId: "A" });
+  t.created[0].emit("error");
+  t.setHealth(new Promise(resolve => { finish = resolve; }));
+  await t.advance(12_000);
+  t.window.dispatchEvent(new Event("offline"));
+  t.setHealth({ bootId: "A" });
+  finish(null);
+  await t.advance(12_000);
+  assert.equal(t.notices.length, 0);
+  assert.equal(t.syncOptions.at(-1)?.httpOnly, true);
+});
+
+test("a replacement stream announces a new server boot exactly once", async () => {
+  const t = createHarness();
+  t.created[0].emit("ready", { bootId: "A" });
+  t.created[0].emit("host_offline");
+  await t.advance(1_000);
+  t.created[1].emit("ready", { bootId: "B" });
+  t.created[0].emit("ready", { bootId: "A" });
+  t.created[1].emit("ping", { bootId: "B" });
+  t.created[1].emit("error");
+  await t.advance(1_000);
+  t.created[2].emit("ready", { bootId: "B" });
+  assert.deepEqual(t.syncOptions.map(o => Boolean(o.restarted)), [true, false]);
+});
+
+test("a stale probe from a previous outage cannot create duplicate fallback polling", async () => {
+  const t = createHarness();
+  let finish;
+  t.created[0].emit("ready", { bootId: "A" });
+  t.created[0].emit("error");
+  t.setHealth(new Promise(resolve => { finish = resolve; }));
+  await t.advance(12_000);
+  t.created[1].emit("ready", { bootId: "A" });
+  t.created[1].emit("error");
+  t.setHealth({ bootId: "A" });
+  finish(null);
+  await t.flush();
+  await t.advance(24_000);
+  assert.equal(t.syncOptions.filter(o => o.httpOnly).length, 2);
+  assert.equal(t.notices.length, 0);
+});
+
+test("repeated foreground signals preserve a pending handshake and stalled handshakes retry", async () => {
+  const t = createHarness();
+  t.created[0].emit("ready", { bootId: "A" });
+  t.created[0].emit("error");
+  t.setHealth({ bootId: "B" });
+  await t.advance(1_000);
+  for (let i = 0; i < 4; i++) {
+    await t.advance(1_500);
+    t.window.dispatchEvent(new Event("online"));
+    await t.flush();
+    await t.control.resume();
+  }
+  assert.equal(t.created.length, 2);
+  await t.advance(6_000);
+  assert.equal(t.created[1].closed, true);
+  await t.advance(2_000);
+  assert.equal(t.created.length, 3);
+  t.created[2].emit("ready", { bootId: "B" });
+  assert.equal(t.states.at(-1), "online");
+  assert.equal(t.notices.length, 0);
+});
 
 test("manual reconnect coalesces taps and leaves a healthy stream alone", async () => {
   const t = createHarness();

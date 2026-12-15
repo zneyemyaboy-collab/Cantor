@@ -1,4 +1,4 @@
-import { isOldBalance } from "./quota-alerts.js";
+import { isOldBalance } from "./quota-alerts.js?v=c0afda8b9801";
 
 // An older desktop sends a snapshot even on force. Its optional, local
 // balance extension shares the same paired route and instance. As soon as

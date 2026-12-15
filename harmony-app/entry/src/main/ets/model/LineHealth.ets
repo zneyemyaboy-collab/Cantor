@@ -87,7 +87,22 @@ async function probeDirect(endpoint: string): Promise<string> {
   }
 }
 
-export async function probeLine(profile: ConnectionProfile): Promise<LineHealth | null> {
+// A foreground event or a retry can supersede the UI waiting for a probe.
+// Reuse only an identical request and release it as soon as it completes.
+const activeProbes = new Map<string, Promise<LineHealth | null>>();
+
+export function probeLine(profile: ConnectionProfile): Promise<LineHealth | null> {
+  const key = profile.id + '\n' + profile.pairUrl;
+  const existing = activeProbes.get(key);
+  if (existing !== undefined) return existing;
+  const job = measureLine(profile).finally(() => {
+    activeProbes.delete(key);
+  });
+  activeProbes.set(key, job);
+  return job;
+}
+
+async function measureLine(profile: ConnectionProfile): Promise<LineHealth | null> {
   const startedAt = Date.now();
   try {
     const base = profileBase(profile);
@@ -111,24 +126,43 @@ export async function probeLine(profile: ConnectionProfile): Promise<LineHealth 
   }
 }
 
+export function navigationUrl(profile: ConnectionProfile, usePairUrl: boolean): string {
+  if (usePairUrl) return profile.pairUrl;
+  const mobile = profileBase(profile) + '/m';
+  if (profile.pairUrl.indexOf('/connect/') < 0) return mobile;
+  // Keep explicit deep links intact. Ordinary revisits can use the previous
+  // WebView session. A rejected session is re-paired once by the page owner.
+  if (/[?&]thread=/.test(profile.pairUrl)) return profile.pairUrl;
+  try {
+    if (webview.WebCookieManager.fetchCookieSync(mobile)) return mobile;
+  } catch {}
+  return profile.pairUrl;
+}
+
 export async function findHealthyAlternate(
-  profiles: ConnectionProfile[], current: ConnectionProfile, lineId: string
+  profiles: ConnectionProfile[], current: ConnectionProfile, lineId: string,
+  check: (profile: ConnectionProfile) => Promise<LineHealth | null> = probeLine
 ): Promise<LineHealth | null> {
   if (!lineId) {
     return null;
   }
   const candidates = profiles.filter((profile: ConnectionProfile) => profile.id !== current.id);
-  const checks = await Promise.all(candidates.map((profile: ConnectionProfile) => probeLine(profile)));
-  let best: LineHealth | null = null;
-  for (const result of checks) {
-    if (result === null || result.lineId !== lineId ||
-      (result.authRequired && result.profile.pairUrl.indexOf('/connect/') < 0)) {
-      continue;
+  if (candidates.length === 0) return null;
+  // Launch in preference order for ties, but never wait on a dead route
+  // once a healthy, usable route to the same machine has answered.
+  candidates.sort((a: ConnectionProfile, b: ConnectionProfile) => priority(a) - priority(b));
+  return new Promise<LineHealth | null>((resolve) => {
+    let remaining = candidates.length;
+    const finish = (result: LineHealth | null): void => {
+      if (result !== null && result.lineId === lineId &&
+        (!result.authRequired || result.profile.pairUrl.indexOf('/connect/') >= 0)) {
+        resolve(result);
+      } else if (--remaining === 0) {
+        resolve(null);
+      }
+    };
+    for (const profile of candidates) {
+      check(profile).then(finish).catch(() => { finish(null); });
     }
-    if (best === null || priority(result.profile) < priority(best.profile) ||
-      (priority(result.profile) === priority(best.profile) && result.latencyMs < best.latencyMs)) {
-      best = result;
-    }
-  }
-  return best;
+  });
 }

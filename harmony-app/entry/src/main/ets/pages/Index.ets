@@ -10,7 +10,7 @@ import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { ConnectionProfile, ConnectionStore, matchesProfile, profileBase } from '../model/ConnectionStore';
 import { Downloads } from '../model/Downloads';
 import { LinePalette, lineDescription, lineTitle } from '../model/LinePalette';
-import { findHealthyAlternate, lineKind, probeLine } from '../model/LineHealth';
+import { findHealthyAlternate, lineKind, navigationUrl, probeLine } from '../model/LineHealth';
 
 const WEB_LOG_DOMAIN = 0x0000;
 const WEB_LOG_TAG = 'AgentRemoteWeb';
@@ -145,7 +145,14 @@ struct Index {
   private lineFailures: number = 0;
   private lineNavigationFailed: boolean = false;
   private lineRecoveryDelayMs: number = 1000;
+  private navigationTimer: number = -1;
+  private navigationEpoch: number = 0;
+  private navigationFailures: number = 0;
+  private pageLoaded: boolean = false;
+  private switchingLine: boolean = false;
+  private heldForDraft: boolean = false;
   private pendingLoadUrl: string = '';
+  private restoreSessionOnAttach: boolean = false;
   private triedAutoReauthProfileId: string = '';
   private lastBackPressAt: number = 0;
   private lastTopSafeTapAt: number = 0;
@@ -655,11 +662,13 @@ struct Index {
 
   onPageShow(): void {
     this.linePageVisible = true;
+    if (this.activeProfile !== null && !this.pageLoaded && !this.loadErrorMessage) this.watchNavigation();
     this.scheduleLineCheck(0);
   }
 
   onPageHide(): void {
     this.linePageVisible = false;
+    this.clearNavigationTimer();
     this.lineCheckEpoch++;
     clearTimeout(this.lineCheckTimer);
   }
@@ -675,10 +684,147 @@ struct Index {
   }
 
   private noteNavigationFailure(): void {
+    this.clearNavigationTimer();
+    this.isLoading = false;
     if (!this.lineNavigationFailed) {
+      this.navigationFailures++;
       this.lineNavigationFailed = true;
       this.scheduleLineCheck(this.lineRecoveryDelayMs);
     }
+  }
+
+  private clearNavigationTimer(): void {
+    this.navigationEpoch++;
+    clearTimeout(this.navigationTimer);
+    this.navigationTimer = -1;
+  }
+
+  // Inspect only readiness and a boolean; never transfer any draft contents.
+  // 0 = no app yet, 1 = retain this page, 2 = safe to replace.
+  private async pageSwitchState(manual: boolean = false): Promise<string> {
+    if (!this.webAttached) return this.pageLoaded ? '1' : '0';
+    const fallback = this.pageLoaded ? '1' : '0';
+    const script = "typeof window.LoomaCanSwitchLine === 'function' ? " +
+      "(window.LoomaCanSwitchLine(" + (manual ? "true" : "false") + ") === true ? 2 : 1) : " +
+      "(typeof window.LoomaOpenThread === 'function' || " +
+      "Array.from(document.querySelectorAll('textarea')).some(el => el.value) ? 1 : 0)";
+    return new Promise<string>((resolve) => {
+      const deadline = setTimeout(() => { resolve(fallback); }, 1200);
+      try {
+        this.webController.runJavaScript(script).then((value: string) => {
+          clearTimeout(deadline);
+          resolve(value);
+        }).catch(() => {
+          clearTimeout(deadline);
+          resolve(fallback);
+        });
+      } catch {
+        clearTimeout(deadline);
+        resolve(fallback);
+      }
+    });
+  }
+
+  private watchNavigation(): void {
+    this.clearNavigationTimer();
+    if (!this.linePageVisible) return;
+    const generation = this.navigationEpoch;
+    this.navigationTimer = setTimeout(() => {
+      this.checkNavigationDeadline(generation);
+    }, 12000);
+  }
+
+  private async verifyMobileShell(generation: number): Promise<void> {
+    const status = await this.pageSwitchState();
+    if (generation !== this.pageGeneration || !this.pageLoaded || this.loadErrorMessage) return;
+    // A gateway may deliver the HTML successfully while a required JS module
+    // fails. In that case onPageEnd alone cannot signal a usable application.
+    if (status === '0') {
+      this.pageLoaded = false;
+      this.noteNavigationFailure();
+      this.loadErrorMessage = '页面资源加载失败，正在重试';
+    } else {
+      this.navigationFailures = 0;
+    }
+  }
+
+  private async checkNavigationDeadline(generation: number): Promise<void> {
+    if (generation !== this.navigationEpoch || !this.linePageVisible || !this.activeProfile) return;
+    const status = await this.pageSwitchState();
+    if (generation !== this.navigationEpoch || !this.linePageVisible || !this.activeProfile) return;
+    // A slow subresource must not cause a running page to be replaced.
+    if (status !== '0') {
+      this.pageLoaded = true;
+      this.isLoading = false;
+      this.clearNavigationTimer();
+      return;
+    }
+    try { this.webController.stop(); } catch {}
+    this.pendingLoadUrl = '';
+    this.noteNavigationFailure();
+    this.loadErrorMessage = '页面加载超时，正在重新连接电脑';
+  }
+
+  private async tryAlternate(epoch: number, profile: ConnectionProfile, knownLineId: string,
+    manual: boolean): Promise<boolean> {
+    if (!knownLineId || this.switchingLine) return false;
+    this.switchingLine = true;
+    try {
+      const candidates = this.profiles.filter((item: ConnectionProfile) => {
+        const saved = this.store.getLineId(item.id);
+        return !saved || saved === knownLineId;
+      });
+      const generation = this.pageGeneration;
+      const alternate = await findHealthyAlternate(candidates, profile, knownLineId);
+      if (epoch !== this.lineCheckEpoch || generation !== this.pageGeneration) return false;
+      if (alternate === null) {
+        if (manual) this.showTip('暂未找到这台电脑可用的备用线路');
+        return false;
+      }
+      const status = await this.pageSwitchState(manual);
+      if (epoch !== this.lineCheckEpoch || generation !== this.pageGeneration ||
+        !this.profiles.some((item: ConnectionProfile) => item.id === alternate.profile.id)) return false;
+      if (status !== '2' && (status !== '0' || this.pageLoaded)) {
+        if (!this.heldForDraft || manual) this.showTip('已保留当前页面，暂不自动切线');
+        this.heldForDraft = true;
+        return false;
+      }
+      this.store.rememberLineId(alternate.profile.id, knownLineId);
+      this.store.setActiveProfile(alternate.profile.id);
+      this.connectToProfile(alternate.profile, false);
+      this.lineLatencyMs = alternate.latencyMs;
+      this.showTip('已切换至' + lineKind(alternate.profile) + ' · ' + alternate.latencyMs.toString() + ' ms');
+      return true;
+    } finally {
+      this.switchingLine = false;
+    }
+  }
+
+  private async selectLine(profile: ConnectionProfile): Promise<void> {
+    const generation = this.pageGeneration;
+    const status = await this.pageSwitchState(true);
+    if (generation !== this.pageGeneration || !this.linePageVisible ||
+      !this.profiles.some((item: ConnectionProfile) => item.id === profile.id)) return;
+    if (status !== '2' && (status !== '0' || this.pageLoaded)) {
+      this.showTip('已保留当前页面，请先处理未发送的内容或等待操作完成');
+      return;
+    }
+    this.store.setActiveProfile(profile.id);
+    this.connectToProfile(profile, false);
+  }
+
+  private async chooseAlternate(): Promise<void> {
+    const profile = this.activeProfile;
+    if (profile === null || this.switchingLine) return;
+    const lineId = this.store.getLineId(profile.id);
+    if (!lineId) {
+      this.showTip('尚未确认电脑身份，请从线路管理中选择');
+      return;
+    }
+    clearTimeout(this.lineCheckTimer);
+    const epoch = ++this.lineCheckEpoch;
+    await this.tryAlternate(epoch, profile, lineId, true);
+    if (epoch === this.lineCheckEpoch) this.scheduleLineCheck(1000);
   }
 
   private async checkActiveLine(epoch: number): Promise<void> {
@@ -697,7 +843,19 @@ struct Index {
       if (current.lineId) {
         this.store.rememberLineId(profile.id, current.lineId);
       }
-      if (this.lineNavigationFailed && !this.isLoading) {
+      if (this.lineNavigationFailed && (!this.isLoading || this.loadErrorMessage)) {
+        // A healthy /health does not guarantee that the gateway serves /m.
+        if (this.navigationFailures >= 2 && knownLineId) {
+          if (await this.tryAlternate(epoch, profile, knownLineId, false) || epoch !== this.lineCheckEpoch) return;
+        }
+        const status = await this.pageSwitchState();
+        if (epoch !== this.lineCheckEpoch) return;
+        if (status !== '0' || this.pageLoaded) {
+          this.lineNavigationFailed = false;
+          this.loadErrorMessage = '';
+          this.scheduleLineCheck(4000);
+          return;
+        }
         this.lineNavigationFailed = false;
         this.lineRecoveryDelayMs = Math.min(this.lineRecoveryDelayMs * 2, 15000);
         this.reloadCurrent();
@@ -707,28 +865,18 @@ struct Index {
         return;
       }
       if (!this.isLoading && !this.lineNavigationFailed) {
+        this.heldForDraft = false;
         this.lineRecoveryDelayMs = 1000;
       }
     } else {
       this.lineLatencyMs = -1;
       this.lineFailures++;
       this.lineRecoveryDelayMs = 1000;
-      if (this.lineFailures >= 2 && knownLineId) {
-        const alternate = await findHealthyAlternate(this.profiles, profile, knownLineId);
-        if (epoch !== this.lineCheckEpoch) {
-          return;
-        }
-        if (alternate !== null) {
-          this.store.rememberLineId(alternate.profile.id, knownLineId);
-          this.store.setActiveProfile(alternate.profile.id);
-          this.connectToProfile(alternate.profile, false);
-          this.lineLatencyMs = alternate.latencyMs;
-          this.showTip('已切换至' + lineKind(alternate.profile) + ' · ' + alternate.latencyMs.toString() + ' ms');
-          return;
-        }
+      if ((this.lineFailures >= 2 || this.lineNavigationFailed) && knownLineId) {
+        if (await this.tryAlternate(epoch, profile, knownLineId, false) || epoch !== this.lineCheckEpoch) return;
       }
     }
-    this.scheduleLineCheck(this.lineFailures === 1 ? 4000 : 15000);
+    this.scheduleLineCheck(this.lineFailures === 0 ? 15000 : Math.min(1500 * Math.pow(2, this.lineFailures - 1), 15000));
   }
 
   aboutToAppear(): void {
@@ -752,9 +900,9 @@ struct Index {
       }
       this.activeProfile = chosen;
       this.triedAutoReauthProfileId = '';
-      this.pendingLoadUrl = chosen.pairUrl.indexOf('/connect/') >= 0
-        ? chosen.pairUrl
-        : (profileBase(chosen) + '/m');
+      // Resolve session cookies after ArkWeb has attached, not during cold startup.
+      this.pendingLoadUrl = chosen.pairUrl;
+      this.restoreSessionOnAttach = true;
       this.initialWebUrl = 'about:blank';
       this.currentPageUrl = this.pendingLoadUrl;
     }
@@ -794,6 +942,7 @@ struct Index {
   }
 
   private loadIntoWeb(targetUrl: string): void {
+    this.watchNavigation();
     const headers: Array<webview.WebHeader> = [
       { headerKey: 'X-Pinggy-No-Screen', headerValue: '1' },
       { headerKey: 'X-Pinggy-No-Screen-Cookie', headerValue: 'true' }
@@ -809,9 +958,13 @@ struct Index {
   }
 
   private connectToProfile(profile: ConnectionProfile, usePairUrl: boolean): void {
-    const hasConnectToken = profile.pairUrl.indexOf('/connect/') >= 0;
-    const targetUrl = (usePairUrl || hasConnectToken) ? profile.pairUrl : (profileBase(profile) + '/m');
+    this.restoreSessionOnAttach = false;
+    const targetUrl = navigationUrl(profile, usePairUrl);
     this.pageGeneration += 1;
+    this.navigationFailures = 0;
+    this.pageLoaded = false;
+    this.heldForDraft = false;
+    this.watchNavigation();
     this.activeProfile = profile;
     this.lineFailures = 0;
     this.lineLatencyMs = -1;
@@ -882,6 +1035,7 @@ struct Index {
         return;
       }
       try {
+        this.watchNavigation();
         this.webController.refresh();
       } catch {
         this.connectToProfile(this.activeProfile, false);
@@ -1035,18 +1189,6 @@ struct Index {
     this.lastTopSafeTapAt = now;
   }
 
-  private findAlternateProfile(): ConnectionProfile | null {
-    if (this.activeProfile === null) {
-      return null;
-    }
-    for (let i = 0; i < this.profiles.length; i++) {
-      if (this.profiles[i].id !== this.activeProfile.id) {
-        return this.profiles[i];
-      }
-    }
-    return null;
-  }
-
   build() {
     Stack({ alignContent: Alignment.Center }) {
       Column() {
@@ -1133,6 +1275,8 @@ struct Index {
                   return;
                 }
                 this.pageGeneration += 1;
+                this.pageLoaded = false;
+                if (this.navigationTimer === -1) this.watchNavigation();
                 this.isLoading = true;
                 this.loadErrorMessage = '';
                 if (event && event.url) {
@@ -1148,12 +1292,27 @@ struct Index {
                 if (event && event.url) {
                   this.currentPageUrl = event.url;
                   if (event.url === 'about:blank' && this.pendingLoadUrl.length > 0) {
-                    const nextUrl = this.pendingLoadUrl;
+                    const nextUrl = this.restoreSessionOnAttach && this.activeProfile !== null
+                      ? navigationUrl(this.activeProfile, false) : this.pendingLoadUrl;
+                    this.restoreSessionOnAttach = false;
                     this.pendingLoadUrl = '';
                     this.loadIntoWeb(nextUrl);
                     return;
                   }
                   if (event.url !== 'about:blank') {
+                    if (!this.loadErrorMessage && event.url.indexOf('/connect/') < 0) {
+                      if (this.lineFailures > 0 || this.lineNavigationFailed || this.switchingLine) {
+                        this.scheduleLineCheck(0);
+                      }
+                      this.clearNavigationTimer();
+                      this.pageLoaded = true;
+                      this.lineNavigationFailed = false;
+                      if (event.url.split(/[?#]/)[0].endsWith('/m')) {
+                        this.verifyMobileShell(this.pageGeneration);
+                      } else {
+                        this.navigationFailures = 0;
+                      }
+                    }
                     this.splashPageReady = true;
                     this.tryDismissSplash();
                     this.deliverPendingThreadToWeb();
@@ -1213,6 +1372,7 @@ struct Index {
                       return;
                     }
                     this.isLoading = false;
+                    this.clearNavigationTimer();
                     this.loadErrorMessage = this.formatHttpErrorMessage(statusCode);
                     this.splashPageReady = true;
                     this.tryDismissSplash();
@@ -1444,7 +1604,7 @@ struct Index {
             }
           })
 
-        if (this.findAlternateProfile() !== null) {
+        if (this.profiles.length > 1) {
           Button('切换备用线路')
             .width('100%')
             .height(42)
@@ -1453,11 +1613,7 @@ struct Index {
             .backgroundColor(this.palette.subtle)
             .borderRadius(12)
             .onClick(() => {
-              const alt = this.findAlternateProfile();
-              if (alt !== null) {
-                this.store.setActiveProfile(alt.id);
-                this.connectToProfile(alt, false);
-              }
+              this.chooseAlternate();
             })
         }
 
@@ -1599,8 +1755,7 @@ struct Index {
                   .layoutWeight(1)
                   .clip(true)
                   .onClick(() => {
-                    this.store.setActiveProfile(item.id);
-                    this.connectToProfile(item, false);
+                    this.selectLine(item);
                   })
 
                   Button('删除')
@@ -1619,6 +1774,8 @@ struct Index {
                         if (this.activeProfile !== null) {
                           this.connectToProfile(this.activeProfile, false);
                         } else {
+                          this.clearNavigationTimer();
+                          this.scheduleLineCheck(0);
                           this.initialWebUrl = '';
                           this.webAttached = false;
                         }

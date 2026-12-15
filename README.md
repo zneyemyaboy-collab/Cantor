@@ -97,10 +97,10 @@
 - **命令行常用控制**（直接在文件夹打开终端运行，已内置绕过 Windows 脚本签名限制）：
 
 ```powershell
-# 注册开机自启 & 8 秒掉线自愈守护任务（LoomaRemoteDaemon，无需管理员弹窗）
+# 注册登录自启与故障恢复守护任务（LoomaRemoteDaemon，无需管理员弹窗）
 .\install-daemon.bat
 
-# 如果你之前已经通过 start-remote.bat 启动着旧窗口，执行这句无缝接管并立即生效：
+# 仅在服务空闲、守护支持受控重载时重启后台子进程。旧版请等下次正常登录，独立窗口需先单独退出。
 .\install-daemon.bat -Restart
 
 # 随时查看后台守护状态 / Node 版本 / 监听端口 / 公网隧道当前地址 / 日志位置：
@@ -147,7 +147,7 @@
    - `CLOUDFLARED_TUNNEL_CONFIG` = 上一步 `config.yml` 的完整路径
    - `AGENT_CONTROL_FIXED_PUBLIC_URL` = `https://cantor.example.com`
    - （可选）如果 `cloudflared` 不在系统默认 `PATH`，额外设置 `CLOUDFLARED_BIN` 指向 `cloudflared` 可执行文件路径。
-   - 重启后台守护：`.\install-daemon.bat -Restart`（或在控制面板「远程」设置里保存该固定域名）。待公网 HTTPS 证书生效后，手机扫码一次即可永久使用。
+   - 空闲时重载后台服务 `.\install-daemon.bat -Restart`（或在控制面板「远程」设置里保存该固定域名）。待公网 HTTPS 证书生效后，手机扫码一次即可永久使用。
 
 > **隐私提示**：域名证书、`<TUNNEL_ID>.json` 与 `config.yml` 仅保存在你自己的电脑本地，切勿提交到任何公开代码仓库。
 
