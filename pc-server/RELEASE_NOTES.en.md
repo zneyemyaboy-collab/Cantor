@@ -35,6 +35,7 @@
 
 ### Fixed
 
+- When another client controls a conversation, mobile now explains why a follow-up was queued. Cancel shows immediate feedback and removes only the confirmed item. Delayed updates no longer bring it back.
 - If a video preview fails, you can retry or download the original. Changing permissions preserves the current reasoning level. Notification links stay on the computer connection that received them.
 - The desktop supervisor allows active work more time to recover from stalls and confirms an outage before restarting. After a missed heartbeat, mobile clients check for a new server instance and reconnect to sync conversations.
 - A Team workspace with quota remaining could show an old exhausted state or another account’s usage. Real limits and spending restrictions still appear.

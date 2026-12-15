@@ -203,6 +203,13 @@ input, textarea { color: var(--text); }
 .action-btn.is-busy .ic, .effort-fast[aria-busy="true"] .ic { animation: duskpulse .65s ease-in-out infinite alternate; }
 @keyframes duskpulse { to { opacity: .35; } }
 .toast { bottom: calc(var(--safe-bottom) + 130px); font-size: 13px; }
+.queued-item { padding-block: 0; padding-right: 4px; }
+.queued-strip .queued-cancel {
+  min-width: 56px; min-height: 44px; padding: 0 9px; touch-action: manipulation;
+  color: var(--text); font-size: 13px; font-weight: 500; border-radius: 10px;
+}
+.queued-cancel:active { background: var(--edge); }
+.queued-cancel[aria-busy="true"] { color: var(--text-secondary); }
 #newSheetBackdrop { z-index: 32; }
 .full-page { align-items: stretch; background: var(--bg); }
 .full-page > .sheet-panel {

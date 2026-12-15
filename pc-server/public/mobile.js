@@ -6,7 +6,7 @@ import { createQuotaMonitor, quotaWarningText, isLegacyQuotaNotice, isOldBalance
 import { createHistory, createReads, createRefreshTimer, quotaFor, retainQuota, sameDraft, canQueueAfterSteer } from "./mobile-sync.js";
 import { fitsShare, unpackShare } from "./mobile-share.js";
 import { uploadAttachments } from "./mobile-upload.js";
-import { createMobileTransport, mobileBase, createId } from "./mobile-transport.js?v=20261215f5";
+import { createMobileTransport, mobileBase, createId } from "./mobile-transport.js?v=20261215f7";
 import { bindMobileRealtime, isWeChatCaptureNetworkError, recoverWeChatCaptureResult } from "./mobile-realtime.js?v=20261215d1";
 
 const ALLOWED_PROVIDERS = new Set(["codex", "antigravity", "deepseek"]);
@@ -852,6 +852,9 @@ function showToast(message, durationMs = 2400) {
   const el = $("toast");
   if (!el) return;
   el.textContent = String(message || "");
+  const queue = $("queuedStrip");
+  const top = queue && !queue.hidden ? queue.getBoundingClientRect().top : 0;
+  el.style.bottom = top > 64 ? (window.innerHeight - top + 8) + "px" : "";
   el.hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
@@ -6782,6 +6785,27 @@ function renderLockConflictDock() {
   `;
 }
 
+// An acknowledgement applies to a queue entry, even if the thread has since
+// streamed new activity. Ignore delayed snapshots of already cancelled UUIDs.
+const queueActions = new Map();
+const cancelledEntries = new Set();
+const queueKeyFor = (tid, id) => JSON.stringify([tid, id]);
+
+function applyQueueSnapshot(items) {
+  state.queuedTurns = Array.isArray(items) ? items.filter(q =>
+    q && !cancelledEntries.has(queueKeyFor(state.activeThreadId, q.id))) : [];
+}
+
+function queueReason(error) {
+  const code = error?.code || error?.data?.error?.code;
+  if (["external_writer", "writer_conflict"].includes(code) ||
+      /already has an active writer|被.{0,30}客户端占用|由.{0,30}客户端执行/i.test(error?.message || "")) {
+    return "其他客户端占用此会话，已排队";
+  }
+  if (["steer_unsupported", "unsupported_steer"].includes(code)) return "此轮不支持实时引导，已排队";
+  return "暂时无法实时引导，已排队";
+}
+
 function renderQueuedStrip() {
   const strip = $("queuedStrip");
   if (!strip) return;
@@ -6798,19 +6822,22 @@ function renderQueuedStrip() {
     return;
   }
   // A repeated snapshot must not detach a button under the user's finger.
-  const queueKey = JSON.stringify([state.activeThreadId, visible]);
+  const actions = visible.map(q => queueActions.get(queueKeyFor(state.activeThreadId, q.id)));
+  const queueKey = JSON.stringify([state.activeThreadId, visible, actions]);
   if (!strip.hidden && strip._renderedQueue === queueKey) return;
   const opened = strip.querySelector("details[open]")?.dataset.reviewId;
   strip.hidden = false;
-  strip.innerHTML = visible.map((q) => {
+  strip.innerHTML = visible.map((q, index) => {
+    const action = actions[index];
+    const disabled = action ? ' disabled aria-busy="true"' : "";
     const cancel = q.canCancel === false ? "" :
-      `<button type="button" class="queued-cancel" data-cancel-queue="${escapeHtml(q.id)}">取消</button>`;
+      `<button type="button" class="queued-cancel" data-cancel-queue="${escapeHtml(q.id)}"${disabled}>${action === "cancel" ? "取消中" : "取消"}</button>`;
     if (q.needsReview) {
       const rejected = q.reviewKind === "rejected";
       const title = rejected ? "电脑未接受" : "发送结果待核对";
       const hint = rejected ? "请先处理拒绝原因，再重新排队。" : "请先查看会话。若已收到这条消息，请取消排队，避免重复执行。";
       const resume = q.reviewId && q.canCancel !== false ?
-        `<button type="button" class="queued-cancel retry" data-review-queue="${escapeHtml(q.id)}">${rejected ? "重新排队" : "确认未收到，重新排队"}</button>` : "";
+        `<button type="button" class="queued-cancel retry" data-review-queue="${escapeHtml(q.id)}"${disabled}>${action === "resume" ? "恢复中" : rejected ? "重新排队" : "确认未收到，重新排队"}</button>` : "";
       return `<details class="queued-review" data-review-id="${escapeHtml(q.reviewId || "")}" ${q.reviewId && opened === q.reviewId ? "open" : ""}>
         <summary><strong>${title}</strong> · 队列已暂停</summary>
         <p>${escapeHtml(q.text || "")}${q.imageCount ? " · " + escapeHtml(String(q.imageCount)) + " 张图" : ""}</p>
@@ -7715,7 +7742,7 @@ function applyLoadedThreadData(threadId, data, { forceScroll = false } = {}) {
   if (typeof data.activityCursor === "string" && data.activityCursor) {
     state.activityCursor = data.activityCursor;
   }
-  state.queuedTurns = Array.isArray(data.queuedTurns) ? data.queuedTurns : [];
+  applyQueueSnapshot(data.queuedTurns);
   if (Array.isArray(data.pendingRequests)) {
     const others = state.pendingRequests.filter((r) => r.threadId !== threadId);
     state.pendingRequests = [...others, ...data.pendingRequests];
@@ -8257,12 +8284,12 @@ async function handleSendPrompt() {
       submitted = true;
       if (tid === state.activeThreadId) {
         const queued = res.items || res.queuedTurns;
-        if (version === snapshotVersion && Array.isArray(queued)) state.queuedTurns = queued;
+        if (version === snapshotVersion && Array.isArray(queued)) applyQueueSnapshot(queued);
         renderQueuedStrip();
         renderChatStream({ forceDom: true });
         scheduleActiveThreadReload(180, { force: true });
       }
-      showToast("已排队，当前任务结束后发送", 2600);
+      if (tid === state.activeThreadId && view === viewVersion) showToast(queueReason(error), 3000);
       return;
     }
     if (pending && result.turn?.id) pending.turnId = result.turn.id;
@@ -10479,7 +10506,7 @@ function startLiveActivityPolling() {
             const prevLive = Boolean(state.activeThread?.live);
             if (act.cursor) state.activityCursor = act.cursor;
             if (Array.isArray(act.queuedTurns)) {
-              state.queuedTurns = act.queuedTurns;
+              applyQueueSnapshot(act.queuedTurns);
               renderQueuedStrip();
             }
 
@@ -10810,7 +10837,7 @@ function bindSseEvents(listen) {
       if (data.threadId === state.activeThreadId && Array.isArray(data.queuedTurns)) {
         const prevQueue = Array.isArray(state.queuedTurns) ? state.queuedTurns : [];
         const nextIds = new Set(data.queuedTurns.map((q) => q?.id).filter(Boolean));
-        state.queuedTurns = data.queuedTurns;
+        applyQueueSnapshot(data.queuedTurns);
         renderQueuedStrip();
         if (data.eventType === "started") {
           const promoted = prevQueue.find(q => (!data.entry?.id || q?.id === data.entry.id)
@@ -11732,7 +11759,7 @@ function bindEvents() {
         const res = await apiPost("/api/thread/queue", { threadId: tid, ...payload, preferNative: true });
         finish();
         if (state.activeThreadId === tid) {
-          if (version === snapshotVersion && Array.isArray(res?.items)) state.queuedTurns = res.items;
+          if (version === snapshotVersion && Array.isArray(res?.items)) applyQueueSnapshot(res.items);
           renderQueuedStrip();
           scheduleActiveThreadReload(250);
         }
@@ -11795,27 +11822,54 @@ function bindEvents() {
     const reviewId = btn.closest("[data-review-id]")?.dataset.reviewId;
     const resume = Boolean(btn.dataset.reviewQueue);
     const id = btn.dataset.reviewQueue || btn.dataset.cancelQueue;
+    const key = queueKeyFor(threadId, id);
+    if (!id || queueActions.has(key)) return;
     if (resume && !state.queuedTurns.some(q => q.id === id && q.needsReview && q.reviewId === reviewId)) return;
     const view = viewVersion, revision = snapshotVersion;
     const current = () => view === viewVersion && threadId === state.activeThreadId;
-    btn.disabled = true;
+    queueActions.set(key, resume ? "resume" : "cancel");
+    renderQueuedStrip();
     try {
       const result = resume
         ? await apiPost("/api/thread/queue/update", { threadId, id, reviewId })
         : await apiPost("/api/thread/queue/cancel", { threadId, id });
-      if (!current()) return;
-      if (snapshotVersion === revision) {
-        if (Array.isArray(result?.items)) state.queuedTurns = result.items;
-        else if (!resume && result?.ok) state.queuedTurns = state.queuedTurns.filter(q => q.id !== id);
+      if (result?.threadId && result.threadId !== threadId) throw new Error("会话已变化");
+      const fresh = current() && snapshotVersion === revision;
+      if (!resume && result?.ok === true) {
+        cancelledEntries.add(key);
+        if (cancelledEntries.size > 128) cancelledEntries.delete(cancelledEntries.values().next().value);
+        invalidateSnapshot(threadId);
+        if (state.activeThreadId === threadId) {
+          applyQueueSnapshot(fresh && Array.isArray(result.items) ? result.items : state.queuedTurns);
+          renderQueuedStrip();
+        }
+        if (current()) showToast("已取消排队");
+        return;
       }
-      if (!result?.ok) showToast("消息已开始发送或已移出队列，请核对会话");
-      else if (resume) showToast("已恢复排队，请留意会话进度");
+      if (!current()) return;
+      if (fresh && Array.isArray(result?.items)) applyQueueSnapshot(result.items);
       renderQueuedStrip();
+      if (result?.ok === false) showToast("消息已开始发送或已移出队列，请核对会话");
+      else if (resume && result?.ok) showToast("已恢复排队，请留意会话进度");
+      else throw new Error("未收到有效回执");
     } catch (err) {
-      if (current()) showToast(`未确认${resume ? "恢复" : "取消"}排队，请核对会话 · ${err.message}`);
+      if (!current()) return;
+      if (resume) return showToast(`未确认恢复排队，请核对会话 · ${err.message}`);
+      // Never replay a cancel. A missing item may also have started running.
+      const version = snapshotVersion;
+      const latest = await apiGet(`/api/thread/queue?id=${encodeURIComponent(threadId)}`).catch(() => null);
+      if (!current()) return;
+      if (version === snapshotVersion && latest?.threadId === threadId && Array.isArray(latest.items)) {
+        applyQueueSnapshot(latest.items);
+        renderQueuedStrip();
+        showToast(latest.items.some(q => q.id === id) ? "消息仍在排队，请重试取消" : "消息已不在队列，请核对会话");
+      } else showToast("未确认取消排队，请核对会话");
     } finally {
-      if (current()) scheduleActiveThreadReload(150, { force: true });
-      btn.disabled = false;
+      queueActions.delete(key);
+      if (threadId === state.activeThreadId) {
+        renderQueuedStrip();
+        scheduleActiveThreadReload(150, { force: true });
+      }
     }
   });
 

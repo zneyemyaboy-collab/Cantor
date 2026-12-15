@@ -17,6 +17,7 @@ assets = Path(__file__).resolve().parents[1] / "public"
 parser = argparse.ArgumentParser()
 parser.add_argument("--screens", type=Path)
 parser.add_argument("--gallery-only", action="store_true")
+parser.add_argument("--queue-only", action="store_true", help="Run only the touch queue regression on direct and relay paths")
 parser.add_argument("--dusk", action="store_true", help="Run the mobile controls and review flow suite")
 args = parser.parse_args()
 if args.screens:
@@ -80,7 +81,12 @@ window.fetch=async (path, opt={})=>{
       }
       return ok({thread:t,nextCursor:"older",pendingRequests:[],queuedTurns:[]});
     }
-    return ok({thread:t,queuedTurns:f.queue||[],pendingRequests:f.pending||[]});
+    const snapshot=ok({thread:t,queuedTurns:f.queue||[],pendingRequests:f.pending||[]});
+    if (f.holdQueueRead) {
+      f.holdQueueRead=false;
+      await new Promise(done=>f.releaseQueueRead=done);
+    }
+    return snapshot;
   }
   if(route==="/api/thread/turn"){
     const q=url.searchParams, offset=Number(q.get("offset")), count=Number(q.get("count"));
@@ -127,7 +133,7 @@ window.fetch=async (path, opt={})=>{
   }
   if(route==="/api/turn"||route==="/api/thread/new"){
     f.last=b;
-    if(f.fail) return ok({error:{message:"fixture rejection",code:f.fail.code}},f.fail.status);
+    if(f.fail) return ok({error:{message:f.fail.message||"fixture rejection",code:f.fail.code}},f.fail.status);
     const t=f.threads.find(t=>t.id===b.threadId)||f.threads[0];
     let id="turn-"+(t.turns.length+1);
     const event=(method,turn)=>f.source.fire("provider_event",{type:"codex_notification",provider:"codex",threadId:t.id,method,params:{turn}});
@@ -148,6 +154,27 @@ window.fetch=async (path, opt={})=>{
     if (b.reviewId!==f.queue[0]?.reviewId || b.id!==f.queue[0].id) return ok({},409);
     f.queue=[];
     return ok({ok:true,items:[]});
+  }
+  if(route==="/api/thread/queue" && f.queueTest && opt.method!=="POST"){
+    const threadId=url.searchParams.get("id");
+    if (threadId!==f.threads[0].id) f.errors.push("queue read thread");
+    return ok({threadId,items:f.queue||[]});
+  }
+  if(route==="/api/thread/queue" && f.queueTest) {
+    const entry={id:"queued",text:b.text,source:"control",canCancel:true,sourceLabel:"控制端队列"};
+    f.queue=[entry];
+    f.holdQueueRead=true;
+    return ok({ok:true,threadId:b.threadId,items:f.queue,entry});
+  }
+  if(route==="/api/thread/queue/cancel" && f.queueTest) {
+    const {id,threadId}=b;
+    if(threadId!==f.threads[0].id || !f.queue.some(x=>x.id===id))f.errors.push("unexpected cancel");
+    const items=f.queue.filter(x=>x.id!==id);
+    const result=await new Promise(done=>f.finishCancel=done);
+    f.finishCancel=null;
+    if(result==="offline")throw new TypeError("offline");
+    f.queue=f.queue.filter(x=>x.id!==id);
+    return ok({ok:result==="success",threadId,items});
   }
   if(route==="/api/thread/queue")return ok({ok:true,items:[{id:"queued",text:b.text}]});
   if(route==="/api/wechat/inbox"){
@@ -767,7 +794,77 @@ def check_gallery(page, prefix, provider, width, errors):
     assert not errors and not ev("fixture.errors.length"), errors[:2]
     print(json.dumps(dict(provider=provider,width=width,relay=bool(prefix),paired=True,album=13,expanded=6,longTimeline=72,liveMs=appeared,scrollDrift=drift,ok=True)),flush=True)
 
-def check(browser, prefix, width, dark, provider=None):
+def check_queue_touch(page, errors, width, prefix):
+    ev, wait = page.evaluate, page.wait_for_function
+    ev("""() => {
+      const f=fixture, thread=f.threads[0];
+      f.running=thread.live=f.queueTest=true;
+      f.fail={code:"thread_busy",status:409,message:"当前会话正由本地 Codex 客户端执行，控制端无法直接引导插话"};
+      thread.turns=[{id:"active",status:"inProgress",items:[]}];
+      f.source.fire("provider_event",{type:"codex_notification",provider:"codex",threadId:thread.id,
+        method:"turn/started",params:{turn:thread.turns[0]}});
+      f.pushQueue=()=>f.source.fire("queued_turn_event",{threadId:thread.id,queuedTurns:f.queue,eventType:"queued"});
+    }""")
+    page.fill("#promptInput","还有多久")
+    page.locator("#sendBtn").tap()
+    cancel=page.locator('[data-cancel-queue="queued"]')
+    other=page.locator('[data-cancel-queue="other"]')
+    cancel.wait_for()
+    assert ev("fixture.last.steer && fixture.last.expectedTurnId==='active' && fixture.last.allowInterruptOnSteerFallback===false")
+    assert "还有多久" in page.inner_text("#queuedStrip")
+    wait("/其他客户端|占用/.test(document.querySelector('#toast').innerText)")
+    assert ev("""() => {
+      const a=document.querySelector("#toast").getBoundingClientRect();
+      const b=document.querySelector("#queuedStrip").getBoundingClientRect();
+      return a.height>0 && (a.bottom<=b.top || b.bottom<=a.top);
+    }"""), "queue explanation covers the cancel target"
+    wait("typeof fixture.releaseQueueRead==='function'")
+
+    def check_locked(button):
+        assert button.evaluate("el=>el.disabled && el.innerText.includes('取消中')"), "pending cancel should stay locked"
+
+    def tap_cancel(button):
+        assert button.bounding_box()["height"]>=40
+        button.tap()
+        check_locked(button)
+        wait("typeof fixture.finishCancel==='function'")
+
+    tap_cancel(cancel)
+    # Another device queues a second message before the first cancellation
+    # returns. The response was prepared before this new item existed.
+    ev("""fixture.queue.push({id:"other",text:"保留下一条",source:"control",canCancel:true});
+          fixture.staleQueue=fixture.queue.slice();
+          fixture.pushQueue()""")
+    other.wait_for()
+    check_locked(cancel)
+    assert other.is_enabled()
+    ev("fixture.finishCancel('success')")
+    wait("document.querySelector('#toast').innerText.includes('已取消排队')")
+    assert not cancel.count() and other.is_visible()
+    # Release a thread read which captured the queue before the cancellation.
+    ev("fixture.releaseQueueRead()")
+    ev("() => new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done(true))))")
+    assert not cancel.count() and other.is_visible() and other.is_enabled()
+    ev("""fixture.source.fire("queued_turn_event",{threadId:fixture.threads[0].id,
+          queuedTurns:fixture.staleQueue,eventType:"queued"})""")
+    assert not cancel.count() and other.is_visible() and other.is_enabled()
+
+    tap_cancel(other)
+    ev("fixture.finishCancel('offline')")
+    wait("/仍在排队|未确认取消/.test(document.querySelector('#toast').innerText)")
+    assert other.is_enabled() and "已取消排队" not in page.inner_text("#toast")
+    tap_cancel(other)
+    ev("fixture.finishCancel('started')")
+    wait("document.querySelector('#toast').innerText.includes('已开始发送或已移出队列')")
+    assert "已取消排队" not in page.inner_text("#toast")
+    assert ev("fixture.requests.filter(x=>x.route==='/api/thread/queue/cancel').map(x=>x.id)") == ["queued","other","other"]
+    assert ev("fixture.requests.filter(x=>x.route==='/api/thread/queue' && x.text).map(x=>x.text)") == ["还有多久"]
+    assert ev("fixture.requests.filter(x=>x.route==='/api/turn').length===1 && !fixture.errors.length")
+    assert not errors, errors[:2]
+    print(json.dumps({"queueTouch":True,"width":width,"relay":bool(prefix),"ok":True}),flush=True)
+
+
+def check(browser, prefix, width, dark, provider=None, queue=False):
     height = {320:640, 430:932}.get(width, 855) if args.dusk else 855
     ctx = browser.new_context(viewport={"width":width,"height":height}, is_mobile=True, has_touch=True,
                               device_scale_factor=2 if (provider or args.dusk) and args.screens else 1,
@@ -870,6 +967,9 @@ def check(browser, prefix, width, dark, provider=None):
             assert not errors,errors[:2]
             return
         open_chat()
+        if queue:
+            check_queue_touch(page,errors,width,prefix)
+            return
         click("#chatQuotaBtn")
         page.wait_for_selector("#quotaCardsRoot .quota-card")
         card=page.locator("#quotaCardsRoot .quota-card").first.inner_text()
@@ -1095,6 +1195,9 @@ with sync_playwright() as tool:
                 check(browser,*settings)
                 continue
             if not args.gallery_only:
+                check(browser,*settings,queue=True)
+                if args.queue_only:
+                    continue
                 check(browser,*settings)
             for provider in ("codex","antigravity","deepseek"):
                 check(browser,*settings,provider=provider)

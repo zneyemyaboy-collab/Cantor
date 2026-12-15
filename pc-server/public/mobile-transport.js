@@ -63,7 +63,8 @@ export function createMobileTransport({
     try {
       const fetchOpts = {
         credentials: "same-origin", signal: controller.signal, cache: "no-store",
-        ...(replyRoutes.has(path) || path === "/api/delivery/status" || path === "/api/thread/prefs" ? { priority: "high" } : {}),
+        ...(replyRoutes.has(path) || path === "/api/delivery/status" || path === "/api/thread/prefs" ||
+          path === "/api/thread/queue/cancel" ? { priority: "high" } : {}),
         ...(body === undefined
           ? (cachedEtag?.etag ? { headers: { "If-None-Match": cachedEtag.etag } } : {})
           : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
@@ -102,7 +103,8 @@ export function createMobileTransport({
   }
 
   async function get(path) {
-    const limit = path.startsWith("/api/thread/activity?") ? 6_000
+    const limit = path.startsWith("/api/thread/queue?") ? 4_000
+      : path.startsWith("/api/thread/activity?") ? 6_000
       : path.startsWith("/api/thread?") || path.startsWith("/api/thread/file?") ? 30_000
       : path.startsWith("/api/wechat/inbox") ? 5_000 : 15_000;
     // Some GET endpoints consume a token or perform a download. Retry only
@@ -130,7 +132,7 @@ export function createMobileTransport({
   async function post(path, body = {}) {
     if (!deliveryRoutes.has(path)) {
       const timeout = path === "/api/thread/upload" ? 120_000 : path === "/api/wechat/capture" ? 600_000
-        : path === "/api/voice/transcribe" ? 45_000 : 30_000;
+        : path === "/api/thread/queue/cancel" ? 8_000 : path === "/api/voice/transcribe" ? 45_000 : 30_000;
       return request(path, body, timeout);
     }
     const id = makeId();

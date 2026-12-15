@@ -31,6 +31,20 @@ test("direct and relayed mobile reads, posts and status queries keep the selecte
   assert.equal([...t.storageMap.values()][0], "[]");
 });
 
+test("queue cancellation is prioritized and never replayed after a gateway error", async () => {
+  const requests = [];
+  const api = createMobileTransport({
+    base: "/i/queue-test",
+    fetchImpl: async (path, opts) => {
+      requests.push([path, opts.method, opts.priority, JSON.parse(opts.body)]);
+      return new Response("gateway", { status: 502 });
+    },
+  });
+  const entry = { threadId: "test:profile:one", id: "queue-item" };
+  await assert.rejects(api.post("/api/thread/queue/cancel", entry), { status: 502 });
+  assert.deepEqual(requests, [["/i/queue-test/api/thread/queue/cancel", "POST", "high", entry]]);
+});
+
 test("dropped POST responses and transient gateways only retry status, never the command", async () => {
   for (const route of ["/api/thread/new", "/api/turn", "/api/thread/queue", "/api/server-request", "/api/approval"]) {
     for (const status of [0, 408, 502, 503, 504, 530]) {
