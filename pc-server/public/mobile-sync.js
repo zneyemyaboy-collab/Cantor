@@ -3,7 +3,11 @@
 export function createReads() {
   const pending = new Map();
   return {
-    clear() { pending.clear(); },
+    clear({ keepForced } = {}) {
+      const active = pending.get(keepForced);
+      pending.clear();
+      if (active?.force) pending.set(keepForced, active);
+    },
     run(key, force, load) {
       const active = pending.get(key);
       if (active && (!force || active.force)) return active.job;

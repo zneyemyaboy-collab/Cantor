@@ -6,6 +6,7 @@
 
 ### Added
 
+- Keep manual balance refreshes active across profile updates. Indicate when the desktop still needs an upgrade.
 - Get one alert per low-quota period. Stale DeepSeek balances show the last sync time. Scan or tap to open the official API top-up page.
 - Swipe through batches of more than four images or open the full grid. New images are flagged without moving the current page. Page numbers sit closer to wide images. Three portrait images now appear side by side without cropping. Tap an image to download the original.
 - Both HarmonyOS and Android keep separate connections for computers sharing a relay, verify computer identity on automatic failover with exponential recovery backoff, receive system/WeChat shared files and text directly, and guard multi-file uploads and downloads per paired profile.

@@ -187,3 +187,17 @@ test("older pages stay ordered across 20 rolling windows, repeated cursors, fail
     assert.equal(history.pending,false);
   }
 });
+
+test("profile pushes keep an explicit quota refresh, but invalidate older automatic reads", async () => {
+  const requests = createReads();
+  const gate = Promise.withResolvers();
+  const read = async current => { await gate.promise; return current(); };
+  const before = requests.run("quota", false, read);
+  const models = requests.run("models", true, read);
+  requests.clear({ keepForced: "quota" });
+  const manual = requests.run("quota", true, read);
+  requests.clear({ keepForced: "quota" });
+  assert.equal(requests.run("quota", false, assert.fail), manual);
+  gate.resolve();
+  assert.deepEqual(await Promise.all([before, models, manual]), [false, false, true]);
+});
