@@ -1,0 +1,115 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { balanceTime, createMobileBalance } from "../public/mobile-balance.js";
+
+const at = 1_700_000_000;
+const old = {
+  provider: "deepseek", profileId: "default", available: true, source: "dsh-snapshot",
+  primary: { id: "dsh-bal-deepseek-official", windowKind: "balance", amountText: "¥7.82" },
+  credits: { updatedAt: at - 3650, formatted: "¥7.82" },
+};
+const sample = { instanceId: "demo", quotas: [old] };
+const current = { ok: true, instanceId: "demo", totalBalance: "-0.01", currency: "CNY", updatedAt: at };
+
+test("a legacy desktop supplies a new timestamp on every manual tap, even when the amount is unchanged", async () => {
+  let time = at, calls = 0;
+  const controller = createMobileBalance({
+    now: () => time * 1000,
+    post: async (route, body) => {
+      assert.equal(route, "/apps/cantor-harness-balance/api/balance");
+      assert.deepEqual(body, { instanceId: "demo", ifStale: calls === 0 });
+      calls++;
+      return { ...current, updatedAt: time };
+    },
+  });
+  controller.bind(sample);
+  assert.equal(controller.active, true);
+  await controller.read(false);
+  const first = controller.merge(old);
+  assert.equal(first.credits.formatted, "−¥0.01");
+  assert.equal(first.statusTone, "low");
+  assert.equal(first.primary.amountText, first.summaryText);
+  assert.equal(first.balanceRefreshed, true);
+  assert.equal(first.stale, false);
+  assert.equal(controller.read(false), undefined);
+  time += 2;
+  const job = controller.read(true);
+  assert.equal(controller.read(true), job);
+  await job;
+  controller.bind(sample);
+  assert.equal(controller.merge(old).credits.updatedAt, at + 2);
+  assert.equal(calls, 2);
+  time += 300;
+  assert.equal(controller.merge(old).stale, true);
+  assert.equal(controller.merge(old).statusTone, "unknown");
+  assert.equal(old.credits.formatted, "¥7.82");
+});
+
+test("scope is limited to one official default legacy profile; native or ambiguous profiles disable it", async () => {
+  const controller = createMobileBalance({ post: () => current, now: () => at * 1000 });
+  controller.bind(sample);
+  await controller.read(true);
+  for (const other of [{ accountLabel: "Other" }, { accountId: "other" }, { workspaceId: "other" }, { provider: "codex" }]) {
+    const row = { ...old, ...other };
+    assert.equal(controller.merge(row), row);
+  }
+  const cases = [
+    undefined, {}, { instanceId: "demo" }, { quotas: [old] }, { ...sample, quotaAlertMode: "episode" },
+    { ...sample, quotas: [old, old] },
+    ...[{ profileId: "other" }, { available: false }, { source: "none" }, { primary: {} },
+       { canRefreshBalance: false }, { canRefreshBalance: true }].map(p => ({ ...sample, quotas: [{ ...old, ...p }] })),
+  ];
+  for (const data of cases) {
+    controller.bind(data);
+    assert.equal(controller.active, false);
+    assert.equal(controller.read(true), undefined);
+    assert.equal(controller.merge(old), old);
+  }
+});
+
+test("a late background reply loses to explicit refresh, a switched host and fresher desktop data", async () => {
+  const gate = Promise.withResolvers();
+  const controller = createMobileBalance({
+    now: () => at * 1000,
+    post: (path, body) => body.ifStale ? gate.promise : { ...current, totalBalance: "0.00" },
+  });
+  controller.bind(sample);
+  const slow = controller.read(false);
+  await controller.read(true);
+  gate.resolve({ ...current, totalBalance: "99.00" });
+  await slow;
+  assert.equal(controller.merge(old).credits.formatted, "¥0.00");
+  const newer = { ...old, credits: { updatedAt: at + 1, formatted: "¥8.00" } };
+  assert.equal(controller.merge(newer), newer);
+  const switchHost = controller.read(true);
+  controller.bind({ ...sample, instanceId: "another" });
+  await switchHost;
+  assert.equal(controller.merge(old), old);
+});
+
+test("invalid, absent, late or failed responses preserve the genuine amount as stale; a new read recovers", async () => {
+  let reply = current;
+  const controller = createMobileBalance({
+    now: () => at * 1000,
+    post: () => { if (!reply) throw Error("gateway"); return reply; },
+  });
+  controller.bind(sample);
+  await controller.read(true);
+  for (const bad of [null, ...[{ ok: false }, { currency: "EUR" }, { totalBalance: "NaN" },
+       { updatedAt: at - 1 }, { updatedAt: at + 65 }, { instanceId: "another" }].map(p => ({ ...current, ...p }))]) {
+    reply = bad;
+    await controller.read(true);
+    const q = controller.merge(old);
+    assert.equal(q.credits.formatted, "−¥0.01");
+    assert.equal(q.balanceRefreshed, false);
+    assert.equal(q.stale, true);
+  }
+  reply = { ...current, totalBalance: "9.85", currency: "USD" };
+  await controller.read(true);
+  assert.equal(controller.merge(old).credits.formatted, "$9.85");
+  assert.equal(controller.merge(old).statusTone, "ok");
+  assert.equal(controller.merge(old).stale, false);
+  assert.match(balanceTime(at, at * 1000), /\d{2}:\d{2}:\d{2}/);
+  assert.notEqual(balanceTime(at, at * 1000), balanceTime(at, (at + 86400) * 1000));
+  assert.equal(balanceTime(0), "同步时间未知");
+});

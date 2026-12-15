@@ -31,22 +31,37 @@ async function loadUsage() {
 }
 
 export async function apply(ctx) {
-  try {
-    const { UsageService } = await loadUsage();
-    const providers = ctx.llm.listProviders().filter(p => p.id === "deepseek-official");
-    if (providers.length !== 1) return;
-    const llm = { listProviders: () => providers, listConfigurableProviders: () => [] };
-    const view = { get: (key) => key === "llm" ? llm : ctx.get(key) };
-    // Use only the plugin's one-shot API. No start(), periodic polling, ledger or snapshot writes.
-    const usage = new UsageService(view, { pollIntervalSec: 60, retainDays: 180 });
-    await usage.refresh();
-    const row = usage.overview().providers.find(p => p.provider === "deepseek-official");
-    if (!row?.balance || row.error || !row.balanceSupported) return;
-    const { currency, totalBalance, updatedAt } = row.balance;
-    if (!/^(CNY|USD)$/.test(currency) || !/^-?\d+(?:\.\d+)?$/.test(String(totalBalance))) return;
-    if (!Number.isSafeInteger(updatedAt)) return;
-    process.stdout.write(`CANTOR_BALANCE ${currency} ${totalBalance} ${updatedAt}\n`);
-  } catch {
-    // Do not relay exception text, provider configuration or other host data.
+  if (typeof process.send !== "function") return;
+  const { UsageService } = await loadUsage();
+  const reply = msg => {
+    if (process.connected) process.send(msg, () => {});
+  };
+  let busy = false;
+  async function handle(msg) {
+    if (msg?.type !== "cantor:balance" || !Number.isSafeInteger(msg.id) || busy) return;
+    busy = true;
+    let line = "";
+    try {
+      const providers = ctx.llm.listProviders().filter(p => p.id === "deepseek-official");
+      if (providers.length !== 1) return;
+      const llm = { listProviders: () => providers, listConfigurableProviders: () => [] };
+      const view = { get: key => key === "llm" ? llm : ctx.get(key) };
+      // Fresh one-shot view. No start(), periodic polling, ledger or snapshot writes.
+      const usage = new UsageService(view, { pollIntervalSec: 60, retainDays: 180 });
+      await usage.refresh();
+      const row = usage.overview().providers.find(p => p.provider === "deepseek-official");
+      if (!row?.balance || row.error || !row.balanceSupported) return;
+      const { currency, totalBalance, updatedAt } = row.balance;
+      if (!/^(CNY|USD)$/.test(currency) || !/^-?\d+(?:\.\d+)?$/.test(String(totalBalance))) return;
+      if (Number.isSafeInteger(updatedAt)) line = `CANTOR_BALANCE ${currency} ${totalBalance} ${updatedAt}`;
+    } catch {
+      // Never relay exception text, provider configuration or other host data.
+    } finally {
+      busy = false;
+      reply({ type: "cantor:balance-result", id: msg.id, line });
+    }
   }
+  process.on("message", handle);
+  ctx.on("dispose", () => process.off("message", handle));
+  reply({ type: "cantor:balance-ready" });
 }
