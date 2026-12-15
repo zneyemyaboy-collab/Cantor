@@ -1,3 +1,4 @@
+import { createQuotaMonitor, quotaWarningText } from "../public/quota-alerts.js";
 import { createHmac, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { basename, resolve } from "node:path";
@@ -325,9 +326,8 @@ export class MobileNotificationService {
   #seenDedupeKeys = new Map();
   #lastThreadIssueAt = new Map();
   #lastProfileState = new Map();
-  #lastQuotaAlertAt = new Map();
+  #observeQuota = createQuotaMonitor();
   #profileStateSeeded = false;
-  #quotaSeeded = false;
   #lastWebhookStatus = null;
 
   constructor({
@@ -828,6 +828,10 @@ export class MobileNotificationService {
       const prev = this.#lastProfileState.get(key);
       this.#lastProfileState.set(key, { status: nextStatus, reasonCode });
 
+      if (p.quota) {
+        const n = this.#checkSingleQuotaAlert({ ...p.quota, provider: p.provider, profileId: p.quota.profileId || p.id });
+        if (n) emitted = n;
+      }
       if (firstPass) continue;
       const wasOk = !prev || prev.status === "healthy" || prev.status === "unknown";
       const becameBad = (nextStatus === "cooldown" || nextStatus === "unavailable")
@@ -850,99 +854,28 @@ export class MobileNotificationService {
         if (n) emitted = n;
       }
 
-      if (p.quota) {
-        const qn = this.#checkSingleQuotaAlert(p.provider, p.quota);
-        if (qn) emitted = qn;
-      }
     }
-    this.#quotaSeeded = true;
     return emitted;
   }
 
   handleQuotaSnapshot(quotas = []) {
-    const list = Array.isArray(quotas) ? quotas : [];
-    const firstPass = !this.#quotaSeeded;
-    this.#quotaSeeded = true;
-    if (firstPass) {
-      for (const q of list) this.#seedQuotaKey(q);
-      return null;
-    }
     let emitted = null;
-    for (const q of list) {
-      const n = this.#checkSingleQuotaAlert(q?.provider, q);
-      if (n) emitted = n;
+    for (const q of Array.isArray(quotas) ? quotas : []) {
+      const notice = this.#checkSingleQuotaAlert(q);
+      if (notice) emitted = notice;
     }
     return emitted;
   }
 
-  #seedQuotaKey(q) {
-    if (!q || !q.provider) return;
-    const nowMs = this.#now();
-    const threshold = this.#config.quotaLowThreshold;
-    if (threshold <= 0) return;
-    const buckets = Array.isArray(q.buckets) ? q.buckets : [];
-    for (const b of buckets) {
-      const bKey = `${q.provider}:${b.label || b.windowKind || "primary"}`;
-      if (b.windowKind === "balance" && q.statusTone === "low") {
-        this.#lastQuotaAlertAt.set(`${bKey}:low`, nowMs);
-      } else if (typeof b.remainingPercent === "number" && b.remainingPercent <= threshold) {
-        const level = b.remainingPercent <= 0 ? "empty" : "low";
-        this.#lastQuotaAlertAt.set(`${bKey}:${level}`, nowMs);
-      }
-    }
-  }
-
-  #checkSingleQuotaAlert(provider, q) {
-    const threshold = this.#config.quotaLowThreshold;
-    if (!q || threshold <= 0) return null;
-    const prov = String(provider || q.provider || "").trim();
-    if (!prov) return null;
-    const pName = providerDisplayName(prov);
-    const nowMs = this.#now();
-    const buckets = Array.isArray(q.buckets) ? q.buckets : [];
-
-    for (const b of buckets) {
-      const bLabel = String(b.label || "当前窗口").trim();
-      const bKey = `${prov}:${bLabel}`;
-      if (b.windowKind === "balance") {
-        if (q.statusTone === "low") {
-          const alertKey = `${bKey}:low`;
-          const lastAt = this.#lastQuotaAlertAt.get(alertKey) || 0;
-          if (nowMs - lastAt >= 3_600_000) {
-            this.#lastQuotaAlertAt.set(alertKey, nowMs);
-            return this.#emitNotice({
-              kind: "model_issue",
-              severity: "urgent",
-              title: `账户余额不足 · ${pName}`,
-              body: `${bLabel}当前仅剩 ${b.amountText || q.summaryText || "低余额"}，请及时充值避免中断`,
-              provider: prov,
-              dedupeKey: `quota:${alertKey}:${Math.floor(nowMs / 3_600_000)}`,
-            }, { ttlMs: 3_600_000 });
-          }
-        }
-        continue;
-      }
-
-      if (typeof b.remainingPercent === "number" && Number.isFinite(b.remainingPercent)) {
-        const pct = Math.round(b.remainingPercent);
-        if (pct <= threshold) {
-          const level = pct <= 0 ? "empty" : "low";
-          const alertKey = `${bKey}:${level}`;
-          const lastAt = this.#lastQuotaAlertAt.get(alertKey) || 0;
-          if (nowMs - lastAt >= 3_600_000) {
-            this.#lastQuotaAlertAt.set(alertKey, nowMs);
-            return this.#emitNotice({
-              kind: "model_issue",
-              severity: "urgent",
-              title: pct <= 0 ? `模型额度已耗尽 · ${pName}` : `模型额度告急 · ${pName}`,
-              body: `${bLabel}剩余 ${pct}%${b.resetAtText ? `（预计 ${b.resetAtText} 重置）` : ""}`,
-              provider: prov,
-              dedupeKey: `quota:${alertKey}:${Math.floor(nowMs / 3_600_000)}`,
-            }, { ttlMs: 3_600_000 });
-          }
-        }
-      }
-    }
-    return null;
+  #checkSingleQuotaAlert(q) {
+    const warning = this.#observeQuota(q, this.#config.quotaLowThreshold);
+    if (!warning) return null;
+    return this.#emitNotice({
+      kind: "model_issue",
+      severity: "urgent",
+      ...quotaWarningText(warning, providerDisplayName(q.provider), q.summaryText),
+      provider: q.provider,
+      dedupeKey: `quota:v2:${q.provider}:${randomUUID()}`,
+    });
   }
 }

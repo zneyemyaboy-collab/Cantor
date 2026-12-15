@@ -1,3 +1,4 @@
+import { supportsHarnessBalance, readHarnessBalance } from "./deepseek-balance.mjs";
 import { open, readdir, readFile, stat } from "node:fs/promises";
 import os from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -519,6 +520,9 @@ export class QuotaService {
   #homeDir;
   #cockpitDir;
   #grokAppDir;
+  #deepseekBalanceReader;
+  #deepseekLast = null;
+  #balanceFlight = null;
   #codexQuotaReader;
   #claudeQuotaReader;
   #antigravityDaemonReader;
@@ -537,6 +541,7 @@ export class QuotaService {
     homeDir = resolveUserHome(env, process.platform, os.homedir()),
     cockpitDir = "",
     grokAppDir = "",
+    deepseekBalanceReader = null,
     codexQuotaReader = null,
     claudeQuotaReader = null,
     antigravityDaemonReader = null,
@@ -548,6 +553,7 @@ export class QuotaService {
     this.#homeDir = resolve(homeDir);
     this.#cockpitDir = resolve(cockpitDir || join(this.#homeDir, ".antigravity_cockpit"));
     this.#grokAppDir = resolve(grokAppDir || join(this.#homeDir, "Library", "Application Support", "com.grokapp.grok-app"));
+    this.#deepseekBalanceReader = deepseekBalanceReader;
     this.#codexQuotaReader = codexQuotaReader;
     this.#claudeQuotaReader = claudeQuotaReader;
     this.#antigravityDaemonReader = antigravityDaemonReader;
@@ -557,7 +563,29 @@ export class QuotaService {
     this.#nowFn = nowFn;
   }
 
-  async collectAll(profiles = [], { refresh = false } = {}) {
+  async collectAll(profiles = [], { refresh = false, refreshBalance = refresh } = {}) {
+    // A Harness cold start should never block session discovery or unrelated
+    // rate-limit pushes. Only explicit balance refreshes wait for this job.
+    const profile = refreshBalance && refresh
+      ? profiles.find(p => p.provider === "deepseek" && p.id === "default" && p.installed && !p.customConfigured && !p.health?.disabled)
+      : null;
+    const reader = profile && this.#balanceReader(profile);
+    let balanceRead = null;
+    if (reader) {
+      const home = resolve(this.#env.DSH_HOME || join(this.#homeDir, ".dsh"));
+      const key = JSON.stringify([home, profile.executable || "", profileAuthSig(profile)]);
+      if (this.#balanceFlight?.key !== key) {
+        const started = Math.floor(this.#nowFn() / 1000);
+        const job = Promise.resolve().then(() => reader(profile, this.#env, home))
+          .catch(() => null)
+          .then(value => ({ started, value }))
+          .finally(() => {
+            if (this.#balanceFlight?.job === job) this.#balanceFlight = null;
+          });
+        this.#balanceFlight = { key, job };
+      }
+      balanceRead = await this.#balanceFlight.job;
+    }
     const nowMs = this.#nowFn();
     const signature = JSON.stringify(profiles.map(p => [p.provider, p.id, profileAuthSig(p), p.installed, p.health?.disabled]));
     const changedAuthKeys = new Set();
@@ -595,18 +623,18 @@ export class QuotaService {
       }
     }
 
-    if (this.#inFlight?.signature === signature && (!refresh || this.#inFlight.refresh)) {
+    if (this.#inFlight?.signature === signature && (!refresh || (this.#inFlight.refresh && this.#inFlight.balanceRead === balanceRead))) {
       return this.#inFlight.run;
     }
     const version = ++this.#readVersion;
-    const run = this.#collectFresh(profiles, { refresh, nowMs, changedAuthKeys, version }).finally(() => {
+    const run = this.#collectFresh(profiles, { refresh, balanceRead, nowMs, changedAuthKeys, version }).finally(() => {
       if (this.#inFlight?.run === run) this.#inFlight = null;
     });
-    this.#inFlight = { run, signature, refresh };
+    this.#inFlight = { run, signature, refresh, balanceRead };
     return run;
   }
 
-  async #collectFresh(profiles, { refresh, nowMs, changedAuthKeys = new Set(), version }) {
+  async #collectFresh(profiles, { refresh, balanceRead, nowMs, changedAuthKeys = new Set(), version }) {
     const [codexAccounts, claudeAccounts, grokAccounts, agyAccounts] = await Promise.all([
       readCockpitAccountRows(join(this.#cockpitDir, "codex_accounts.sqlite")),
       readCockpitAccountRows(join(this.#cockpitDir, "claude_accounts.sqlite")),
@@ -639,6 +667,8 @@ export class QuotaService {
     }));
 
     const ctx = {
+      balanceRead,
+      version,
       nowMs,
       nowSec: Math.floor(nowMs / 1000),
       refresh,
@@ -714,77 +744,58 @@ export class QuotaService {
     }
   }
 
+  #balanceReader(profile) {
+    if (this.#deepseekBalanceReader) return this.#deepseekBalanceReader;
+    return this.#homeDir === resolve(resolveUserHome(this.#env)) && supportsHarnessBalance(profile, this.#env)
+      ? readHarnessBalance : null;
+  }
+
   async #collectDeepSeek(profile, base, ctx) {
-    const homeDir = resolveUserHome(this.#env, process.platform, os.homedir());
-    const snapPath = join(homeDir, ".dsh", "dsh-usage", "provider-snapshots.json");
-    const parsed = await readJsonSafe(snapPath);
-    if (!parsed || typeof parsed !== "object") return base;
-
-    const providers = parsed.providers && typeof parsed.providers === "object" ? parsed.providers : {};
-    const balances = [];
-    for (const [key, entry] of Object.entries(providers)) {
-      if (!/deepseek/i.test(key)) continue;
-      const bal = entry?.balance;
-      if (!bal || bal.totalBalance === undefined || bal.totalBalance === null) continue;
-      const rawNum = Number(bal.totalBalance);
-      if (!Number.isFinite(rawNum)) continue;
-      const currency = String(bal.currency || "CNY").toUpperCase();
-      const symbol = currency === "CNY" ? "¥" : (currency === "USD" ? "$" : `${currency} `);
-      const formatted = `${symbol}${rawNum.toFixed(2)}`;
-      const updatedMs = Number(bal.updatedAt || entry?.updatedAt || 0);
-      balances.push({
-        key,
-        label: key === "deepseek-official" ? "账户余额" : `${entry?.displayName || key} 余额`,
-        currency,
-        amount: rawNum,
-        formatted,
-        updatedSec: updatedMs > 10_000_000_000 ? Math.floor(updatedMs / 1000) : (updatedMs || ctx.nowSec),
-      });
+    if (profile.id !== "default" || profile.customConfigured || profile.health?.disabled) return base;
+    const dshHome = resolve(this.#env.DSH_HOME || join(this.#homeDir, ".dsh"));
+    const reader = this.#balanceReader(profile);
+    const key = JSON.stringify([dshHome, profile.executable || "", profileAuthSig(profile)]);
+    const result = { ...base, canRefreshBalance: Boolean(reader), balanceRefreshed: false };
+    const normalize = (value, source) => {
+      if (!value || !/^-?\d{1,12}(?:\.\d{1,12})?$/.test(String(value.totalBalance))) return null;
+      const currency = String(value.currency || "CNY").toUpperCase();
+      if (!["CNY", "USD"].includes(currency)) return null;
+      const amount = Number(value.totalBalance);
+      const time = Number(value.updatedAt);
+      const at = Math.floor(time > 10_000_000_000 ? time / 1000 : time);
+      const updatedAt = at > 0 && at <= Math.floor(this.#nowFn() / 1000) + 60 ? at : 0;
+      return { source, currency, amount, updatedAt };
+    };
+    const parsed = await readJsonSafe(join(dshHome, "dsh-usage", "provider-snapshots.json"));
+    const entry = parsed?.providers?.["deepseek-official"];
+    let balance = entry?.balanceSupported === false ? null : normalize(entry?.balance, "dsh-snapshot");
+    const cached = this.#deepseekLast;
+    if (cached?.key === key && cached.balance.updatedAt >= (balance?.updatedAt || 0)) balance = cached.balance;
+    if (ctx.balanceRead) {
+      const live = normalize(ctx.balanceRead.value, "dsh-usage");
+      if (live?.updatedAt && live.updatedAt >= ctx.balanceRead.started - 1 && live.updatedAt >= (balance?.updatedAt || 0)) {
+        result.balanceRefreshed = true;
+        balance = live;
+      }
     }
-
-    if (!balances.length && typeof parsed.spendWatch?.lastBalanceCny === "number" && Number.isFinite(parsed.spendWatch.lastBalanceCny)) {
-      const amt = parsed.spendWatch.lastBalanceCny;
-      balances.push({
-        key: "deepseek-official",
-        label: "账户余额",
-        currency: "CNY",
-        amount: amt,
-        formatted: `¥${amt.toFixed(2)}`,
-        updatedSec: ctx.nowSec,
-      });
-    }
-
-    if (!balances.length) return base;
-    const primaryBal = balances[0];
-    const buckets = balances.map((b) => ({
-      id: `dsh-bal-${b.key}`,
-      windowKind: "balance",
-      label: b.label,
-      remainingPercent: null,
-      usedPercent: null,
-      resetsAt: null,
-      detail: b.formatted,
-      amountText: b.formatted,
-      currency: b.currency,
-    }));
-    const statusTone = primaryBal.amount <= 1 ? "low" : (primaryBal.amount <= 5 ? "warn" : "ok");
+    const failed = Boolean(ctx.balanceRead && !result.balanceRefreshed);
+    if (!balance) return { ...result, stale: true, updatedAt: 0 };
+    const { source, currency, amount, updatedAt } = balance;
+    const priorFailure = !ctx.balanceRead && cached?.key === key && cached.failed && cached.balance.updatedAt >= updatedAt;
+    if (ctx.version === this.#readVersion) this.#deepseekLast = { key, balance, failed: failed || priorFailure };
+    const stale = Boolean(failed || priorFailure || !updatedAt || this.#nowFn() - updatedAt * 1000 >= 300_000 ||
+      (source === "dsh-snapshot" && entry?.balanceError));
+    const formatted = `${amount < 0 ? "−" : ""}${currency === "USD" ? "$" : "¥"}${Math.abs(amount).toFixed(2)}`;
+    const primary = {
+      id: "dsh-bal-deepseek-official", windowKind: "balance", label: "账户余额", remainingPercent: null,
+      usedPercent: null, resetsAt: null, detail: formatted, amountText: formatted, currency,
+    };
     return {
-      ...base,
-      available: true,
-      planLabel: "按量计费",
-      statusTone,
-      primary: buckets[0],
-      buckets,
-      windows: buildQuotaWindows([]),
-      credits: {
-        currency: primaryBal.currency,
-        totalBalance: primaryBal.amount.toFixed(2),
-        formatted: primaryBal.formatted,
-        updatedAt: primaryBal.updatedSec,
-      },
-      summaryText: primaryBal.formatted,
-      updatedAt: primaryBal.updatedSec || ctx.nowSec,
-      source: "dsh-snapshot",
+      ...result, source, stale, updatedAt, planLabel: "按量计费",
+      statusTone: stale ? "unknown" : amount <= 1 ? "low" : amount <= 5 ? "warn" : "ok",
+      primary, buckets: [primary],
+      credits: { currency, totalBalance: amount.toFixed(2), formatted, updatedAt },
+      summaryText: formatted,
     };
   }
 

@@ -1409,6 +1409,7 @@ export async function createAgentControlServer({
         notificationService.handleQuotaSnapshot(quotaSummary?.quotas);
         sendJson(response, 200, {
           ...quotaSummary,
+          quotaAlertMode: "episode",
           instanceId: identity.instanceId,
           label: identity.label,
         }, { requestId });
@@ -1421,6 +1422,7 @@ export async function createAgentControlServer({
         notificationService.handleQuotaSnapshot(quotaSummary?.quotas);
         sendJson(response, 200, {
           ...quotaSummary,
+          quotaAlertMode: "episode",
           instanceId: identity.instanceId,
           label: identity.label,
         }, { requestId });

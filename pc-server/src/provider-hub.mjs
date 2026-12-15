@@ -2718,12 +2718,12 @@ export class ProviderHub {
     return (await this.#collectProfileGroups()).flatMap((group) => group.profiles);
   }
 
-  async listProvidersAndProfiles({ refreshQuotas = false } = {}) {
+  async listProvidersAndProfiles({ refreshQuotas = false, refreshBalance = false } = {}) {
     const profileGroups = await this.#collectProfileGroups();
     const providers = profileGroups.map((g) => g.provider);
     const rawProfiles = profileGroups.flatMap((g) => g.profiles);
     const quotaResult = this.#quotaService
-      ? await this.#quotaService.collectAll(rawProfiles, { refresh: refreshQuotas }).catch(() => null)
+      ? await this.#quotaService.collectAll(rawProfiles, { refresh: refreshQuotas, refreshBalance }).catch(() => null)
       : null;
     const quotaByKey = quotaResult?.byKey || {};
     const profiles = rawProfiles.map((p) => {
@@ -2846,7 +2846,7 @@ export class ProviderHub {
   }
 
   async listQuotas({ refresh = false } = {}) {
-    const summary = await this.listProvidersAndProfiles({ refreshQuotas: refresh });
+    const summary = await this.listProvidersAndProfiles({ refreshQuotas: refresh, refreshBalance: refresh });
     if (refresh) {
       this.#broadcast("profiles_updated", summary);
     }
