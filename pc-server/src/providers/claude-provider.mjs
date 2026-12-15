@@ -345,8 +345,6 @@ export function normalizeClaudeRateLimitInfo(raw, observedAtMs = Date.now()) {
   return { normalized, fiveHour, sevenDay };
 }
 
-const CLAUDE_QUOTA_PROBE_MIN_INTERVAL_MS = 5 * 60 * 1000;
-
 export class ClaudeProvider {
   id = "claude";
   label = "Claude Code";
@@ -358,7 +356,6 @@ export class ClaudeProvider {
   #knownSessions = new Map();
   #defaultModelByProfile = new Map();
   #rateLimitsByProfile = new Map();
-  #quotaProbeInflight = new Map();
   #rateLimitsLoaded = false;
   #rateLimitsLoadPromise = null;
   #pendingLimitEvents = new Set();
@@ -622,16 +619,10 @@ export class ClaudeProvider {
 
   async readRateLimits(profileId = "default", { refresh = false } = {}) {
     await this.#ensureRateLimitsLoaded();
-    const cached = this.#rateLimitsByProfile.get(profileId) || null;
-    const staleMs = Date.now() - (Number(cached?.updatedAtMs) || 0);
-    if (refresh && staleMs > CLAUDE_QUOTA_PROBE_MIN_INTERVAL_MS) {
-      // 登录态测通不发消息，拿不到 rate_limit_event；手动刷新额度时发一条最小请求补采。
-      const profile = await this.#getProfile(profileId).catch(() => null);
-      if (profile) {
-        await (this.#quotaProbeInflight.get(profileId) ?? this.#probeQuota(profile));
-      }
-    }
-    return this.#rateLimitsByProfile.get(profileId) || cached;
+    // Quota reads must never create a Claude conversation. Only use
+    // observed CLI events, including events that are still being persisted.
+    if (refresh) await Promise.allSettled([...this.#pendingLimitEvents]);
+    return this.#rateLimitsByProfile.get(profileId) || null;
   }
 
   async refreshProfiles() {
@@ -798,23 +789,6 @@ export class ClaudeProvider {
       ...item,
       profileId,
     }));
-  }
-
-  #probeQuota(profile) {
-    const task = probeClaudeProfile({
-      configDir: this.#configDirFor(profile),
-      env: this.#env,
-      timeoutMs: 20_000,
-      profile,
-      sendMessage: true,
-    })
-      .then((res) => (res?.rateLimitInfo
-        ? this.#recordRateLimitEvent(profile.id, res.rateLimitInfo, Date.now())
-        : null))
-      .catch(() => null)
-      .finally(() => this.#quotaProbeInflight.delete(profile.id));
-    this.#quotaProbeInflight.set(profile.id, task);
-    return task;
   }
 
   async probeProfile(profileId = "default", { timeoutMs = 12_000 } = {}) {
@@ -1216,7 +1190,7 @@ export class ClaudeProvider {
 
   async close() {
     await this.#runner.close();
-    await Promise.allSettled([...this.#pendingLimitEvents, ...this.#quotaProbeInflight.values()]);
+    await Promise.allSettled([...this.#pendingLimitEvents]);
     await this.#limitWrites;
   }
 }

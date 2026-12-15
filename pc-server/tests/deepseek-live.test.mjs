@@ -116,3 +116,18 @@ test("the local app is instance scoped, never exports credentials, and never rep
   await app.close();
   assert.deepEqual(await readdir(appsDir), []);
 });
+
+test("switching the official account on the same machine drops the warm Harness process", async () => {
+  const workers = [];
+  const read = createHarnessReader({ start: () => {
+    const child = fakeChild((_, send) => send("CANTOR_BALANCE CNY 0.44 1700000001000"));
+    workers.push(child);
+    return child;
+  }});
+  const query = accountId => read({ id: "default", account: {accountId} }, {}, "/demo");
+  await query("first");
+  await query("second");
+  assert.equal(workers.length, 2);
+  assert.equal(workers[0].connected, false);
+  read.close();
+});

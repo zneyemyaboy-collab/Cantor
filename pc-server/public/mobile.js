@@ -1,4 +1,4 @@
-import { createMobileBalance, balanceTime } from "./mobile-balance.js";
+import { createMobileBalance, balanceTime, readQuotaSnapshot } from "./mobile-balance.js";
 import { createQuotaMonitor, quotaWarningText, isLegacyQuotaNotice, isOldBalance } from "./quota-alerts.js";
 import { createHistory, createReads, createRefreshTimer, quotaFor, retainQuota, sameDraft, canQueueAfterSteer } from "./mobile-sync.js";
 import { fitsShare, unpackShare } from "./mobile-share.js";
@@ -104,6 +104,7 @@ const mobileApi = createMobileTransport({ base: connectionBase });
 const mobileBalance = createMobileBalance({ post: apiPost });
 let balanceQuery = null;
 let quotaInstance = "";
+let readOnlyRefresh = false;
 const NOTIFY_STORAGE_KEY = "ar-notify-v1" + connectionBase;
 const NOTIFY_RECENT_KEY = "ar-notify-recent-v1" + connectionBase;
 const DEFAULT_NOTIFY_PREFS = {
@@ -1185,12 +1186,13 @@ async function refreshQuotas({ force = false } = {}) {
       }) : null;
       let data;
       try {
-        data = force ? await apiPost("/api/quotas/refresh", {}) : await apiGet("/api/quotas");
+        data = await readQuotaSnapshot({ get: apiGet, post: apiPost, force, readOnlyRefresh });
       } catch (error) {
         if (early && await early && current()) return "DeepSeek 余额已更新，其他额度刷新失败";
         throw error;
       }
       if (!current() || !Array.isArray(data?.quotas)) return;
+      readOnlyRefresh = data.quotaRefreshMode === "read-only";
       mobileBalance.bind(data);
       if (mobileBalance.active && (force || showing())) {
         const reuse = early && prior === mobileBalance.key;
@@ -1205,7 +1207,7 @@ async function refreshQuotas({ force = false } = {}) {
       if (balanceQuery === handle) balanceQuery = null;
       displayQuotaSnapshot(data);
       const ds = quotaFor(state.quotas, "deepseek", activeProfile("deepseek"));
-      if (!force && showing() && !mobileBalance.active && ds?.canRefreshBalance &&
+      if (!force && showing() && readOnlyRefresh && ds?.canRefreshBalance &&
           (!ds.credits || ds.stale) && Date.now() - state.lastBalanceReadAt > 60_000) {
         void refreshQuotas({ force: true });
       }
@@ -1215,6 +1217,9 @@ async function refreshQuotas({ force = false } = {}) {
       if ((!ds && (hadBalance || state.quotas.some(q => q.provider === "deepseek"))) ||
           (ds && (!ds.credits || ds.stale || (force && ds.balanceRefreshed !== true)))) {
         return "未取得新的 DeepSeek 余额";
+      }
+      if (force && !readOnlyRefresh) {
+        return ds?.balanceRefreshed ? "DeepSeek 余额已更新" : "已读取最近的额度记录";
       }
       return "额度已更新";
     } finally {

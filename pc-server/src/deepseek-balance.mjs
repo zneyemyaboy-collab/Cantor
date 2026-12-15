@@ -5,6 +5,14 @@ import { join, resolve } from "node:path";
 
 const plugin = new URL("./deepseek-balance-plugin.mjs", import.meta.url);
 
+// Scope the worker and the last known balance to the very same profile.
+export function balanceProfileKey(profile) {
+  const account = profile?.account;
+  return JSON.stringify([profile?.id, profile?.executable, profile?.identityLabel, account?.label,
+    account?.authFingerprint, account?.accountId, account?.email, account?.workspaceId,
+    Boolean(profile?.installed), Boolean(profile?.customConfigured), Boolean(profile?.health?.disabled)]);
+}
+
 export function supportsHarnessBalance(profile, env) {
   if (process.platform !== "win32" || !env.LOCALAPPDATA || !profile?.installed ||
       profile.health?.disabled || profile.id !== "default" || profile.customConfigured) return false;
@@ -123,7 +131,7 @@ export function createHarnessReader({ start = launch, timeoutMs = 24_000, idleMs
   }
 
   function read(profile, env, home) {
-    const key = JSON.stringify([profile?.id, profile?.executable, home, profile?.account?.authFingerprint]);
+    const key = JSON.stringify([home, balanceProfileKey(profile)]);
     if (worker && worker.key !== key) stop(worker);
     if (worker?.pending) return worker.pending.promise;
     const w = worker ??= { key };

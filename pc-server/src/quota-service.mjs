@@ -1,4 +1,4 @@
-import { supportsHarnessBalance, readHarnessBalance } from "./deepseek-balance.mjs";
+import { balanceProfileKey, supportsHarnessBalance, readHarnessBalance } from "./deepseek-balance.mjs";
 import { open, readdir, readFile, stat } from "node:fs/promises";
 import os from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -335,6 +335,7 @@ function extractCodexReachedType(rl, byLimit) {
 
 function profileAuthSig(profile) {
   if (!profile) return "";
+  if (profile.provider === "deepseek") return balanceProfileKey(profile);
   const fp = String(profile.account?.authFingerprint || "").trim();
   const accId = String(profile.account?.accountId || "").trim();
   const email = String(profile.account?.email || "").trim().toLowerCase();
@@ -523,6 +524,8 @@ export class QuotaService {
   #deepseekBalanceReader;
   #deepseekLast = null;
   #balanceFlight = null;
+  #balanceIdentity = "";
+  #balanceAttempt = 0;
   #codexQuotaReader;
   #claudeQuotaReader;
   #antigravityDaemonReader;
@@ -564,28 +567,49 @@ export class QuotaService {
   }
 
   async collectAll(profiles = [], { refresh = false, refreshBalance = refresh } = {}) {
-    // A Harness cold start should never block session discovery or unrelated
-    // rate-limit pushes. Only explicit balance refreshes wait for this job.
-    const profile = refreshBalance && refresh
-      ? profiles.find(p => p.provider === "deepseek" && p.id === "default" && p.installed && !p.customConfigured && !p.health?.disabled)
-      : null;
-    const reader = profile && this.#balanceReader(profile);
-    let balanceRead = null;
-    if (reader) {
-      const home = resolve(this.#env.DSH_HOME || join(this.#homeDir, ".dsh"));
-      const key = JSON.stringify([home, profile.executable || "", profileAuthSig(profile)]);
-      if (this.#balanceFlight?.key !== key) {
-        const started = Math.floor(this.#nowFn() / 1000);
-        const job = Promise.resolve().then(() => reader(profile, this.#env, home))
-          .catch(() => null)
-          .then(value => ({ started, value }))
-          .finally(() => {
-            if (this.#balanceFlight?.job === job) this.#balanceFlight = null;
-          });
-        this.#balanceFlight = { key, job };
-      }
-      balanceRead = await this.#balanceFlight.job;
+    const profile = profiles.find(p => p.provider === "deepseek" && p.id === "default");
+    const identity = profileAuthSig(profile);
+    if (this.#balanceIdentity !== identity) {
+      this.#balanceIdentity = identity;
+      this.#balanceFlight = null;
+      this.#deepseekLast = null;
+      this.#balanceAttempt++;
     }
+    // Neither the session list nor unrelated pushes may wait for Harness startup.
+    const batch = this.#collectBatch(profiles, refresh);
+    if (!refreshBalance || !refresh || !profile?.installed || profile.customConfigured || profile.health?.disabled) return batch;
+    const reader = this.#balanceReader(profile);
+    if (!reader) return batch;
+    if (!this.#balanceFlight) {
+      const home = resolve(this.#env.DSH_HOME || join(this.#homeDir, ".dsh"));
+      const started = Math.floor(this.#nowFn() / 1000);
+      const attempt = ++this.#balanceAttempt;
+      const job = Promise.resolve().then(() => reader(profile, this.#env, home))
+        .catch(() => null)
+        .then(value => ({ started, value, attempt }))
+        .finally(() => {
+          if (this.#balanceFlight === job) this.#balanceFlight = null;
+        });
+      this.#balanceFlight = job;
+    }
+    // Run other providers concurrently. Reconcile just this row, without
+    // replacing an unrelated newer batch or extending its cache lifetime.
+    const [summary, balanceRead] = await Promise.all([batch, this.#balanceFlight]);
+    const nowSec = Math.floor(this.#nowFn() / 1000);
+    const row = await this.#collectForProfile(profile, { nowSec, balanceRead });
+    const key = formatProfileKey(profile.provider, profile.id);
+    if (balanceRead.attempt === this.#balanceAttempt && this.#cache?.authSigByKey.get(key) === identity) {
+      this.#cache.byKey.set(key, row);
+      this.#cache.updatedAt = nowSec;
+    }
+    return {
+      updatedAt: nowSec,
+      quotas: summary.quotas.map(q => q.provider === profile.provider && q.profileId === profile.id ? row : q),
+      byKey: { ...summary.byKey, [key]: row },
+    };
+  }
+
+  async #collectBatch(profiles, refresh) {
     const nowMs = this.#nowFn();
     const signature = JSON.stringify(profiles.map(p => [p.provider, p.id, profileAuthSig(p), p.installed, p.health?.disabled]));
     const changedAuthKeys = new Set();
@@ -601,7 +625,7 @@ export class QuotaService {
     }
 
     if (!refresh && this.#cache && changedAuthKeys.size === 0) {
-      const sameKeys = profiles.every((p) => {
+      const sameKeys = profiles.length === this.#cache.byKey.size && profiles.every((p) => {
         const key = p.key || formatProfileKey(p.provider, p.id);
         return this.#cache.byKey.has(key);
       });
@@ -623,18 +647,18 @@ export class QuotaService {
       }
     }
 
-    if (this.#inFlight?.signature === signature && (!refresh || (this.#inFlight.refresh && this.#inFlight.balanceRead === balanceRead))) {
+    if (this.#inFlight?.signature === signature && (!refresh || this.#inFlight.refresh)) {
       return this.#inFlight.run;
     }
     const version = ++this.#readVersion;
-    const run = this.#collectFresh(profiles, { refresh, balanceRead, nowMs, changedAuthKeys, version }).finally(() => {
+    const run = this.#collectFresh(profiles, { refresh, nowMs, changedAuthKeys, version }).finally(() => {
       if (this.#inFlight?.run === run) this.#inFlight = null;
     });
-    this.#inFlight = { run, signature, refresh, balanceRead };
+    this.#inFlight = { run, signature, refresh };
     return run;
   }
 
-  async #collectFresh(profiles, { refresh, balanceRead, nowMs, changedAuthKeys = new Set(), version }) {
+  async #collectFresh(profiles, { refresh, nowMs, changedAuthKeys = new Set(), version }) {
     const [codexAccounts, claudeAccounts, grokAccounts, agyAccounts] = await Promise.all([
       readCockpitAccountRows(join(this.#cockpitDir, "codex_accounts.sqlite")),
       readCockpitAccountRows(join(this.#cockpitDir, "claude_accounts.sqlite")),
@@ -667,7 +691,6 @@ export class QuotaService {
     }));
 
     const ctx = {
-      balanceRead,
       version,
       nowMs,
       nowSec: Math.floor(nowMs / 1000),
@@ -686,7 +709,12 @@ export class QuotaService {
       grokBillingCache: undefined,
     };
 
-    const quotas = await Promise.all(profiles.map((profile) => this.#collectForProfile(profile, ctx)));
+    // A passive push can be held up by other providers while a live balance
+    // finishes. Resolve the cheap local row last, so that push sees the new value.
+    const quotas = await Promise.all(profiles.map(p => p.provider === "deepseek" ? null : this.#collectForProfile(p, ctx)));
+    for (const [i, profile] of profiles.entries()) {
+      if (profile.provider === "deepseek") quotas[i] = await this.#collectForProfile(profile, ctx);
+    }
     const byKey = new Map();
     const authSigByKey = new Map();
     for (const p of profiles) {
@@ -751,7 +779,7 @@ export class QuotaService {
   }
 
   async #collectDeepSeek(profile, base, ctx) {
-    if (profile.id !== "default" || profile.customConfigured || profile.health?.disabled) return base;
+    if (!profile.installed || profile.id !== "default" || profile.customConfigured || profile.health?.disabled) return base;
     const dshHome = resolve(this.#env.DSH_HOME || join(this.#homeDir, ".dsh"));
     const reader = this.#balanceReader(profile);
     const key = JSON.stringify([dshHome, profile.executable || "", profileAuthSig(profile)]);
@@ -782,7 +810,8 @@ export class QuotaService {
     if (!balance) return { ...result, stale: true, updatedAt: 0 };
     const { source, currency, amount, updatedAt } = balance;
     const priorFailure = !ctx.balanceRead && cached?.key === key && cached.failed && cached.balance.updatedAt >= updatedAt;
-    if (ctx.version === this.#readVersion) this.#deepseekLast = { key, balance, failed: failed || priorFailure };
+    const current = ctx.balanceRead ? ctx.balanceRead.attempt === this.#balanceAttempt : ctx.version === this.#readVersion;
+    if (current) this.#deepseekLast = { key, balance, failed: failed || priorFailure };
     const stale = Boolean(failed || priorFailure || !updatedAt || this.#nowFn() - updatedAt * 1000 >= 300_000 ||
       (source === "dsh-snapshot" && entry?.balanceError));
     const formatted = `${amount < 0 ? "−" : ""}${currency === "USD" ? "$" : "¥"}${Math.abs(amount).toFixed(2)}`;

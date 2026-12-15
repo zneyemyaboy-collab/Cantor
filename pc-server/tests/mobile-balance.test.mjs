@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { balanceTime, createMobileBalance } from "../public/mobile-balance.js";
+import { retainQuota } from "../public/mobile-sync.js";
+import { balanceTime, createMobileBalance, readQuotaSnapshot } from "../public/mobile-balance.js";
 
 const at = 1_700_000_000;
 const old = {
@@ -112,4 +113,28 @@ test("invalid, absent, late or failed responses preserve the genuine amount as s
   assert.match(balanceTime(at, at * 1000), /\d{2}:\d{2}:\d{2}/);
   assert.notEqual(balanceTime(at, at * 1000), balanceTime(at, (at + 86400) * 1000));
   assert.equal(balanceTime(0), "同步时间未知");
+});
+
+test("disabling a profile or selecting a custom endpoint clears the old official balance", () => {
+  const prior = [{ ...old, accountLabel: "First" }];
+  const empty = { provider: "deepseek", profileId: "default", available: true, accountLabel: "First" };
+  assert.equal(retainQuota(prior, empty).credits, undefined);
+  const unavailable = { ...empty, canRefreshBalance: true, available: false };
+  assert.equal(retainQuota(prior, unavailable).credits, undefined);
+  assert.equal(retainQuota(prior, { ...empty, canRefreshBalance: true, accountLabel: "Second" }).credits, undefined);
+  assert.equal(retainQuota(prior, { ...empty, canRefreshBalance: true }).stale, true);
+});
+
+test("a manual tap must not trigger the legacy chat-based all-provider quota probe", async () => {
+  let gets = 0, posts = 0;
+  const get = async url => { gets++; assert.equal(url, "/api/quotas"); return sample; };
+  const post = async url => { posts++; assert.equal(url, "/api/quotas/refresh"); return { live: true }; };
+  assert.equal(await readQuotaSnapshot({ get, post, force: true }), sample);
+  assert.equal(await readQuotaSnapshot({ get, post, force: false, readOnlyRefresh: true }), sample);
+  assert.equal(posts, 0);
+  assert.equal((await readQuotaSnapshot({ get, post, force: true, readOnlyRefresh: true })).live, true);
+  assert.equal(gets, 2);
+  const safeGet = async () => ({ ...sample, quotaRefreshMode: "read-only" });
+  assert.equal((await readQuotaSnapshot({ get: safeGet, post, force: true })).live, true);
+  assert.equal(posts, 2);
 });

@@ -57,6 +57,8 @@ export function retainQuota(previous, next) {
   const prev = quotaFor(previous, next.provider, next.profileId || "default");
   if (!hasValue(prev) || (prev.workspaceId || "") !== (next.workspaceId || "") ||
       (prev.accountId || "") !== (next.accountId || "")) return next;
+  if (next.provider === "deepseek" && (!next.available || next.canRefreshBalance !== true ||
+      (prev.accountLabel || "") !== (next.accountLabel || ""))) return next;
   return { ...prev, stale: true };
 }
 

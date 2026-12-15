@@ -1091,6 +1091,26 @@ test("discoverClaudeProfiles merges Cockpit desktop dedicated CLI dirs without c
   assert.ok(hotmailThreads.some((th) => th.rawId === cliSessId));
 });
 
+test("manual and background quota reads never create Claude messages, even on a cold start", async t => {
+  const root = await mkdtemp(resolve(os.tmpdir(), "ac-quota-no-message-"));
+  deferCleanup(t, () => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 60 }));
+  const config = resolve(root, "config");
+  await mkdir(config, { recursive: true });
+  await writeFile(resolve(config, ".mock-rate-limit.json"), JSON.stringify({
+    status: "allowed", rateLimitType: "five_hour", utilization: 0.3,
+    resetsAt: Math.floor(Date.now() / 1000) + 300,
+  }));
+  const provider = new ClaudeProvider({
+    env: { ...process.env, CLAUDE_BIN: MOCK_CLAUDE_BIN,
+      AGENT_CONTROL_CLAUDE_CONFIG_DIRS: JSON.stringify([{ id: "default", home: config }]) },
+    dataDir: resolve(root, "data"), onEvent: () => {},
+  });
+  deferCleanup(t, () => provider.close());
+  assert.equal(await provider.readRateLimits("default"), null);
+  assert.equal(await provider.readRateLimits("default", { refresh: true }), null);
+  await assert.rejects(stat(resolve(config, "projects", "-tmp-mock-claude")), { code: "ENOENT" });
+});
+
 test("ClaudeProvider captures rate_limit_event from CLI stream-json & probe, persists across restart", async (t) => {
   const dir = await mkdtemp(resolve(os.tmpdir(), "ac-claude-rl-"));
   const claudeDir = resolve(dir, ".claude");
@@ -1099,7 +1119,7 @@ test("ClaudeProvider captures rate_limit_event from CLI stream-json & probe, per
     mkdir(claudeDir, { recursive: true }),
     mkdir(dataDir, { recursive: true }),
   ]);
-  deferCleanup(t, () => rm(dir, { recursive: true, force: true }));
+  deferCleanup(t, () => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 60 }));
 
   const rlEvents = [];
   const completions = [];

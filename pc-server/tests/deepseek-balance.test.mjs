@@ -134,3 +134,40 @@ test("manual Harness reads do not hold unrelated quota or profile requests", asy
   assert.equal((await refresh).credits.formatted, "−¥0.01");
   assert.equal((await collect()).stale, false);
 });
+
+test("a previously fresh official balance is not served to a custom, offline or replaced profile", async t => {
+  const { collect, save, clock } = await fixture(t, async () => ({ totalBalance: "4.51", currency: "CNY", updatedAt: clock.now }));
+  await save({ "deepseek-official": { balance: { totalBalance: "1.23", currency: "CNY", updatedAt: clock.now - 5000 } } });
+  for (const changes of [{customConfigured: true}, {installed: false}, {health: {disabled: true}}]) {
+    assert.equal((await collect(true)).credits.formatted, "¥4.51");
+    assert.equal((await collect(false, { ...profile, ...changes })).credits, null);
+    assert.equal((await collect(true, { ...profile, ...changes })).credits, null);
+  }
+});
+
+test("refresh overlaps unrelated quota I/O and an older account finishing last cannot poison the cache", async t => {
+  const gate = Promise.withResolvers();
+  const homeDir = await mkdtemp(join(tmpdir(), "balance-race-"));
+  t.after(() => rm(homeDir, { recursive: true, force: true }));
+  const sdk = new QuotaService({
+    env: {}, homeDir,
+    deepseekBalanceReader: p => p.account.accountId === "old" ? gate.promise :
+      { currency: "CNY", totalBalance: "2.20", updatedAt: Date.now() },
+    codexQuotaReader: async () => { observed = true; return null; },
+  });
+  let observed = false;
+  const run = async (id, refresh = true) => (await sdk.collectAll([
+    { ...profile, account: { accountId: id } },
+    { provider: "codex", installed: true, id: "default" },
+  ], { refresh })).quotas[0];
+  const first = run("old");
+  const deadline = Date.now() + 1600;
+  while (!observed && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 12));
+  const overlapped = observed;
+  const next = await run("new");
+  gate.resolve({ currency: "CNY", totalBalance: "9.99", updatedAt: Date.now() });
+  assert.equal((await first).credits.formatted, "¥9.99");
+  assert.equal(next.credits.formatted, "¥2.20");
+  assert.equal((await run("new", false)).credits?.formatted, "¥2.20");
+  assert.equal(overlapped, true);
+});

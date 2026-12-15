@@ -1410,6 +1410,7 @@ export async function createAgentControlServer({
         sendJson(response, 200, {
           ...quotaSummary,
           quotaAlertMode: "episode",
+          quotaRefreshMode: "read-only",
           instanceId: identity.instanceId,
           label: identity.label,
         }, { requestId });
@@ -1423,6 +1424,7 @@ export async function createAgentControlServer({
         sendJson(response, 200, {
           ...quotaSummary,
           quotaAlertMode: "episode",
+          quotaRefreshMode: "read-only",
           instanceId: identity.instanceId,
           label: identity.label,
         }, { requestId });

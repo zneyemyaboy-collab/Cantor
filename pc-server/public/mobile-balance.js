@@ -78,3 +78,14 @@ export function balanceTime(at, now = Date.now()) {
   const short = time.toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
   return time.toDateString() === new Date(now).toDateString() ? short : time.toLocaleDateString("zh-CN") + " " + short;
 }
+
+// Old all-provider refresh handlers can send a chat message to probe Claude.
+// Require an explicit capability before using one, even on the first tap.
+export async function readQuotaSnapshot({ get, post, force, readOnlyRefresh }) {
+  if (!force) return get("/api/quotas");
+  if (!readOnlyRefresh) {
+    const snapshot = await get("/api/quotas");
+    if (snapshot?.quotaRefreshMode !== "read-only") return snapshot;
+  }
+  return post("/api/quotas/refresh", {});
+}
