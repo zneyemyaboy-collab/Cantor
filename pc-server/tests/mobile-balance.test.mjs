@@ -138,3 +138,56 @@ test("a manual tap must not trigger the legacy chat-based all-provider quota pro
   assert.equal((await readQuotaSnapshot({ get: safeGet, post, force: true })).live, true);
   assert.equal(posts, 2);
 });
+
+test("opening an eligible panel overlaps first reads without showing a value before identity confirmation", async () => {
+  const apps = [{ id: "cantor-harness-balance", enabledInstanceIds: ["demo"] }];
+  const calls = [];
+  const mobile = createMobileBalance({
+    get: async path => { calls.push(path); return { apps }; },
+    post: async (_path, body) => { calls.push(body); return current; },
+    now: () => at * 1000,
+  });
+  await Promise.all([mobile.prepare(), mobile.prepare()]);
+  assert.deepEqual(calls, ["/api/apps", { instanceId: "demo", ifStale: true }]);
+  assert.equal(mobile.merge(old), old);
+  mobile.bind(sample);
+  await mobile.read(false);
+  assert.equal(mobile.merge(old).summaryText, "−¥0.01");
+  assert.equal(calls.length, 2);
+  await mobile.read(true);
+  assert.equal(calls.length, 3);
+  assert.equal(calls.at(-1).ifStale, false);
+});
+
+test("no early read on unknown or ambiguous app registrations; wrong-device previews are discarded", async () => {
+  for (const ids of [[], ["a","b"], [false], null]) {
+    let posted = false;
+    const mobile = createMobileBalance({
+      get: async () => ({ apps: [{ id: "cantor-harness-balance", enabledInstanceIds: ids }] }),
+      post: () => { posted = true; },
+    });
+    await mobile.prepare();
+    assert.equal(posted, false);
+  }
+  const mobile = createMobileBalance({
+    get: async () => ({ apps: [{ id: "cantor-harness-balance", enabledInstanceIds: ["demo"] }] }),
+    post: (_path, body) => body.instanceId === "demo" ? current : null,
+    now: () => at * 1000,
+  });
+  await mobile.prepare();
+  mobile.bind({ ...sample, instanceId: "another" });
+  await mobile.read(false);
+  assert.equal(mobile.merge(old).credits, old.credits);
+  assert.equal(mobile.merge(old).stale, true);
+});
+
+test("a native snapshot arriving during app discovery suppresses compatibility reads", async () => {
+  const gate = Promise.withResolvers();
+  let calls = 0;
+  const mobile = createMobileBalance({ get: () => gate.promise, post: () => { calls++; } });
+  const ready = mobile.prepare();
+  mobile.bind({ ...sample, quotaAlertMode: "episode" });
+  gate.resolve({ apps: [{ id: "cantor-harness-balance", enabledInstanceIds: ["demo"] }] });
+  await ready;
+  assert.equal(calls, 0);
+});

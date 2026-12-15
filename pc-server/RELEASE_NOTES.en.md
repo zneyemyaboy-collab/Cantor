@@ -9,7 +9,7 @@
 - Checking quotas no longer sends a test message to Claude. Use observed rate-limit events and local records instead.
 - Refresh DeepSeek in parallel with other providers. Discard earlier balances on account changes, disabled profiles, and switches to custom endpoints.
 - Show the actual DeepSeek balance timestamp on mobile. Repeated taps reuse the warm process but fetch a fresh balance every time. Earlier profile updates cannot overwrite the result.
-- On older desktops with the local balance extension, display the new balance as soon as it arrives, even if other providers are still refreshing.
+- On older desktops with the local balance extension, load the balance alongside the other providers. Show the result and enable another refresh as soon as the balance arrives.
 - On supported DeepSeek Harness installations for Windows, refresh the official API balance using the installed usage plugin. Failed reads keep the last balance marked as stale.
 - Get one alert per low-quota period. Stale DeepSeek balances show the last sync time. Scan or tap to open the official API top-up page.
 - Swipe through batches of more than four images or open the full grid. New images are flagged without moving the current page. Page numbers sit closer to wide images. Three portrait images now appear side by side without cropping. Tap an image to download the original.

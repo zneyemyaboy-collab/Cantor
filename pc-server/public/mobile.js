@@ -101,7 +101,7 @@ const DEFAULT_SKIN = {
 const connectionBase = mobileBase();
 const THREADS_CACHE_KEY = "ar-threads-cache-v1" + connectionBase;
 const mobileApi = createMobileTransport({ base: connectionBase });
-const mobileBalance = createMobileBalance({ post: apiPost });
+const mobileBalance = createMobileBalance({ get: apiGet, post: apiPost });
 let balanceQuery = null;
 let quotaInstance = "";
 let readOnlyRefresh = false;
@@ -1161,11 +1161,35 @@ function displayQuotaSnapshot(data) {
   if (!$("quotaSheetBackdrop").hidden) renderQuotaSheet();
 }
 
+async function refreshLinkedBalance() {
+  const key = mobileBalance.key;
+  const handle = { linked: true };
+  balanceQuery = handle;
+  if (!$("quotaSheetBackdrop").hidden) renderQuotaSheet();
+  try {
+    // The compatibility host reads other providers independently. Keep the
+    // refresh control available as soon as this requested balance completes.
+    const query = mobileBalance.read(true);
+    void refreshQuotas();
+    const fresh = await query;
+    if (balanceQuery !== handle || mobileBalance.key !== key) return;
+    state.quotas = state.quotas.map(q => mobileBalance.merge(q));
+    renderQuotaTrigger();
+    const ds = quotaFor(state.quotas, "deepseek", activeProfile("deepseek"));
+    return fresh && ds?.balanceRefreshed && !ds.stale ? "DeepSeek 余额已更新" : "未取得新的 DeepSeek 余额";
+  } finally {
+    if (balanceQuery === handle) {
+      balanceQuery = null;
+      if (!$("quotaSheetBackdrop").hidden) renderQuotaSheet();
+    }
+  }
+}
+
 async function refreshQuotas({ force = false } = {}) {
+  if (force && mobileBalance.active) return refreshLinkedBalance().catch(() => "余额刷新失败，请重试");
   return profileReads.run("quota", force, async (current) => {
     const showing = () => !document.hidden && (!$("quotaSheetBackdrop").hidden ||
       state.activeThread?.provider === "deepseek" || state.activeThreadId?.startsWith("deepseek:"));
-    const prior = mobileBalance.key;
     const hadBalance = state.quotas.some(q => q.provider === "deepseek" && q.credits);
     const handle = {};
     if (force) {
@@ -1174,32 +1198,15 @@ async function refreshQuotas({ force = false } = {}) {
       if (!$("quotaSheetBackdrop").hidden) renderQuotaSheet();
     }
     try {
-      // Run an already identified legacy host's two reads concurrently.
-      const early = force && prior ? mobileBalance.read(true).then(fresh => {
-        // A slow unrelated provider must not keep the balance card spinning.
-        if (!current() || prior !== mobileBalance.key || balanceQuery !== handle) return;
-        balanceQuery = null;
-        state.quotas = state.quotas.map(q => mobileBalance.merge(q));
-        renderQuotaTrigger();
-        if (!$("quotaSheetBackdrop").hidden) renderQuotaSheet();
-        return fresh;
-      }) : null;
-      let data;
-      try {
-        data = await readQuotaSnapshot({ get: apiGet, post: apiPost, force, readOnlyRefresh });
-      } catch (error) {
-        if (early && await early && current()) return "DeepSeek 余额已更新，其他额度刷新失败";
-        throw error;
-      }
+      const data = await readQuotaSnapshot({ get: apiGet, post: apiPost, force, readOnlyRefresh });
       if (!current() || !Array.isArray(data?.quotas)) return;
       readOnlyRefresh = data.quotaRefreshMode === "read-only";
       mobileBalance.bind(data);
       if (mobileBalance.active && (force || showing())) {
-        const reuse = early && prior === mobileBalance.key;
-        const job = reuse ? early : mobileBalance.read(force);
+        const job = mobileBalance.read(force);
         if (job) {
-          if (!reuse) balanceQuery = handle;
-          if (balanceQuery === handle) displayQuotaSnapshot(data);
+          if (!balanceQuery?.linked) balanceQuery = handle;
+          displayQuotaSnapshot(data);
           await job;
           if (!current()) return;
         }
@@ -1337,7 +1344,8 @@ function renderQuotaSheet() {
       const prof = state.profiles.find((p) => p.provider === prov && (!profileId || p.id === profileId));
       const wsShort = q?.workspaceId ? String(q.workspaceId).trim().slice(0, 6) : "";
       const fallbackBadge = [q?.planLabel || (prof?.online ? "在线" : "就绪"), wsShort ? `WS ${wsShort}` : ""].filter(Boolean).join(" · ");
-      const statusText = prof?.online ? "本机 CLI 已接入（暂无余额快照）" : "未检测到额度信息";
+      const statusText = prov === "deepseek" && balanceQuery ? "正在查询 DeepSeek 余额…"
+        : prof?.online ? "本机 CLI 已接入（暂无余额快照）" : "未检测到额度信息";
       return `
         <div class="quota-card">
           <div class="quota-card-head">
@@ -6869,7 +6877,10 @@ async function openThread(threadId, { pushState = true, seedThread = null } = {}
   const summary = state.threads.find((t) => t.id === threadId);
   if (threadId.startsWith("deepseek:") || summary?.provider === "deepseek") {
     const quota = quotaFor(state.quotas, "deepseek", summary?.profileId);
-    if (!quota?.credits || isOldBalance(quota)) void refreshQuotas();
+    if (!quota?.credits || isOldBalance(quota)) {
+      if (!document.hidden) void mobileBalance.prepare();
+      void refreshQuotas();
+    }
   }
   const hasSeedWithPending = Boolean(seedThread && state.pendingUserMessages.get(threadId)?.length);
 
@@ -7507,6 +7518,7 @@ async function submitNewTask() {
 /* 额度与连接弹层 */
 function openQuotaSheet() {
   $("quotaSheetBackdrop").hidden = false;
+  void mobileBalance.prepare();
   renderQuotaSheet();
   void refreshQuotas({ force: false });
 }
