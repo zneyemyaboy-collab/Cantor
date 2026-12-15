@@ -7296,32 +7296,43 @@ function resizeTextarea(el) {
   const top = el.scrollTop;
   el.style.height = "auto";
   el.style.height = (el.scrollHeight + 1) + "px";
-  if (el.selectionEnd === el.value.length) el.scrollTop = el.scrollHeight;
+  if (el.selectionStart === el.value.length) el.scrollTop = el.scrollHeight;
   else el.scrollTop = top;
 }
 
 function bindComposerSizing() {
   const editors = [$("promptInput"), $("newPromptInput")];
   let frame = 0;
-  const resize = () => {
+  let viewportChanged = false;
+  const resize = event => {
+    if (event?.type !== "input") viewportChanged = true;
     if (frame) return;
     frame = requestAnimationFrame(() => {
       frame = 0;
-      const height = window.visualViewport?.height || window.innerHeight;
-      const rows = Math.max(2, Math.min(7, Math.floor((height * .29 - 8) / 24)));
-      document.documentElement.style.setProperty("--editor-limit", (rows * 24 + 8) + "px");
-      for (const el of editors) resizeTextarea(el);
+      if (viewportChanged) {
+        viewportChanged = false;
+        const height = window.visualViewport?.height || window.innerHeight;
+        const rows = Math.max(2, Math.min(7, Math.floor((height * .29 - 8) / 24)));
+        document.documentElement.style.setProperty("--editor-limit", (rows * 24 + 8) + "px");
+      }
+      if (!contentSizedInput) {
+        for (const el of editors) resizeTextarea(el);
+        return;
+      }
+      // Field sizing changes the box but can leave the caret below it when
+      // the keyboard opens. Leave selections and mid-draft edits alone.
+      const el = document.activeElement;
+      if (editors.includes(el) && el.selectionStart === el.value.length) el.scrollTop = el.scrollHeight;
     });
   };
   window.addEventListener("resize", resize, { passive: true });
   window.visualViewport?.addEventListener("resize", resize, { passive: true });
-  if (!contentSizedInput) {
-    for (const el of editors) {
-      el.addEventListener("compositionend", resize);
-      el.addEventListener("focus", resize);
-    }
-    document.fonts?.ready.then(resize);
+  for (const el of editors) {
+    if (contentSizedInput) el.addEventListener("input", resize);
+    el.addEventListener("focus", resize);
+    el.addEventListener("compositionend", resize);
   }
+  document.fonts?.ready.then(resize);
   resize();
 }
 

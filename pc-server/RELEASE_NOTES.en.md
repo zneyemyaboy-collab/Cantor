@@ -23,7 +23,7 @@
 
 ### Improved
 
-- Codex, Antigravity and DeepSeek share a composer that grows as you type. Model and reasoning level share one control. Permissions are under +. Tap the computer icon on the home screen for connection status.
+- Codex, Antigravity and DeepSeek share a composer that grows as you type and keeps the last line in view when you reopen the keyboard at the end of a draft. Model and reasoning level share one control. Permissions are under +. Tap the computer icon on the home screen for connection status.
 - Images appear directly in the conversation without a comparison button. Tap to zoom, browse, see all or download. The HarmonyOS connection panel follows your theme and keeps long addresses separate from the active line indicator.
 - Replies and approvals show immediate feedback. After a disconnect the phone checks delivery, and a failed submission keeps your answers. The lightning button checks again and explains missing speed options on older hosts.
 

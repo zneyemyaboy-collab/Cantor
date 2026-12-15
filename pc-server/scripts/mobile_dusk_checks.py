@@ -144,6 +144,27 @@ def check_dusk(page, width, dark, prefix, errors, screens):
         if label: snap(label)
         field.fill("长段落"*100)
         assert field.evaluate("el=>el.scrollHeight>el.clientHeight && el.clientHeight<=176 && el.scrollWidth<=el.clientWidth+1")
+        # Resize the visible area as the phone keyboard opens, with a long draft
+        # already in the editor. The end caret must stay in view on each opening.
+        original = page.viewport_size
+        def layout(height=None):
+            if height:
+                page.set_viewport_size({"width": original["width"], "height": height})
+            ev("""async () => {
+              for (let i = 0; i < 3; i++) await new Promise(requestAnimationFrame);
+            }""")
+        field.evaluate("el=>el.setSelectionRange(el.value.length,el.value.length)")
+        page.keyboard.insert_text("\n最后一行")
+        layout()
+        assert field.evaluate("el=>el.scrollHeight-el.clientHeight-el.scrollTop<=1"), label
+        layout(415)
+        assert field.evaluate("""el=>el.clientHeight<=104 && el.scrollHeight-el.clientHeight-el.scrollTop<=1 &&
+            el.getBoundingClientRect().bottom<=el.parentElement.querySelector('.composer-box').getBoundingClientRect().top"""), label
+        layout(original["height"])
+        field.evaluate("el=>{el.setSelectionRange(3,3);el.scrollTop=0}")
+        layout(415)
+        assert field.evaluate("el=>el.selectionStart===3 && el.scrollTop<2"), label
+        layout(original["height"])
         field.fill("")
         assert field.bounding_box()["height"] <= small+1
     loc(".thread-row").first.wait_for()
