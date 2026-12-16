@@ -648,6 +648,134 @@ def parse_size_mb(text: str) -> float:
 
 
 # ── OCR & Visual Layout Engine ────────────────────────────────────────────────
+def video_badge(frame, bubble, ocr):
+    """Identify a transfer video by its centered control and bottom-right duration."""
+    x0, y0 = bubble["x1"], bubble["y1"]
+    tile = frame[y0:bubble["y2"], x0:bubble["x2"]]
+    h, w = tile.shape[:2]
+    half = min(56, h // 2, w // 2)
+    if half < 32:
+        return None
+    mx, my = w // 2, h // 2
+    center = tile[my-half:my+half, mx-half:mx+half]
+    circles = cv2.HoughCircles(cv2.cvtColor(center, cv2.COLOR_BGR2GRAY),
+                               cv2.HOUGH_GRADIENT, 1, 20, param1=90, param2=22,
+                               minRadius=13, maxRadius=min(42, half-3))
+    if circles is None:
+        return None
+    for cx, cy, radius in circles[0]:
+        # The contour can extend to the pane edge just below the last message.
+        if abs(cx-half) > 5 or abs(cy-half) > 12:
+            continue
+        x, y, r = mx + round(float(cx))-half, my + round(float(cy))-half, round(float(radius))
+        if min(x, y, w-x, h-y) <= r:
+            continue
+        white = np.min(tile[y-r:y+r+1, x-r:x+r+1], axis=2) > 185
+        yy, xx = np.ogrid[-r:r+1, -r:r+1]
+        ring = np.abs(np.hypot(xx, yy) - r) < 2.4
+        if white[ring].mean() < 0.18:
+            continue
+        # A download arrow has a thin vertical stem over a wide head. Never
+        # click the play triangle (or a spinner) to try to force a download.
+        stem = white[round(.56*r):round(.9*r), round(.71*r):round(1.29*r)]
+        head = white[r-1:r+round(.34*r), round(.71*r):round(1.29*r)]
+        arrow = (stem[:, stem.shape[1]//2-1:stem.shape[1]//2+2].mean() > .38
+                 and stem.mean() < .36 and head.mean() > .52)
+        corner = tile[-min(h//2, max(59, 2*r)):, -min(w, max(94, 4*r)):]
+        zoom = cv2.resize(corner, None, fx=3, fy=3)
+        seconds = None
+        for line in ocr(zoom):
+            m = re.fullmatch(r"(\d{1,3})[:：]([0-5]\d)", re.sub(r"\s+", "", line["text"]))
+            if m:
+                seconds = 60 * int(m[1]) + int(m[2])
+                break
+        mid = white[r-1:r+2, round(.79*r):round(1.25*r)]
+        play = .32 < stem.mean() < .82 and mid.mean() > .85 and head.mean() > .7
+        if seconds is None and not (arrow or play):
+            continue
+        return {"kind": "video", "seconds": seconds, "download": bool(arrow and seconds is not None),
+                "click_x": x0+x, "click_y": y0+y, "text": "[视频]"}
+    return None
+
+
+def video_snapshot():
+    """Limit candidates to WeChat video folders. Preserve creation and write times."""
+    files = {}
+    for root in get_wechat_file_dirs():
+        if root.name.lower() != "video":
+            continue
+        try:
+            for path in root.glob("*/*.mp4"):
+                try:
+                    st = path.stat()
+                    if st.st_size and path.is_file():
+                        files[path] = (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_dev, st.st_ino)
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return files
+
+
+def same_video_cover(tile, frame):
+    """Ignore playback controls, timestamp and rounded borders when comparing."""
+    if frame is None or not frame.size:
+        return False
+    h, w = tile.shape[:2]
+    fh, fw = frame.shape[:2]
+    height = round(w * fh / fw)
+    if abs(height-h) > max(20, h*.09):
+        return False
+    a = cv2.resize(tile[:height], (128, 80), interpolation=cv2.INTER_AREA)
+    b = cv2.resize(frame, (128, 80), interpolation=cv2.INTER_AREA)
+    def sides(im):
+        return np.hstack((im[6:60, 5:42], im[6:60, 86:123]))
+    a, b = sides(a), sides(b)
+    return (a.std() > 6 and cv2.absdiff(a, b).mean() < 22
+            and cv2.matchTemplate(a, b, cv2.TM_CCOEFF_NORMED)[0, 0] > .83)
+
+
+def matches_video(path, tile, seconds):
+    # Cheap thumbnail rejection before attempting to open a movie. Verify the
+    # actual stream too, including the end of the file to reject partial writes.
+    thumb = path.with_name(path.stem + "_thumb.jpg")
+    if thumb.is_file() and 0 < thumb.stat().st_size <= 4 * 1024**2:
+        preview = cv2.imdecode(np.frombuffer(thumb.read_bytes(), np.uint8), cv2.IMREAD_COLOR)
+        if preview is not None and not same_video_cover(tile, preview):
+            return False
+    cap = cv2.VideoCapture(str(path))
+    try:
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+        if not (fps > 0 and count > 0 and abs(count / fps - seconds) <= 1.1):
+            return False
+        if not same_video_cover(tile, cap.read()[1]):
+            return False
+        cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, int(count)-2))
+        return cap.read()[0]
+    finally:
+        cap.release()
+
+
+def selected_video(tile, seconds, files):
+    matches, seen = [], set()
+    # Never fall back to the last MP4 on the PC. New downloads may retain an
+    # old mtime. Hard links and alternative paths can identify the same file.
+    for path, meta in sorted(files.items(), key=lambda pair: pair[1][2], reverse=True)[:64]:
+        key = meta[3:] if meta[4] else path
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if matches_video(path, tile, seconds):
+                matches.append(path)
+                if len(matches) > 1:
+                    return None
+        except (cv2.error, OSError):
+            continue
+    return matches[0] if matches else None
+
+
 class VisualWeChatCapturer:
     def __init__(self, args):
         self.args = args
@@ -1056,6 +1184,45 @@ class VisualWeChatCapturer:
             b["click_y"] = int((b["y1"] + b["y2"]) / 2.0)
         return blocks
 
+    def capture_transfer_video(self, hwnd, rect, frame, entry):
+        sec = entry["seconds"]
+        if sec is None:
+            return False
+        x1, y1, x2, y2 = (entry[k] for k in ("x1", "y1", "x2", "y2"))
+        tile = frame[y1:y2, x1:x2]
+        before = video_snapshot()
+        if entry["download"]:
+            x, y = rect[0] + entry["click_x"], rect[1] + entry["click_y"]
+            live_rect, live = grab_window(hwnd)
+            if (live is None or live_rect != rect or wg.GetForegroundWindow() != hwnd
+                    or cv2.absdiff(tile, live[y1:y2, x1:x2]).mean() > 3):
+                return False
+            # Recheck the icon itself at click time. A download may have
+            # completed during OCR, leaving a play button at the same location.
+            cx, cy = entry["click_x"], entry["click_y"]
+            icon = np.s_[cy-15:cy+16, cx-15:cx+16]
+            if (cv2.absdiff(frame[icon], live[icon]).mean() > 2
+                    or wg.GetForegroundWindow() != hwnd
+                    or wg.GetAncestor(wg.WindowFromPoint((x, y)), 2) != hwnd):
+                return False
+            send_click(x, y)
+        deadline = time.monotonic() + (24 if entry["download"] else 1)
+        prev = before
+        while time.monotonic() < deadline:
+            time.sleep(.35)
+            current = video_snapshot()
+            stable = {p: meta for p, meta in current.items() if prev.get(p) == meta
+                      and (not entry["download"] or before.get(p) != meta)}
+            prev = current
+            path = selected_video(tile, sec, stable)
+            if path:
+                st = path.stat()
+                if (st.st_size, st.st_mtime_ns) == stable[path][:2]:
+                    return self.add_captured_file(path, preferred_name="wechat-video-" + path.name)
+            if not entry["download"]:
+                break
+        return False
+
     def extract_transfer_timeline(self, img: np.ndarray, items, pane_box):
         """Builds a unified vertical timeline of OCR messages + standalone visual images with strict time-group IDs."""
         x0, y0, x1, y1 = pane_box
@@ -1072,12 +1239,22 @@ class VisualWeChatCapturer:
                     g += 1
             return g
 
+        img_bubbles = self.detect_visual_image_bubbles(img, pane_box, items, is_transfer_pane=True) if img is not None else []
+        for ib in img_bubbles:
+            badge = video_badge(img, ib, self.ocr_crop) if isinstance(img, np.ndarray) else None
+            if badge:
+                ib.update(badge)
+                # Subtitles and partial duration OCR belong to the video itself.
+                items = [it for it in items if not (ib["x1"] <= it["cx"] <= ib["x2"]
+                                                    and ib["y1"] <= it["cy"] <= ib["y2"])]
         blocks = self.extract_transfer_blocks(items, pane_box)
         entries = list(blocks)
 
-        if img is not None:
-            img_bubbles = self.detect_visual_image_bubbles(img, pane_box, items, is_transfer_pane=True)
+        if img_bubbles:
             for ib in img_bubbles:
+                if ib.get("kind") == "video":
+                    entries.append(dict(ib, is_merged=False, group_id=group_for_y(ib["cy"]), lines=[], file_card=None))
+                    continue
                 # Skip contours overlapping an existing OCR block (e.g. text bubble / merged card / file card)
                 overlaps_block = False
                 for b in blocks:
@@ -2411,7 +2588,13 @@ class VisualWeChatCapturer:
                     has_selected_image = False
                     for entry in chosen_entries:
                         ekind = entry.get("kind")
-                        if ekind == "image":
+                        if ekind == "video":
+                            if self.capture_transfer_video(main_h, rect, img, entry):
+                                parts.append("[视频]")
+                            else:
+                                self.set_incomplete("未能核实这条视频的原文件。请在电脑微信确认下载完成后重试，未导入封面。")
+                                break
+                        elif ekind == "image":
                             has_selected_image = True
                             self.try_right_click_copy(main_h, int(l + entry["cx"]), int(t + entry["cy"]), prefix="wechat-transfer-img")
                             parts.append("[图片]")
@@ -2423,6 +2606,9 @@ class VisualWeChatCapturer:
                         else:
                             copied_txt = self.try_right_click_copy_text(main_h, int(l + entry["click_x"]), int(t + entry["click_y"]))
                             txt = copied_txt or (entry.get("text") or "").strip()
+                            if re.fullmatch(r"\[视频(?:\s*\d+[:：]\d+)?\]", txt):
+                                self.set_incomplete("微信仅返回了视频占位文字，请下载原视频后重试。")
+                                break
                             if txt:
                                 parts.append(txt)
                     # Only attach a tightly cropped screenshot of the selected message(s) if an image was selected

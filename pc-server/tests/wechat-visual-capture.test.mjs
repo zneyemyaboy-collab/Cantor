@@ -168,6 +168,54 @@ seen_ranges = [(491.0, 665.0, 311.0)]
 assert cwv.VisualWeChatCapturer._is_seen_image_range(590.0, 665.0, 311.0, seen_ranges) is True
 assert cwv.VisualWeChatCapturer._is_seen_image_range(818.0, 992.0, 311.0, seen_ranges) is False
 
+# A duration OCR fragment must not turn a transfer video into plain text.
+from unittest.mock import patch
+tile = np.full((158, 308, 3), 64, dtype=np.uint8)
+white = (255, 255, 255)
+bubble = dict(x1=0, y1=0, x2=308, y2=158, w=308, h=158, cx=154, cy=79)
+timer = lambda img: [{"text": "0：13"}]
+assert cwv.video_badge(tile, bubble, timer) is None
+cv2.circle(tile, (154,70), 22, white, 2, cv2.LINE_AA)
+arrow = tile.copy()
+cv2.rectangle(arrow, (153,59), (154,70), white, -1)
+cv2.fillConvexPoly(arrow, np.array([(147,70),(161,70),(154,78)]), white)
+badge = cwv.video_badge(arrow, bubble, timer)
+assert badge and badge["download"] and badge["seconds"] == 13, badge
+assert not cwv.video_badge(arrow, bubble, lambda _: [])["download"]
+cv2.fillConvexPoly(tile, np.array([(148,62),(148,78),(162,70)]), white)
+cap.ocr_crop = timer
+cap.detect_visual_image_bubbles = lambda *args, **kw: [bubble.copy()]
+timeline = cwv.VisualWeChatCapturer.extract_transfer_timeline(cap, tile, [item(263,110,298,130,"0:")], (0,0,308,158))
+assert len(timeline) == 1 and timeline[0]["kind"] == "video" and not timeline[0]["download"], timeline
+with patch.object(cwv, "video_snapshot", return_value={}), patch.object(cwv, "send_click", side_effect=AssertionError):
+    assert not cwv.VisualWeChatCapturer.capture_transfer_video(cap, 0, (0,0,308,158), tile, timeline[0])
+files = {Path("wanted.mp4"): (99,1,1,1,1), Path("newer.mp4"): (56,1,2,1,2)}
+with patch.object(cwv, "matches_video", side_effect=lambda p,*args: p.name == "wanted.mp4"):
+    assert cwv.selected_video(tile, 13, files) == Path("wanted.mp4")
+with patch.object(cwv, "matches_video", return_value=True):
+    assert cwv.selected_video(tile, 13, files) is None
+
+# Simulate a click followed by a partial write and two stable observations.
+entry = {**bubble, **badge}
+rect = (10,20,318,178)
+with tempfile.TemporaryDirectory() as root:
+    p = Path(root)/"requested.mp4"
+    p.write_bytes(b"demo")
+    meta = (4,p.stat().st_mtime_ns,1,1,1)
+    snaps = [{},{p:(2,1,1,1,1)},{p:meta},{p:meta}]
+    cap.add_captured_file = lambda path, **kw: path == p
+    with patch.object(cwv, "video_snapshot", side_effect=snaps), patch.object(cwv, "send_click") as click, \
+         patch.object(cwv, "grab_window", return_value=(rect,arrow)), patch.object(cwv, "wg") as wg, \
+         patch.object(cwv.time, "sleep"), patch.object(cwv, "matches_video", return_value=True) as match:
+        wg.GetForegroundWindow.return_value = wg.GetAncestor.return_value = 5
+        assert cwv.VisualWeChatCapturer.capture_transfer_video(cap, 5, rect, arrow, entry)
+        click.assert_called_once_with(rect[0]+entry["click_x"],rect[1]+entry["click_y"])
+        assert match.call_count == 1
+    with patch.object(cwv, "video_snapshot", return_value={}), patch.object(cwv, "send_click") as click, \
+         patch.object(cwv, "grab_window", return_value=(rect,tile)), patch.object(cwv, "wg") as wg:
+        wg.GetForegroundWindow.return_value = wg.GetAncestor.return_value = 5
+        assert not cwv.VisualWeChatCapturer.capture_transfer_video(cap, 5, rect, arrow, entry)
+        click.assert_not_called()
 print("VISUAL_UNIT_PASS")
 `;
 
@@ -176,7 +224,7 @@ test("WeChat visual capture strictly isolates latest/time-group messages and par
 }, () => {
   const result = spawnSync("python", ["-X", "utf8", "-c", pyScript], {
     windowsHide: true,
-    env: { ...process.env, WX_VISUAL_SCRIPT: fileURLToPath(new URL("../../scripts/capture-wechat-visual.py", import.meta.url)) },
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1", WX_VISUAL_SCRIPT: fileURLToPath(new URL("../../scripts/capture-wechat-visual.py", import.meta.url)) },
     encoding: "utf8",
     timeout: 25_000,
   });

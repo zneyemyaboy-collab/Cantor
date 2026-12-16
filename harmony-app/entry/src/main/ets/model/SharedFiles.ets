@@ -1,8 +1,8 @@
 import { fileIo } from '@kit.CoreFileKit';
 
 export const MAX_SHARED_FILES = 10;
-export const MAX_SHARED_BYTES = 60 * 1024 * 1024;
-export const MAX_SHARED_FILE_BYTES = 40 * 1024 * 1024;
+// Bridge offsets must stay exact. Actual capacity is determined by available storage.
+export const MAX_SHARED_BYTES = Number.MAX_SAFE_INTEGER;
 
 export interface StagedSharedFile {
   token: string;
@@ -25,7 +25,7 @@ export async function copySharedFile(uri: string, path: string, limit: number): 
   try {
     source = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
     const size = (await fileIo.stat(source.fd)).size;
-    if (size > 0 && size <= Math.min(limit, MAX_SHARED_FILE_BYTES)) {
+    if (Number.isSafeInteger(size) && size > 0 && size <= limit) {
       output = await fileIo.open(path, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
       await fileIo.copyFile(source.fd, output.fd);
       if ((await fileIo.stat(output.fd)).size === size && (await fileIo.stat(source.fd)).size === size) {
@@ -62,7 +62,7 @@ export function mergeShares(first: StagedSharePayload, next: StagedSharePayload)
   }
   for (let i = 0; i < next.files.length; i++) {
     const f = next.files[i];
-    if (files.length < MAX_SHARED_FILES && f.size <= MAX_SHARED_FILE_BYTES && bytes + f.size <= MAX_SHARED_BYTES) {
+    if (files.length < MAX_SHARED_FILES && Number.isSafeInteger(f.size) && f.size > 0 && f.size <= MAX_SHARED_BYTES - bytes) {
       files.push(f);
       bytes += f.size;
     } else {

@@ -73,14 +73,59 @@ test("incomplete and cancelled batches never create visible files and all limits
   const { root, upload } = await fixture(t);
   const MiB = 1024 * 1024;
   for (const sizes of [[40*MiB+1], [40*MiB,20*MiB+1]]) {
-    await assert.rejects(upload({ operation: "begin", files: sizes.map(size => ({ name: "x", size })) }), { status: 413 });
+    const { uploadId } = await upload({ operation: "begin", files: sizes.map(size => ({ name: "x", size })) });
+    await upload({ operation: "cancel", uploadId });
   }
+  for (const sizes of [[-1], [.5], [NaN], [Number.MAX_SAFE_INTEGER, 1], Array(11).fill(1)]) {
+    await assert.rejects(upload({ operation: "begin", files: sizes.map(size => ({ name: "x", size })) }), { status: 400 });
+  }
+  await assert.rejects(upload({ operation: "begin", files: [{name: "x", size: Number.MAX_SAFE_INTEGER}] }), { status: 507 });
   const { uploadId } = await upload({ operation: "begin", files: [{ name: "文档", size: 10 }] });
   await assert.rejects(upload({ operation: "part", uploadId, index: 0, offset: 0, dataBase64: "YQ==" }), { status: 400 });
   await upload({ operation: "cancel", uploadId });
   await assert.rejects(upload({ operation: "commit", uploadId }), { status: 404 });
   assert.equal((await readdir(join(root, "uploads")).catch(() => [])).length, 0);
   assert.equal((await readdir(join(root, ".upload-staging"))).length, 0);
+});
+
+test("mobile uploads over both legacy limits survive a lost part receipt and preserve the original hash", async t => {
+  const { createHash } = await import("node:crypto");
+  const { createReadStream } = await import("node:fs");
+  const { uploadAttachments } = await import("../public/mobile-upload.js");
+  const { upload } = await fixture(t);
+  const size = 65 * 1024 ** 2 + 17;
+  const expected = createHash("sha256");
+  let retries = 0, previous = 0;
+  const file = {
+    size,
+    slice(start, end) {
+      const block = Buffer.alloc(Math.min(size, end) - start, start / (2 * 1024 ** 2));
+      expected.update(block);
+      return new Blob([block]);
+    },
+  };
+  const { savedFiles } = await uploadAttachments("a", [{ file, name: "长视频.mp4", type: "video/mp4" }], {
+    async post(route, payload) {
+      assert.equal(route, "/api/thread/upload");
+      const result = await upload(payload);
+      if (payload.operation === "part" && payload.offset === 0 && !retries++) {
+        throw Object.assign(Error("lost response"), {status: 502});
+      }
+      return result;
+    },
+    async read(block) {
+      assert.ok(block.size <= 2 * 1024 ** 2);
+      return "data:video/mp4;base64," + Buffer.from(await block.arrayBuffer()).toString("base64");
+    },
+    progress(n) { assert.ok(n > previous && n <= size); previous = n; },
+    wait: async () => {},
+  });
+  assert.equal(retries, 2);
+  assert.equal(previous, size);
+  assert.equal(savedFiles.length, 1);
+  const actual = createHash("sha256");
+  for await (const block of createReadStream(savedFiles[0].path)) actual.update(block);
+  assert.equal(actual.digest("hex"), expected.digest("hex"));
 });
 
 test("bare filename lookup refuses ambiguous matches, generic previews and incomplete searches", async t => {

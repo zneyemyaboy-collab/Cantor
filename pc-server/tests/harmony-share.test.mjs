@@ -39,8 +39,8 @@ test("back-to-back system shares keep both texts and ordered files up to the dra
   const b = { title: "B", text: "乙", files: [{token:"2",size:30*1024*1024}, {token:"3",size:20}], skipped: 1 };
   const merged = mergeShares(a,b);
   assert.match(merged.text,/A\n甲\n\nB\n乙/);
-  assert.deepEqual(Array.from(merged.files,f=>f.token),["1","3"]);
-  assert.equal(merged.skipped,2);
+  assert.deepEqual(Array.from(merged.files,f=>f.token),["1","2","3"]);
+  assert.equal(merged.skipped,1);
   assert.equal(a.files.length,1);
   assert.equal(b.files.length,2);
 });
@@ -71,7 +71,12 @@ test("short Harmony reads resume at actual offset, failed chunks cannot become t
 test("share transfer checks the combined draft before acknowledging any message", () => {
   const mb = n => ({size: n*1024*1024});
   assert.ok(fitsShare([mb(39)], [mb(21)]));
-  assert.ok(!fitsShare([mb(39)], [mb(22)]));
+  assert.ok(fitsShare([mb(39)], [mb(22)]));
   assert.ok(!fitsShare([mb(1)], Array(10).fill(mb(1))));
-  assert.ok(!fitsShare([], [mb(41)]));
+  assert.ok(fitsShare([], [mb(41)]));
+  assert.ok(fitsShare([], [mb(4097)]));
+  for (const size of [NaN, -1, .5, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.ok(!fitsShare([], [{size}]));
+  }
+  assert.ok(!fitsShare([{size: Number.MAX_SAFE_INTEGER}], [{size: 1}]));
 });

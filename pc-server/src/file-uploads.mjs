@@ -1,10 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readdir, rename, rm, stat } from "node:fs/promises";
+import { mkdir, open, readdir, rename, rm, stat, statfs } from "node:fs/promises";
 import { dirname, extname, resolve } from "node:path";
 
 const CHUNK = 2 * 1024 * 1024;
-const SINGLE = 40 * 1024 * 1024;
-const TOTAL = 60 * 1024 * 1024;
+// These are memory budgets for legacy inline requests and model image data.
+// Chunked file uploads never have to fit into either buffer.
+const INLINE_SINGLE = 40 * 1024 * 1024;
+const INLINE_TOTAL = 60 * 1024 * 1024;
 const TTL = 30 * 60_000;
 const error = (status, message) => Object.assign(new Error(message), { status });
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -96,7 +98,8 @@ async function pruneUploadsDir(uploadsRoot, {
   let remainingCount = survivors.length;
   for (const batch of survivors) {
     if (remainingCount <= maxBatches && totalBytes <= maxTotalBytes) break;
-    if (batch.name === keepBatchName || pinned(batch.dirPath)) continue;
+    // A large attachment must not evict the rest of a draft during pre-upload.
+    if (batch.name === keepBatchName || pinned(batch.dirPath) || now - batch.mtimeMs < TTL) continue;
     await rm(batch.dirPath, { recursive: true, force: true }).catch(() => {});
     remainingCount -= 1;
     totalBytes = Math.max(0, totalBytes - batch.sizeBytes);
@@ -110,8 +113,7 @@ function manifest(files) {
   return files.map(item => {
     const size = item?.size;
     if (!Number.isSafeInteger(size) || size < 0) throw error(400, "文件大小无效");
-    if (size > SINGLE) throw error(413, "单个文件超过 40 MB 上限");
-    if ((total += size) > TOTAL) throw error(413, "附件总大小超过 60 MB 上限");
+    if (!Number.isSafeInteger(total += size)) throw error(400, "附件总大小无效");
     const preferred = sanitizeUploadedFilename(item.name);
     const ext = extname(preferred);
     const stem = ext ? preferred.slice(0, -ext.length) : preferred;
@@ -167,11 +169,18 @@ export class UploadStore {
     const entries = manifest(files);
     this.#initialized ??= this.#prepare().catch(err => { this.#initialized = null; throw err; });
     await this.#initialized;
+    // Reserve only the space not already accounted for by statfs. Check and
+    // register without an intervening await so concurrent begins share a budget.
+    const disk = await statfs(this.#temp);
+    const remaining = entries.reduce((sum, e) => sum + e.size, 0);
+    let free = disk.bavail * disk.bsize;
+    for (const batch of this.#batches.values()) free -= batch.remaining;
+    if (remaining > free) throw error(507, "电脑存储空间不足，请清理空间后重试");
     if (this.#closed) throw error(409, "上传服务已关闭");
     if (this.#batches.size >= 128 || [...this.#batches.values()].filter(b => !b.saved).length >= 8) throw error(429, "当前上传过多，请稍后重试");
     const id = randomUUID();
     const folder = Date.now() + "-" + id;
-    const batch = { id, threadId, entries, dir: resolve(this.#temp, folder), folder, tail: Promise.resolve() };
+    const batch = { id, threadId, entries, remaining, dir: resolve(this.#temp, folder), folder, tail: Promise.resolve() };
     this.#batches.set(id, batch);
     this.#touch(batch);
     batch.tail = (async () => {
@@ -213,6 +222,10 @@ export class UploadStore {
           written += bytesWritten;
         }
         entry.parts.set(offset, digest);
+        batch.remaining -= bytes.length;
+      } catch (err) {
+        if (err.code === "ENOSPC" || err.code === "EDQUOT") throw error(507, "电脑存储空间不足，请清理空间后重试");
+        throw err;
       } finally { await handle.close(); }
     }
     return { ok: true, index, offset };
@@ -239,7 +252,12 @@ export class UploadStore {
     threadId = String(threadId).trim();
     if (!operation) {
       if (!Array.isArray(files) || !files.length || files.length > 10) throw error(400, "每次请选择 1 至 10 个附件");
-      const decoded = files.map(f => decode(f?.dataBase64, SINGLE));
+      let budget = INLINE_TOTAL;
+      const decoded = files.map(f => {
+        const data = decode(f?.dataBase64, Math.min(INLINE_SINGLE, budget));
+        budget -= data.length;
+        return data;
+      });
       const batch = await this.#begin(threadId, files.map((f, i) => ({ ...f, size: decoded[i].length })));
       const job = (async () => {
         for (const [i, bytes] of decoded.entries()) {
@@ -294,7 +312,7 @@ export class UploadStore {
       if (!Number.isInteger(index) || !file?.uploadRef || batch.threadId !== threadId) {
         throw error(409, "附件与会话不匹配或已过期，请重新上传");
       }
-      if ((total += file.size) > TOTAL) throw error(413, "图片总大小超出限制");
+      if ((total += file.size) > INLINE_TOTAL) throw error(413, "图片总大小超出限制");
       const changed = () => error(409, "已上传的图片发生变化，请重新选择");
       const handle = await open(file.path, "r").catch(() => { throw changed(); });
       try {

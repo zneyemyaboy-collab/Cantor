@@ -1,16 +1,15 @@
 const CHUNK_BYTES = 256 * 1024;
-const MB = 1024 * 1024;
 
 export function fitsShare(existing, incoming) {
   const files = [...existing, ...incoming];
-  return files.length <= 10 && files.every(f => f.size >= 0 && f.size <= 40 * MB)
-    && files.reduce((bytes, f) => bytes + f.size, 0) <= 60 * MB;
+  return files.length <= 10 && files.every(f => Number.isSafeInteger(f.size) && f.size >= 0)
+    && Number.isSafeInteger(files.reduce((bytes, f) => bytes + f.size, 0));
 }
 
 async function unpackFile(bridge, file, pause) {
-  const parts = [];
+  // Stream into the WebView's blob store without retaining every chunk in JS.
   let offset = 0;
-  while (offset < file.size) {
+  const stream = new ReadableStream({ async pull(controller) {
     const requested = Math.min(CHUNK_BYTES, file.size - offset);
     const b64 = bridge.readSharedFileChunk(file.token, offset, requested);
     if (!b64) throw Error("读取分享文件失败");
@@ -18,12 +17,15 @@ async function unpackFile(bridge, file, pause) {
     if (!raw.length || raw.length > requested) throw Error("分享文件大小不符");
     const bytes = new Uint8Array(raw.length);
     for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-    parts.push(bytes);
+    controller.enqueue(bytes);
     // Providers may return a short read. Resume at the actual byte offset.
     offset += bytes.length;
     if (offset < file.size) await pause();
-  }
-  return new File(parts, file.name || "shared-file", { type: file.mime || "application/octet-stream" });
+    else controller.close();
+  } });
+  const blob = await new Response(stream).blob();
+  if (blob.size !== file.size) throw Error("分享文件大小不符");
+  return new File([blob], file.name || "shared-file", { type: file.mime || "application/octet-stream" });
 }
 
 export async function unpackShare(bridge, payload, existing, pause = () => new Promise(resolve => setTimeout(resolve, 0))) {

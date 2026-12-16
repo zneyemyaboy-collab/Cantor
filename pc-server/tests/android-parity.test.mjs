@@ -5,7 +5,7 @@ import { readFile } from "node:fs/promises";
 const root = new URL("../../", import.meta.url);
 const readRepo = (rel) => readFile(new URL(rel, root), "utf8");
 
-test("Independent mobile releases keep Android v1.0.2 packaging and HarmonyOS v1.0.3 metadata consistent", async () => {
+test("Independent mobile releases keep Android v1.0.2 packaging and HarmonyOS v1.0.4 metadata consistent", async () => {
   const gradle = await readRepo("android-app/app/build.gradle.kts");
   const harmony = JSON.parse(await readRepo("harmony-app/AppScope/app.json5"));
   const ps1 = await readRepo("android-app/build-and-install.ps1");
@@ -13,8 +13,8 @@ test("Independent mobile releases keep Android v1.0.2 packaging and HarmonyOS v1
 
   assert.match(gradle, /versionCode\s*=\s*10002\b/);
   assert.match(gradle, /versionName\s*=\s*"1\.0\.2"/);
-  assert.equal(harmony.app.versionName, "1.0.3");
-  assert.equal(harmony.app.versionCode, 1000004);
+  assert.equal(harmony.app.versionName, "1.0.4");
+  assert.equal(harmony.app.versionCode, 1000005);
   assert.match(ps1, /Cantor-android-v1\.0\.2\.apk/);
   assert.match(ps1, /\$BuildOnly -and \$InstallOnly/);
   assert.match(sh, /Cantor-android-v1\.0\.2\.apk/);

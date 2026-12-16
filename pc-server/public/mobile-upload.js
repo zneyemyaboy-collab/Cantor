@@ -52,15 +52,18 @@ async function chunked(threadId, preparedItems, { post, read, progress, wait = s
       }
     }
   };
-  const parts = [];
-  preparedItems.forEach(({ uploadBlob }, index) => {
-    for (let offset = 0; offset < uploadBlob.size; offset += chunkSize) parts.push({ index, offset });
-  });
-  let cursor = 0, sent = 0, failed;
-  const concurrency = Math.max(1, Math.min(4, parts.length));
+  // Generate offsets on demand. Memory on the phone scales with concurrency.
+  let fileIndex = 0, nextOffset = 0, sent = 0, failed;
+  const concurrency = 4;
   const worker = async () => {
-    while (!failed && !signal?.aborted && cursor < parts.length) {
-      const { index, offset } = parts[cursor++];
+    while (!failed && !signal?.aborted && fileIndex < files.length) {
+      if (nextOffset >= files[fileIndex].size) {
+        fileIndex++;
+        nextOffset = 0;
+        continue;
+      }
+      const index = fileIndex, offset = nextOffset;
+      nextOffset += chunkSize;
       try {
         const block = preparedItems[index].uploadBlob.slice(offset, offset + chunkSize);
         const dataBase64 = base64(await read(block));

@@ -4,6 +4,11 @@
 
 ## v0.2.10 (2026-12-15) — HarmonyOS connections, progress and delivery receipts
 
+### WeChat videos and large attachments
+
+- Import the selected File Transfer video after matching its cover and duration. An incomplete or unverified download keeps your draft and asks you to retry.
+- Mobile uploads and HarmonyOS sharing no longer have 40 MB per-file or 60 MB combined caps. Send up to ten attachments with chunked transfers, subject to available storage. Very large images are sent as original files.
+
 ### Connection and recovery
 
 - Mobile loads the visible conversation or list first and reuses downloaded modules. Live updates reconnect after an interruption or a return to the foreground without creating duplicate connections.

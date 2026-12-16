@@ -4,8 +4,8 @@ import { bindThreadMenu, groupConversations, copyMobileText, createThreadTitles 
 import { createMobileBalance, balanceTime, readQuotaSnapshot } from "./mobile-balance.js?v=bd4c63e1dc17";
 import { createQuotaMonitor, quotaWarningText, isLegacyQuotaNotice, isOldBalance } from "./quota-alerts.js?v=c0afda8b9801";
 import { createHistory, createReads, createRefreshTimer, quotaFor, retainQuota, sameDraft, canQueueAfterSteer } from "./mobile-sync.js?v=2ad561e16e58";
-import { fitsShare, unpackShare } from "./mobile-share.js?v=b7b41a58b989";
-import { uploadAttachments } from "./mobile-upload.js?v=56f38cefdfdd";
+import { fitsShare, unpackShare } from "./mobile-share.js?v=5603d8c6c910";
+import { uploadAttachments } from "./mobile-upload.js?v=fec0dfa37f92";
 import { createMobileTransport, mobileBase, createId } from "./mobile-transport.js?v=20261215f8";
 import { bindMobileRealtime, isWeChatCaptureNetworkError, recoverWeChatCaptureResult } from "./mobile-realtime.js?v=20261215f8";
 
@@ -7173,31 +7173,32 @@ function renderAttachStrip(target) {
   if (target === "chat") updateComposerButtons();
 }
 
+// Inline previews need memory on both sides. These budgets only affect how
+// pictures are presented to the model, never whether the files can be uploaded.
+const inlineImageBudget = 60 * 1024 ** 2;
+const inlineImageSize = 40 * 1024 ** 2;
 async function addAttachments(target, fileList) {
   const files = Array.from(fileList || []);
   if (!files.length) return;
   const list = getAttachList(target);
   const MAX_FILES = 10;
-  const MAX_SINGLE = 40 * 1024 * 1024;
-  const MAX_TOTAL = 60 * 1024 * 1024;
-  let totalBytes = list.reduce((sum, item) => sum + (item.size || 0), 0);
 
   for (const file of files) {
     if (list.length >= MAX_FILES) {
       showToast(`最多同时添加 ${MAX_FILES} 个附件`);
       break;
     }
-    if (file.size > MAX_SINGLE) {
-      showToast(`${file.name} 超过 40 MB 上限`, 2800);
+    if (!fitsShare(list, [file])) {
+      showToast("无法读取附件大小，请重新选择", 2800);
       continue;
-    }
-    if (totalBytes + file.size > MAX_TOTAL) {
-      showToast("附件总大小不能超过 60 MB", 2800);
-      break;
     }
     const mime = String(file.type || "").toLowerCase();
     const imageExtension = /\.(png|jpe?g|webp|gif|bmp|heic)$/i.exec(file.name)?.[1].toLowerCase().replace(/^jpg$/, "jpeg");
-    const isImage = file.size > 0 && (mime.startsWith("image/") || Boolean(imageExtension));
+    // Large originals travel as files. Avoid decoding a huge image or encoding
+    // a second copy as an in-memory data URL for the optimistic chat bubble.
+    const imageBytes = list.reduce((sum, item) => sum + (item.isImage ? item.size : 0), 0);
+    const isImage = file.size > 0 && file.size <= inlineImageSize && imageBytes + file.size <= inlineImageBudget
+      && (mime.startsWith("image/") || Boolean(imageExtension));
     const isVideo = mime.startsWith("video/") || /\.(mp4|mov|webm|mkv|avi|m4v)$/i.test(file.name);
     const isAudio = mime.startsWith("audio/") || /\.(mp3|wav|m4a|aac|ogg|flac)$/i.test(file.name);
     const previewUrl = isImage ? URL.createObjectURL(file) : "";
@@ -7213,10 +7214,12 @@ async function addAttachments(target, fileList) {
       previewUrl,
     };
     list.push(entry);
-    if (target === "chat" && state.activeThreadId) {
+    // Each chunked upload already runs four workers. Do not launch forty
+    // concurrent requests when ten movies are selected together.
+    if (target === "chat" && state.activeThreadId &&
+        (file.size < 4 * 1024 ** 2 || !list.some(a => a._preupload && a.size >= 4 * 1024 ** 2))) {
       prewarmChatAttachment(entry, state.activeThreadId);
     }
-    totalBytes += file.size || 0;
   }
   renderAttachStrip(target);
 }
@@ -10374,7 +10377,11 @@ function transferWxAttachmentsTo(target) {
   const MAX_FILES = 10;
   let moved = 0;
   while (state.wxAttachments.length && dest.length < MAX_FILES) {
-    dest.push(state.wxAttachments.shift());
+    const file = state.wxAttachments.shift();
+    if (file.isImage && file.size + dest.reduce((n, a) => n + (a.isImage ? a.size : 0), 0) > inlineImageBudget) {
+      file.isImage = false;
+    }
+    dest.push(file);
     moved += 1;
   }
   if (state.wxAttachments.length) {
@@ -10398,7 +10405,7 @@ async function applyWeChatImport({ autoSend = true } = {}) {
     return;
   }
   if (!fitsShare(getAttachList(target), state.wxAttachments)) {
-    showToast("合并后超过 10 个附件或 60 MB，请先删减，已保留全部草稿", 3200);
+    showToast("合并后超过 10 个附件或文件大小无效，已保留全部草稿", 3200);
     return;
   }
   const ackId = String(state.wxPendingAckId || "").trim();
