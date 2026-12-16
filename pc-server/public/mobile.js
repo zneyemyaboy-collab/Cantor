@@ -5272,11 +5272,15 @@ function openSessionActions(scope) {
   const path = scope === "chat"
     ? `<div class="bound-dir">${icon("folder")}<span>工作区<small>${escapeHtml(cwd || "默认工作区")}</small></span></div>`
     : row("folder", "工作区", shortDirName(cwd) || "默认工作区", 'data-go="workspace"');
-  $("sessionActions").innerHTML = path + "<hr>" +
+  const permission = scope === "chat"
+    ? row("shield", "执行权限", permissionName[ctx.permission], 'data-pick-mode="chat-perm" aria-haspopup="dialog"')
+    : "";
+  $("sessionActions").innerHTML = path + "<hr>" + permission +
     row("bell", "通知偏好", state.notifyPrefs.enabled ? "已开启" : "已关闭", 'data-go="preferences"') +
     row("palette", "外观与配色", "", 'data-go="skin"') +
     '<button type="button" data-go="done" class="primary-full-btn">完成</button>';
   actionSheet("session", "会话设置", scope);
+  syncPermissionButtons(ctx);
 }
 
 function syncWorkspaceLabel() {
@@ -5303,10 +5307,18 @@ function openAttachments(scope) {
   $("newWechatImportBtn").hidden = scope !== "new";
   const perm = $("choosePermission");
   perm.dataset.pickMode = scope + "-perm";
-  const ctx = controlContext(scope);
-  perm.disabled = !ctx || preferenceSaves.has(ctx.threadId);
-  perm.querySelector("small").textContent = ctx ? permissionName[ctx.permission] : "";
   actionSheet("attachment", "添加到对话", scope);
+  syncPermissionButtons(controlContext(scope));
+}
+
+function syncPermissionButtons(ctx) {
+  if (!actionScope || (ctx && ctx.scope !== actionScope)) return;
+  const saving = ctx && preferenceSaves.has(ctx.threadId);
+  for (const button of $("actionBackdrop").querySelectorAll('[data-pick-mode$="-perm"]')) {
+    if (button.closest("[hidden]")) continue;
+    button.disabled = !ctx || saving;
+    button.querySelector("small").textContent = saving ? "保存中…" : ctx ? permissionName[ctx.permission] : "读取中…";
+  }
 }
 
 async function pasteIntoComposer(scope) {
@@ -5589,7 +5601,9 @@ function paintChips(ctx) {
 }
 
 function renderChatControlChips() {
-  paintChips(controlContext("chat"));
+  const ctx = controlContext("chat");
+  paintChips(ctx);
+  if (actionScope === "chat") syncPermissionButtons(ctx);
 }
 
 function renderNewControlChips() {
@@ -7747,6 +7761,10 @@ async function applyPickerValue(value, confirmed = false) {
     const res = await apiPost("/api/thread/prefs", { threadId, ...change });
     invalidateSnapshot(threadId);
     const saved = res?.prefs || {};
+    if (change.permissionMode && (res?.ok === false || saved.permissionMode !== change.permissionMode ||
+        (res.threadId && res.threadId !== threadId))) {
+      throw Object.assign(new Error("电脑端没有确认权限更改"), { uncertain: true });
+    }
     if (change.serviceTier && saved.serviceTier !== change.serviceTier) throw new Error("电脑端没有确认速度更改");
     if (state.activeThread?.id === threadId) {
       const current = state.activeThread;
@@ -7754,7 +7772,10 @@ async function applyPickerValue(value, confirmed = false) {
       if (saved.serviceTier !== undefined) current.serviceTier = saved.serviceTier;
       if (speedMsg) showToast(speedMsg);
       if (change.model) current.model = saved.model || change.model;
-      if (change.permissionMode) current.permissionMode = saved.permissionMode || change.permissionMode;
+      if (change.permissionMode) {
+        current.permissionMode = saved.permissionMode;
+        if (!res.autoApprovedCount) showToast("会话权限已保存 · " + permissionName[saved.permissionMode]);
+      }
       current.reasoningEffort = saved.reasoningEffort ?? change.effort ?? current.reasoningEffort;
       if (res?.autoApprovedCount > 0) showToast(`已切换并自动放行 ${res.autoApprovedCount} 项待审批`);
     }

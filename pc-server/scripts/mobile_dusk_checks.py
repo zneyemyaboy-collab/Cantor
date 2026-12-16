@@ -87,6 +87,7 @@ window.fetch=async (path,opt={})=>{
     if(f.rejectPrefs)return ok({error:{message:"模拟写入失败"}},400);
     const t=f.threads.find(x=>x.id===body.threadId);
     if(!t)return ok({},404);
+    if(body.permissionMode && f.pausePermission) await new Promise(done=>f.ackPermission=done);
     if(body.permissionMode)t.permissionMode=body.permissionMode;
     if(body.model && body.model!==t.model) delete t.serviceTier;
     if(body.model)t.model=body.model;
@@ -427,7 +428,7 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     click('[data-thread-action="notices"]')
     loc("#notifySheetBackdrop").wait_for()
     click("#closeNotifySheetBtn")
-    assert not loc(".perm-chip, .picker-links, #pickerLinks, #sessionActions [data-pick-mode]").count()
+    assert not loc(".perm-chip, .picker-links, #pickerLinks").count()
     assert loc("#chatControlsRow button").count() == 1
     click("#chatModelChip")
     click(".effort-name")
@@ -564,10 +565,21 @@ def check_dusk(page, width, dark, prefix, errors, screens):
         loc("#toast").wait_for(state="hidden")
     snap("37_多档速度")
     escape()
-    click("#chatAttachBtn")
-    click("#choosePermission")
+    click("#chatMore")
+    click('[data-thread-action="settings"]')
+    permission = loc('#sessionActions [data-pick-mode="chat-perm"]')
+    ev("fixture.pausePermission=true")
+    permission.tap()
     click('[data-pick-val="safe"]')
-    assert prefs(4)["effort"] == "persistent"
+    wait("!!fixture.ackPermission")
+    click("#chatAttachBtn")
+    assert loc("#choosePermission").is_disabled()
+    ev("fixture.pausePermission=false;fixture.ackPermission()")
+    saved_perm = prefs(4)
+    assert saved_perm["effort"] == "persistent" and saved_perm["permissionMode"] == "safe"
+    assert loc("#choosePermission").is_enabled()
+    assert loc("#choosePermission small").inner_text() == "只读安全"
+    click("#closeAction")
     click("#chatEffortChip")
     click(".effort-name")
     click('[data-pick-val="lite"]')
