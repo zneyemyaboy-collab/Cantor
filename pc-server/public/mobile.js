@@ -1,4 +1,4 @@
-import { icon, effortChoices, effortTone, speedChoices, preferenceChange, matchesThread, renderIcons, mountEffort, bindSheetNavigation } from "./mobile-dusk.js?v=f12751e8b439";
+import { icon, effortChoices, effortTone, speedChoices, preferenceChange, matchesThread, renderIcons, mountEffort, bindSheetNavigation, bindPressFeedback } from "./mobile-dusk.js?v=9ea63fc4612f";
 import { createSessionState } from "./session-state.js?v=58eef9410fb1";
 import { bindThreadMenu, groupConversations, copyMobileText, createThreadTitles } from "./mobile-conversation.js?v=1d0a5e4e156f";
 import { createMobileBalance, balanceTime, readQuotaSnapshot } from "./mobile-balance.js?v=bd4c63e1dc17";
@@ -4093,10 +4093,32 @@ function updateLivePlanForThread(threadId, rawPayload, turnId = "", source = "li
   return true;
 }
 
+// A new HTTP request can still observe the previous on-disk turn after the
+// live start event. Remember only known predecessors. An unseen ID can be a
+// legitimate new turn whose start was missed while the phone was offline.
+const codexTurns = new Map();
+function previousCodexTurn(threadId, id) {
+  return Boolean(id && codexTurns.get(threadId)?.includes(id, 1));
+}
+
+function rememberCodexTurn(threadId, id) {
+  if (!id || previousCodexTurn(threadId, id)) return;
+  const recent = codexTurns.get(threadId) || [];
+  if (recent[0] === id) return;
+  const active = threadId === state.activeThreadId;
+  const ids = new Set([id, active && state.streamingTurnId,
+    state.livePlanByThread.get(threadId)?.turnId,
+    active && state.activeThread?.turns?.at(-1)?.id, ...recent].filter(Boolean));
+  codexTurns.delete(threadId);
+  if (codexTurns.size >= 64) codexTurns.delete(codexTurns.keys().next().value);
+  codexTurns.set(threadId, [...ids].slice(0, 8));
+}
+
 function readSnapshotPlan(threadId, data) {
   const raw = data?.plan ?? data?.activity?.plan;
   if (!raw) return false;
   const turnId = data.activity?.turnId || data.streaming?.turnId || data.thread?.turns?.at(-1)?.id || state.streamingTurnId;
+  if (previousCodexTurn(threadId, turnId)) return false;
   return updateLivePlanForThread(threadId, raw, turnId || "", "snapshot");
 }
 
@@ -4105,7 +4127,8 @@ function getActiveThreadPlan() {
   if (!t || !state.activeThreadId) return null;
   const running = isThreadRunning(t);
   const current = t.provider === "codex" && ((running && state.streamingTurnId) || t.turns?.at(-1)?.id);
-  const matches = (plan) => !current || !plan?.turnId || plan.turnId === current;
+  const matches = plan => !previousCodexTurn(t.id, plan?.turnId) &&
+    (!current || !plan?.turnId || plan.turnId === current);
   const cached = state.livePlanByThread.get(t.id);
   const history = extractLatestPlanFromThread(t);
   const livePlan = matches(cached) ? cached : null;
@@ -7752,6 +7775,14 @@ async function applyPickerValue(value, confirmed = false) {
 function applyLoadedThreadData(threadId, data, { forceScroll = false } = {}) {
   if (!data || threadId !== state.activeThreadId) return;
   const threadObj = { ...(data.thread || data) };
+  // Keep valid history and approval/queue updates, but never let a lagging
+  // activity snapshot replace a newer live turn, its text, or its checklist.
+  if (previousCodexTurn(threadId, data.activity?.turnId || data.streaming?.turnId)) {
+    data = { ...data, activity: null, streaming: null, plan: null, activityCursor: "" };
+    threadObj.live = state.livePhaseByThread.has(threadId);
+  } else if (previousCodexTurn(threadId, data.streaming?.turnId)) {
+    data = { ...data, streaming: null };
+  }
   const turns = Array.isArray(threadObj?.turns) ? threadObj.turns : [];
   const lastTurn = turns.length ? turns[turns.length - 1] : null;
   const hasExplicitLiveFlag = typeof threadObj?.live === "boolean";
@@ -7787,7 +7818,10 @@ function applyLoadedThreadData(threadId, data, { forceScroll = false } = {}) {
   if (serverRunning) {
     threadObj.live = true;
     const activeId = data.activity?.turnId || data.streaming?.turnId;
-    if (activeId) state.streamingTurnId = activeId;
+    if (activeId) {
+      if (threadObj.provider === "codex") rememberCodexTurn(threadId, activeId);
+      state.streamingTurnId = activeId;
+    }
     state.liveFalseStreakByThread.delete(threadId);
     ensureLiveStartedAt(threadId, Number(lastTurn?.startedAt || 0));
     const actPhase = String(data.activity?.phase || "").trim();
@@ -10743,6 +10777,8 @@ function startLiveActivityPolling() {
           const raw = await apiGet(`/api/thread/activity?id=${encodeURIComponent(targetId)}${cursorQs}`).catch(() => null);
           const act = desktopSessions.activity(targetId, raw, state.activityCursor);
           if (act && version === snapshotVersion && state.activeThreadId === targetId) {
+            if (previousCodexTurn(targetId, act.activity?.turnId || act.streaming?.turnId)) return;
+            if (previousCodexTurn(targetId, act.streaming?.turnId)) act.streaming = null;
             const prevLive = Boolean(state.activeThread?.live);
             if (act.cursor) state.activityCursor = act.cursor;
             if (Array.isArray(act.queuedTurns)) {
@@ -10816,6 +10852,7 @@ function startLiveActivityPolling() {
               const previousTurnId = state.streamingTurnId;
               const activeId = act.activity?.turnId || act.streaming?.turnId;
               if (activeId && activeId !== state.streamingTurnId) {
+                if (state.activeThread?.provider === "codex") rememberCodexTurn(targetId, activeId);
                 state.streamingTurnId = activeId;
                 state.streamingText = isSteerReplay(targetId, "text", srvText, act.streaming?.itemId) ? "" : srvText;
                 state.streamingThought = isSteerReplay(targetId, "thought", srvThought, act.streaming?.thoughtId) ? "" : srvThought;
@@ -11138,6 +11175,11 @@ function bindSseEvents(listen) {
     const pName = providerName(evt.provider);
     const started = evt.method === "turn/started" || evt.type === "turn_started";
     const completed = evt.method === "turn/completed" || evt.type === "turn_completed";
+    if (evt.type === "codex_notification" || evt.provider === "codex") {
+      const id = evt.params?.turn?.id || evt.params?.turnId || evt.turn?.id;
+      if (previousCodexTurn(tid, id)) return;
+      if (started) rememberCodexTurn(tid, id);
+    }
     if (started || completed) {
       invalidateSnapshot(tid);
       const row = state.threads.find((thread) => thread.id === tid);
@@ -11396,6 +11438,7 @@ function bindSseEvents(listen) {
 /* 事件绑定 */
 let sheetNavigation;
 function bindEvents() {
+  bindPressFeedback(document, window);
   sheetNavigation = bindSheetNavigation([
     [$("mediaLightbox"), closeLightbox],
     [$("pickerSheetBackdrop"), closePickerSheet],

@@ -126,14 +126,93 @@ def check_running_mark(page, prefix, screens):
     page.emulate_media(reduced_motion="no-preference")
 
 
+def check_press_feedback(page, prefix, screens):
+    """Inspect actual animation frames without dispatching click or sending a turn."""
+    ev = page.evaluate
+    attach = page.locator("#chatAttachBtn")
+    attach.wait_for(state="visible")
+    ev("""() => {
+      const button=document.querySelector('#chatAttachBtn');
+      const glyph=button.querySelector('svg');
+      const press=(el,type,x=8,y=8)=>el.dispatchEvent(new PointerEvent(type,{
+        bubbles:true,pointerId:21,isPrimary:true,pointerType:'touch',clientX:x,clientY:y,button:0
+      }));
+      const moving=el=>el.getAnimations({subtree:true}).filter(a=>a.effect.getKeyframes().some(f=>'scale' in f));
+      const box=el=>{const b=el.getBoundingClientRect();return [b.x,b.y,b.width,b.height].join(',')};
+      fixture.tap={button,glyph,press,moving,box};
+    }""")
+    down = ev("""() => {
+      const {button,glyph,press,moving,box}=fixture.tap;
+      const before=box(button), normal=getComputedStyle(button).boxShadow;
+      press(button,'pointerdown');
+      const a=moving(glyph)[0];a.pause();a.currentTime=a.effect.getTiming().duration;
+      return [button.dataset.pressing,before===box(button),Number(getComputedStyle(glyph).scale),
+        getComputedStyle(button).boxShadow!==normal];
+    }""")
+    assert down[:2] == ["icon", True] and .81 < down[2] < .86 and down[3], down
+    if screens:
+        page.screenshot(path=str(screens / ("浅色按下.png" if prefix else "深色按下.png")))
+    up = ev("""() => {
+      const {button,glyph,press,moving}=fixture.tap;
+      press(button,'pointerup');
+      const [a]=moving(glyph);a.pause();a.currentTime=.58*a.effect.getTiming().duration;
+      return [!button.dataset.pressing,Number(getComputedStyle(glyph).scale),moving(glyph).length];
+    }""")
+    assert up[0] and 1.03 < up[1] < 1.09 and up[2] == 1, up
+    if screens:
+        page.screenshot(path=str(screens / ("浅色回弹.png" if prefix else "深色回弹.png")))
+    assert ev("""() => {
+      const {button,glyph,press,moving}=fixture.tap;
+      for(let i=0;i<8;i++){
+        press(button,'pointerdown');press(button,'pointerup');
+        if(moving(glyph).length!==1)return false;
+      }
+      const stop=()=>!document.querySelector('[data-pressing]')&&!moving(glyph).length;
+      for(const kind of ['pointermove','pointercancel','contextmenu']){
+        press(button,'pointerdown');press(button,kind,8,48);press(button,'pointerup');
+        if(!stop())return false;
+      }
+      const model=document.querySelector('#chatModelChip');
+      press(model,'pointerdown');
+      if(model.dataset.pressing!=='key')return false;
+      press(model,'pointercancel');
+      const send=document.querySelector('#sendBtn');
+      if(!send.disabled)return false;
+      press(send,'pointerdown');press(send,'pointerup');
+      if(send.dataset.pressing||moving(send).length)return false;
+      button.dispatchEvent(new KeyboardEvent('keydown',{key:' ',bubbles:true}));
+      if(!button.dataset.pressing)return false;
+      window.dispatchEvent(new Event('blur'));
+      return stop();
+    }""")
+    page.emulate_media(reduced_motion="reduce")
+    assert ev("""() => {
+      const {button,press,moving}=fixture.tap;
+      press(button,'pointerdown');
+      const held=button.dataset.pressing==='icon' && !moving(button).length;
+      press(button,'pointerup');
+      return held && !moving(button).length && !button.dataset.pressing;
+    }""")
+    page.emulate_media(reduced_motion="no-preference")
+    ev("""() => {
+      const {press}=fixture.tap;
+      const row=document.querySelector('.file-card-main');
+      press(row,'pointerdown');press(row,'pointermove',8,40);press(row,'pointerup',8,40);
+    }""")
+    page.wait_for_timeout(80)
+    assert ev("!document.querySelector('[data-pressing]') && !fixture.last")
+    ev("delete fixture.tap")
+
+
 def check_weak(page, prefix, errors, screens):
     ev, wait, loc = page.evaluate, page.wait_for_function, page.locator
     page.set_default_timeout(10000)
     check_running_mark(page, prefix, screens)
     loc('[data-open-thread="codex:a:sample"]').first.click()
     wait("document.querySelector('#chatEffortLabel').textContent==='高'")
+    check_press_feedback(page, prefix, screens)
     download = loc(".file-card .media-dl-btn").first
-    download.click()
+    download.tap()
     wait("!!fixture.weak.releaseFirst")
     download.click()
     assert ev("fixture.weak.ends") == [65536, 65536]
@@ -347,9 +426,28 @@ def check_order(page, prefix, errors, screens):
     wait("!document.querySelector('#chatStream .is-optimistic') && fixture.order.calls===2")
     rows = ev("fixture.order.rows()")
     assert rows.count("顺便检查目录") == 2 and rows.index("顺便检查目录") < rows.index("又发现了一处目录页码。") < rows.rindex("顺便检查目录"), rows
-    ev("""() => {const s=fixture.order;
-        s.emit("turn/started",{turn:{id:"fresh",status:"inProgress"}});
+    ev("""() => {
+      const s=fixture.order;
+      s.count=s.reads;
+      s.emit("turn/started",{turnId:"fresh",turn:{id:"fresh",status:"inProgress"}});
+      // A read initiated *after* the new live event can still see old disk data.
+      s.emit("item/completed",{turnId:"fresh",item:{type:"commandExecution",id:"prepare"}});
     }""")
     assert loc("#taskPlanDock").is_hidden(), "old plan in new turn"
+    wait("fixture.order.reads>fixture.order.count")
+    page.evaluate("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())))")
+    assert loc("#taskPlanDock").is_hidden(), "stale snapshot restored the old checklist"
+    ev("""() => {
+      const s=fixture.order;
+      s.emit("turn/plan/updated",{turnId:"fresh",plan:[{step:"核对插图",status:"inProgress"}]});
+    }""")
+    wait("document.querySelector('#taskPlanDock').innerText.includes('核对插图')")
+    ev("""() => {
+      const s=fixture.order;
+      s.emit("turn/plan/updated",{turnId:"running-turn",plan:s.plan});
+      s.emit("turn/completed",{turn:{id:"running-turn",status:"completed"}});
+    }""")
+    assert "核对插图" in loc("#taskPlanDock").inner_text(), "old event replaced current checklist"
+    assert loc("#chatStateBadge").inner_text() == "运行中"
     assert not errors, errors
     print(json.dumps({"steerOrder":True,"planResume":True,"relay":bool(prefix)}),flush=True)
