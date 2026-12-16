@@ -10,6 +10,8 @@ The mobile app checks for local alerts from the paired computer, including when 
 
 ### Conversation progress and running tasks
 
+- Change execution permissions from an open conversation’s settings. The permission button becomes available again when saving finishes.
+
 - Send and download buttons spring back on release. Lists and options respond more subtly. Scrolling cancels the press effect, and Reduce Motion keeps just the color change.
 - When you send follow-up instructions during a task, earlier progress stays above your message. Late parts of the same update fill in where it started.
 - Reopening a Codex conversation restores the checklist when Codex provides one. Once a new task starts, late checklists and completion events from the previous turn no longer overwrite its progress.
