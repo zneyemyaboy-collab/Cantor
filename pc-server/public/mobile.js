@@ -4,7 +4,7 @@ import { bindThreadMenu, groupConversations, copyMobileText, createThreadTitles 
 import { createMobileBalance, balanceTime, readQuotaSnapshot } from "./mobile-balance.js?v=bd4c63e1dc17";
 import { createQuotaMonitor, quotaWarningText, isLegacyQuotaNotice, isOldBalance } from "./quota-alerts.js?v=c0afda8b9801";
 import { createHistory, createReads, createRefreshTimer, quotaFor, retainQuota, sameDraft, canQueueAfterSteer } from "./mobile-sync.js?v=2ad561e16e58";
-import { createDownloadPanel } from "./mobile-download.js?v=111dbcaf3b38";
+import { createDownloadPanel } from "./mobile-download.js?v=f77c60e80e95";
 import { createModelSync, retainModelCatalogs } from "./mobile-preferences.js?v=8249a4ed27bb";
 import { fitsShare, unpackShare } from "./mobile-share.js?v=5603d8c6c910";
 import { uploadAttachments } from "./mobile-upload.js?v=fec0dfa37f92";

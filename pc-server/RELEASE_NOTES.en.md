@@ -12,6 +12,7 @@
 
 ### Downloads on slow connections and faster model selection
 
+- Downloads start with a small, high-priority request so you can see progress sooner. Each subsequent request adapts to the connection and asks for less data after a timeout.
 - Cantor groups attachment checks and backs off when the gateway is unavailable. See download progress on your phone. If the connection drops or the gateway is temporarily unavailable, Cantor retries and resumes when it can verify that the file is unchanged. Tap Continue on the same page after retries pause.
 - On HarmonyOS 1.0.5, Cantor receives the file and checks its size before opening the system save dialog. If you cancel or a write fails, choose a location again on the same page without downloading the file again.
 - Model and reasoning changes appear immediately. The last selection wins. Sending waits for confirmation from your computer and keeps the draft if confirmation fails. Balance updates retain loaded reasoning levels for the same account and workspace.

@@ -10,6 +10,17 @@ export function isThreadDownload(raw, base, origin) {
 }
 
 const MiB = 1024 * 1024;
+const firstRange = 64 * 1024;
+const maxRange = 8 * MiB;
+const overlapLimit = 8192;
+
+// Some routes hold back a response until all bytes of that response arrive.
+// Start with a short, high-priority request. Aim for about six seconds per
+// response on a buffering route, ramping up quickly on a streaming connection.
+function nextRange(bytes, elapsedMs, streaming) {
+  const factor = streaming ? 4 : Math.min(4, 6000 / Math.max(1, elapsedMs));
+  return Math.max(firstRange, Math.min(maxRange, Math.round(bytes * factor)));
+}
 const pauses = [350, 900, 1800, 3500, 6500, 10000];
 const error = (message, retry = false, after = 0) => Object.assign(new Error(message), { retry, after });
 const cancelled = () => Object.assign(new Error("已取消下载"), { name: "AbortError" });
@@ -75,14 +86,17 @@ function checkHeaders(res, url) {
 // the WebView's blob store. A timeout is measured since the last byte, not the
 // first click. Never append bytes to a different revision or to an HTTP 200.
 export function createFileTransfer(url, {
-  request = (...args) => fetch(...args), wait = delay, stallMs = 12000, headerMs = 9000,
+  request = (...args) => fetch(...args), wait = delay, stallMs = 18000, headerMs = 16000,
 } = {}) {
   const blocks = [];
+  const tail = new Uint8Array(overlapLimit);
+  let rangeSize = firstRange;
   let pending = [], buffered = 0, received = 0, info = null, busy = false;
   function reset() {
     blocks.length = 0;
     pending = [];
     buffered = received = 0;
+    rangeSize = firstRange;
     info = null;
   }
   function flush() {
@@ -90,42 +104,66 @@ export function createFileTransfer(url, {
     pending = [];
     buffered = 0;
   }
-  function progress(report, retry = 0, reason = "") {
-    report({ received, total: info?.total ?? null, retry, reason });
+  function progress(report, retry = 0, reason = "", waiting = "") {
+    report({ received, total: info?.total ?? null, retry, reason, waiting });
+  }
+  function append(bytes) {
+    // A ring retains the last 8 KiB for the next validator check. No need to
+    // create or read a Blob over the entire growing file for each segment.
+    const keep = bytes.subarray(-overlapLimit);
+    const at = (received + bytes.length - keep.length) % overlapLimit;
+    tail.set(keep.subarray(0, overlapLimit - at), at);
+    tail.set(keep.subarray(overlapLimit - at));
+    pending.push(bytes);
+    received += bytes.length;
+    buffered += bytes.length;
+    if (buffered >= MiB) flush();
   }
   async function readOnce(signal, report) {
     // A weak ETag is not valid for If-Range. For older Cantor hosts, compare
     // it plus the total and a small overlap before accepting resumed bytes.
     if (received && !info?.tag) reset();
-    // A proxy can cap the length of even open-ended byte ranges. Always
-    // request at least one fresh byte; compare the whole prefix on tiny cuts.
+    // Even a proxy returning shorter ranges must still send fresh bytes.
     const previousRange = info ? info.end - info.start + 1 : 0;
-    const overlap = Math.min(8192, received, Math.floor(previousRange / 2));
+    const overlap = Math.min(overlapLimit, received, Math.floor(previousRange / 2));
     const start = received - overlap;
-    const headers = { Range: "bytes=" + start + "-" };
+    const end = Math.min(start + rangeSize, info?.total ?? Infinity) - 1;
+    const headers = { Range: "bytes=" + start + "-" + end };
     if (start && info?.tag.startsWith('"')) headers["If-Range"] = info.tag;
     const controller = new AbortController();
-    let reader, rejectAbort;
-    const stopped = new Promise((_, reject) => { rejectAbort = reject; });
+    const started = performance.now();
+    let reader, rejectAbort, headersReady = false, firstByteAt;
+    // Only retain the current read. A long stream can have many tiny reads,
+    // and some WebViews won't settle a read immediately when cancelled.
+    const interruptible = operation => new Promise((resolve, reject) => {
+      rejectAbort = reject;
+      operation.then(resolve, reject);
+    });
     const abort = () => {
-      rejectAbort(cancelled());
+      rejectAbort?.(cancelled());
       controller.abort();
-      reader?.cancel().catch(() => {});
+      try { reader?.cancel()?.catch(() => {}); } catch {}
     };
     signal.addEventListener("abort", abort, { once: true });
     let timer = setTimeout(abort, headerMs);
+    const notice = setTimeout(() => {
+      if (firstByteAt == null && !controller.signal.aborted) {
+        progress(report, 0, "", headersReady ? "正在等文件数据…" : "正在等电脑响应…");
+      }
+    }, 2500);
     try {
-      const res = await Promise.race([request(url, {
+      const res = await interruptible(request(url, {
         signal: controller.signal, headers, credentials: "same-origin", cache: "no-store",
-        redirect: "manual", priority: "low",
-      }), stopped]);
+        redirect: "manual", priority: received ? "auto" : "high",
+      }));
       if (controller.signal.aborted) throw cancelled();
+      headersReady = true;
       const next = checkHeaders(res, url);
       if (info && (info.total !== next.total || info.tag !== next.tag)) throw error("原文件已更新，请重新下载");
       if (res.status === 200) {
         // Some proxies strip Range. Reuse the full response from byte zero.
         reset();
-      } else if (next.start !== start || next.end + 1 <= received) {
+      } else if (next.start !== start || next.end > end || next.end + 1 <= received) {
         throw error("返回的文件范围不匹配，请重新下载");
       }
       info = next;
@@ -133,39 +171,41 @@ export function createFileTransfer(url, {
       if (!info.total) return;
       if (!res.body?.getReader) throw error("未收到文件内容", true);
       reader = res.body.getReader();
-      let check = null, pos = 0;
-      if (received && overlap) {
-        flush();
-        check = new Uint8Array(await new Blob(blocks).slice(-overlap).arrayBuffer());
-      }
+      const checkLength = res.status === 206 ? overlap : 0;
+      let pos = 0;
+      clearTimeout(timer);
+      timer = setTimeout(abort, stallMs);
       for (;;) {
-        clearTimeout(timer);
-        timer = setTimeout(abort, stallMs);
-        const { done, value } = await reader.read();
+        const { done, value } = await interruptible(reader.read());
         if (controller.signal.aborted) throw cancelled();
         if (done) break;
         if (!value?.byteLength) continue;
+        firstByteAt ??= performance.now();
+        clearTimeout(timer);
+        timer = setTimeout(abort, stallMs);
         let off = 0;
-        while (check && pos < check.length && off < value.byteLength) {
-          if (check[pos++] !== value[off++]) throw error("断点处内容已变化，请重新下载");
+        while (pos < checkLength && off < value.byteLength) {
+          if (tail[(start + pos++) % overlapLimit] !== value[off++]) throw error("断点处内容已变化，请重新下载");
         }
         const bytes = value.subarray(off);
         if (!bytes.length) continue;
         if (received + bytes.length > next.end + 1) throw error("下载内容超过声明长度，未保存文件");
-        pending.push(bytes);
-        received += bytes.length;
-        buffered += bytes.length;
-        if (buffered >= MiB) flush();
+        append(bytes);
         progress(report);
       }
       if (received !== next.end + 1) throw error("网络中断，文件尚未收全", true);
+      const finished = performance.now();
+      rangeSize = nextRange(next.end - next.start + 1, finished - started, finished - firstByteAt > 200);
     } catch (err) {
       if (signal.aborted) throw cancelled();
-      if (controller.signal.aborted || err?.name === "AbortError") throw error("等待文件超时", true);
+      if (controller.signal.aborted || err?.name === "AbortError") {
+        throw error(!headersReady ? "电脑响应超时" : received ? "传输停顿超时" : "首段数据超时", true);
+      }
       if (err instanceof TypeError || err?.name === "NetworkError") throw error("下载连接中断", true);
       throw err;
     } finally {
       clearTimeout(timer);
+      clearTimeout(notice);
       signal.removeEventListener("abort", abort);
       controller.abort();
       try { reader?.releaseLock(); } catch {}
@@ -190,6 +230,7 @@ export function createFileTransfer(url, {
             watermark = received;
             failures = 0;
           }
+          rangeSize = Math.max(firstRange, Math.floor(rangeSize / 4));
           if (failures >= pauses.length) throw err;
           progress(report, failures + 1, err.message);
           await wait(Math.max(pauses[failures++], err.after || 0), signal);
@@ -328,22 +369,29 @@ export function createDownloadPanel({ root, base, toast, makeId, read, hold }) {
     job.paused = false;
     job.controller = new AbortController();
     const { signal } = job.controller;
-    let paintedAt = 0;
+    let paintedAt = 0, showNext = true;
     action.hidden = link.hidden = true;
     close.setAttribute("aria-label", "取消下载");
     name.textContent = job.name;
-    paint(job.blob ? "准备保存…" : "连接电脑…", job.fraction || 0);
+    paint(job.blob ? "准备保存…" : job.transfer.received ?
+      "继续下载 · 已接收 " + format(job.transfer.received) : "正在请求首段…", job.fraction || 0);
     try {
-      job.blob ||= await job.transfer.receive(signal, ({ received, total, retry, reason }) => {
+      job.blob ||= await job.transfer.receive(signal, ({ received, total, retry, reason, waiting }) => {
         if (active !== job) return;
         const now = performance.now();
-        if (paintedAt && !retry && now - paintedAt < 160 && received !== total) return;
+        if (!showNext && !retry && !waiting && now - paintedAt < 160 && received !== total) return;
+        showNext = !received || Boolean(retry || waiting);
         paintedAt = now;
         job.fraction = total ? received / total : 0;
-        const progress = total ? format(received) + " / " + format(total) : "";
-        const message = received ? "保留 " + format(received) : reason.replace("下载暂时不可用（", "").replace("）", "");
-        paint(retry ? message + " · 正在重试 " + retry + "/" + pauses.length :
-          progress || "接收中…", job.fraction);
+        const progress = received ? format(received) + " / " + format(total) : "";
+        if (retry) {
+          const message = received ? "保留 " + format(received) : reason.replace("下载暂时不可用（", "").replace("）", "");
+          paint(message + " · 正在重试 " + retry + "/" + pauses.length, job.fraction);
+        } else if (waiting) {
+          paint(progress ? progress + " · 等待下一段…" : waiting, job.fraction);
+        } else {
+          paint(progress || "正在接收首段…", job.fraction);
+        }
       });
       if (active !== job || signal.aborted) return;
       job.name = job.transfer.filename || job.name;

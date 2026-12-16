@@ -97,20 +97,21 @@ test("mobile transfer recovers through the real relay after 502 and severed upst
   let interrupt, lostAt = 0, health;
   const { base, headers, bridge } = await fixture(t, (req, res) => {
     if (req.url === "/health") { res.end("ok"); return; }
-    const from = Number(/^bytes=(\d+)-$/.exec(req.headers.range || "")?.[1]);
-    if (!Number.isSafeInteger(from)) { res.writeHead(400); res.end(); return; }
+    const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range || "");
+    if (!range) { res.writeHead(400); res.end(); return; }
+    const from = Number(range[1]), end = Math.min(data.length, Number(range[2]) + 1);
     offsets.push(from);
     if (offsets.length === 1) { res.writeHead(502); res.end("busy"); return; }
     res.writeHead(206, {
-      "Content-Type": "application/octet-stream", "Content-Length": data.length - from,
-      "Content-Range": "bytes " + from + "-" + (data.length - 1) + "/" + data.length, ETag: 'W/"original"',
+      "Content-Type": "application/octet-stream", "Content-Length": end - from,
+      "Content-Range": "bytes " + from + "-" + (end - 1) + "/" + data.length, ETag: 'W/"original"',
     });
-    if (offsets.length === 2) {
+    if (offsets.length === 3) {
       interrupt = () => res.destroy();
-      res.write(data.subarray(0, 256 * 1024));
+      res.write(data.subarray(from, from + 128 * 1024));
       return;
     }
-    res.end(data.subarray(from));
+    res.end(data.subarray(from, end));
   });
   const transfer = createFileTransfer(base + "/api/thread/file?threadId=one&path=test.pdf&mode=raw&download=1", {
     wait: async () => {},
@@ -126,7 +127,8 @@ test("mobile transfer recovers through the real relay after 502 and severed upst
   assert.equal(await health, "ok");
   assert.deepEqual(retries, [1, 2]);
   assert.ok(lostAt >= 128 * 1024);
-  assert.deepEqual(offsets, [0, 0, lostAt - 8192]);
+  assert.deepEqual(offsets.slice(0, 4), [0, 0, 65536 - 8192, lostAt - 8192]);
+  assert.ok(offsets.length > 4 && offsets.length <= 10);
   assert.deepEqual(Buffer.from(await blob.arrayBuffer()), data);
   assert.equal(bridge.statusSnapshot().lastDisconnect, null);
 });

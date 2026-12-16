@@ -10,34 +10,39 @@ first.turns=[{id:"delivery",status:"completed",items:[
    text:"[下载可编辑课件](file:///C:/workspace/课件终稿.pptx)"}
 ]}];
 const delegated=window.fetch;
-const w=f.weak={ size:28546407, attempts:[], actions:[], choices:[], saved:0, frames:[], aborts:0, modelReads:0 };
+const w=f.weak={ size:28546407, attempts:[], ends:[], actions:[], choices:[], saved:0, frames:[], aborts:0, modelReads:0 };
 window.fetch=async (path,opts={})=>{
   const url=new URL(path,location.href);
   if (url.origin!==location.origin || !url.pathname.startsWith(base+"/")) return delegated(path,opts);
   const api=url.pathname.slice(base.length);
   if (api==="/api/models") w.modelReads++;
   if (api==="/api/thread/file" && url.searchParams.get("download")==="1") {
-    if (opts.priority!=="low" || url.searchParams.get("threadId")!==first.id ||
+    if (url.searchParams.get("threadId")!==first.id ||
         url.searchParams.get("path").split(/[\\/]/).pop()!=="课件终稿.pptx") f.errors.push("wrong file");
-    const from=Number(opts.headers.Range.match(/bytes=(\d+)-/)[1]);
+    const [,lo,hi]=opts.headers.Range.match(/^bytes=(\d+)-(\d+)$/);
+    const from=Number(lo), end=Number(hi)+1;
+    if (opts.priority!==(from ? "auto" : "high") || end>w.size || end-from>8388608)
+      f.errors.push("wrong request budget or priority");
     const n=w.attempts.push(from);
+    w.ends.push(end);
     if (n===1) return new Response("temporary",{status:502});
-    if (n>=4) return new Promise((_resolve,reject)=>opts.signal.addEventListener("abort",()=>{
+    if (n===2) await new Promise(done=>w.releaseFirst=done);
+    if (w.saved) return new Promise((_resolve,reject)=>opts.signal.addEventListener("abort",()=>{
       w.aborts++;reject(new DOMException("cancelled","AbortError"));
     },{once:true}));
     let offset=from;
     const stream=new ReadableStream({async pull(c) {
-      if (n===2 && offset>=1048576){ c.error(new TypeError("offline"));return; }
-      if (n===3 && offset===from) await new Promise(done=>w.releaseDownload=done);
-      if (offset===w.size) { c.close(); return; }
-      const value=new Uint8Array(Math.min(262144,w.size-offset));
+      if (n===3 && offset>from){ c.error(new TypeError("offline"));return; }
+      if (n===4 && offset===from) await new Promise(done=>w.releaseDownload=done);
+      if (offset===end) { c.close(); return; }
+      const value=new Uint8Array(Math.min(131072,end-offset));
       for(let i=0;i<value.length;i++) value[i]=(offset+i)%251;
       offset+=value.length;
       c.enqueue(value);
     }});
     return new Response(stream,{status:206,headers:{
-      "Content-Range":"bytes "+from+"-"+(w.size-1)+"/"+w.size,
-      "Content-Length":String(w.size-from),"Content-Type":"application/octet-stream",ETag:'W/"A"'
+      "Content-Range":"bytes "+from+"-"+(end-1)+"/"+w.size,
+      "Content-Length":String(end-from),"Content-Type":"application/octet-stream",ETag:'W/"A"'
     }});
   }
   if(api==="/api/thread/prefs") {
@@ -129,10 +134,13 @@ def check_weak(page, prefix, errors, screens):
     wait("document.querySelector('#chatEffortLabel').textContent==='高'")
     download = loc(".file-card .media-dl-btn").first
     download.click()
-    wait("fixture.weak.attempts.length===2")
+    wait("!!fixture.weak.releaseFirst")
     download.click()
+    assert ev("fixture.weak.ends") == [65536, 65536]
+    ev("fixture.weak.releaseFirst()")
     wait("!!fixture.weak.releaseDownload")
-    assert ev("fixture.weak.attempts") == [0, 0, 1048576-8192]
+    assert ev("fixture.weak.attempts") == [0, 0, 65536-8192, 65536+131072-2*8192]
+    assert "KB" in loc("#downloadNotice small").inner_text()
     assert ev("!fixture.weak.actions.length && !window.LoomaCanSwitchLine(true)")
     if screens:
         page.screenshot(path=str(screens / ("中继下载中.png" if prefix else "直连下载中.png")))
@@ -173,11 +181,13 @@ def check_weak(page, prefix, errors, screens):
     retry.wait_for(state="visible")
     assert retry.inner_text() == "再保存"
     assert ev("fixture.weak.saved===1 && fixture.weak.received===fixture.weak.size")
+    parts = ev("fixture.weak.attempts.length")
+    assert 5 < parts < 16 and ev("fixture.weak.ends.at(-1)===fixture.weak.size")
     retry.click()
     loc("#downloadNotice").wait_for(state="hidden")
-    assert ev("fixture.weak.saved===2 && fixture.weak.attempts.length===3")
+    assert ev("fixture.weak.saved===2") and ev("fixture.weak.attempts.length") == parts
     download.click()
-    wait("fixture.weak.attempts.length===4")
+    wait(f"fixture.weak.attempts.length==={parts+1}")
     loc("#downloadNotice [data-dismiss]").click()
     wait("fixture.weak.aborts===1")
     assert ev("fixture.weak.saved===2 && fixture.weak.frames.map(x=>x.value).join(',')==='低,中,持续'")

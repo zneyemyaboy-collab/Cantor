@@ -13,7 +13,80 @@ function partial(start, end = source.length, { tag = 'W/"v1"', body = source.sub
     "content-type": "application/octet-stream", ...(tag ? { etag: tag } : {}),
   } });
 }
-function offset(opts) { return Number(/^bytes=(\d+)-$/.exec(opts.headers.Range)[1]); }
+function range(opts) {
+  const match = /^bytes=(\d+)-(\d+)$/.exec(opts.headers.Range);
+  assert.ok(match, "the client must request a bounded byte range");
+  return match.slice(1).map(Number);
+}
+function offset(opts) { return range(opts)[0]; }
+
+test("a buffering gateway can return the first block independently of a large attachment", async () => {
+  const ranges = [], priority = [], retries = [], total = 26 * 1024 * 1024 + 137;
+  const raw = Buffer.alloc(total);
+  for (let i = 0; i < raw.length; i++) raw[i] = i % 251;
+  let firstProgress = 0;
+  const tx = createFileTransfer(url, { wait: noWait, request: async (_, opts) => {
+    const [start, end] = range(opts);
+    const length = end - start + 1;
+    priority.push(opts.priority);
+    ranges.push([start, end]);
+    if (ranges.length === 1) {
+      assert.ok(length <= 65536, "do not wait for a whole file before progress");
+    } else {
+      assert.ok(firstProgress > 0);
+      assert.equal(start, ranges.at(-2)[1] + 1 - 8192);
+      assert.ok(length <= 8 * 1024 * 1024 && end < total);
+    }
+    return partial(start, end + 1, { body: raw.subarray(start, end + 1), total });
+  } });
+  const blob = await tx.receive(controller().signal, e => {
+    if (!firstProgress && e.received) firstProgress = e.received;
+    if (e.retry) retries.push(e.reason);
+  });
+  assert.equal(firstProgress, 65536);
+  assert.deepEqual(retries, []);
+  assert.equal(priority[0], "high");
+  assert.ok(priority.slice(1).every(p => p === "auto"));
+  assert.ok(ranges.length <= 12, "grow promptly on a fast link");
+  assert.deepEqual(await bytes(blob), raw);
+});
+
+test("requests shrink after a stalled gateway and resume at the verified prefix", async () => {
+  const raw = Buffer.alloc(1800000, 9), requests = [], reasons = [];
+  let stalled = 0;
+  const tx = createFileTransfer(url, { wait: noWait, headerMs: 15, request: async (_, opts) => {
+    const [start, end] = range(opts);
+    requests.push([start, end]);
+    if (!stalled && end - start >= 256 * 1024) {
+      stalled = requests.length;
+      return new Promise(() => {});
+    }
+    return partial(start, end + 1, { body: raw.subarray(start, end + 1), total: raw.length });
+  } });
+  const actual = await tx.receive(controller().signal, e => { if (e.retry) reasons.push(e.reason); });
+  assert.equal(reasons.length, 1);
+  assert.match(reasons[0], /响应超时/);
+  assert.ok(stalled > 1);
+  assert.equal(requests[stalled][0], requests[stalled - 1][0]);
+  assert.ok(requests[stalled][1] < requests[stalled - 1][1]);
+  assert.deepEqual(await bytes(actual), raw);
+});
+
+test("a stalled reader that ignores abort cannot trap a retry or cancel", { timeout: 2500 }, async () => {
+  const reasons = [];
+  let tries = 0;
+  const tx = createFileTransfer(url, { wait: noWait, stallMs: 15, request: async () => {
+    const res = partial(0);
+    if (!tries++) Object.defineProperty(res, "body", { value: { getReader: () => ({
+      read: () => new Promise(() => {}), cancel: async () => {},
+    }) } });
+    return res;
+  } });
+  const blob = await tx.receive(controller().signal, e => { if (e.retry) reasons.push(e.reason); });
+  assert.deepEqual(await bytes(blob), source);
+  assert.equal(reasons.length, 1);
+  assert.match(reasons[0], /首段.*超时/);
+});
 
 test("download route binds origin, relay PC and raw file mode", () => {
   const ok = (raw, base = "/i/home") => isThreadDownload(raw, base, "https://example.test");
