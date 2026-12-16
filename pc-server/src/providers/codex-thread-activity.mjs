@@ -75,6 +75,31 @@ function phaseFromCompletedItem(item) {
   return "Codex 执行中";
 }
 
+// Read only explicit step lists. Free-form plan text and unrelated tool
+// arguments must never become a task list. Keep the same small projection
+// for activity polls and long-history previews.
+export function codexPlanSteps(payload) {
+  let data = payload;
+  if (payload?.type !== "plan_update") {
+    if (!["function_call", "custom_tool_call"].includes(payload?.type) ||
+        !/^(?:functions\.)?update_(?:steps|plan)$/.test(String(payload.name || ""))) return null;
+    data = payload.arguments ?? payload.input;
+    if (typeof data === "string") {
+      if (data.length > 128 * 1024) return null;
+      try { data = JSON.parse(data); } catch { return null; }
+    }
+  }
+  const list = data?.plan ?? data?.steps ?? data?.entries;
+  if (!Array.isArray(list)) return null;
+  const steps = [];
+  for (const item of list.slice(0, 100)) {
+    const title = typeof item === "string" ? item : item?.step ?? item?.title ?? item?.content ?? item?.text;
+    if (typeof title !== "string" || !title.trim()) continue;
+    steps.push({ step: title.trim().slice(0, 500), status: String(item.status || item.state || "pending").slice(0, 32) });
+  }
+  return steps.length || !list.length ? steps : null;
+}
+
 function summarizeRolloutActivity(lines, { mtimeMs = 0, nowMs = Date.now() } = {}) {
   let turnId = "";
   let status = "idle";
@@ -101,6 +126,7 @@ function summarizeRolloutActivity(lines, { mtimeMs = 0, nowMs = Date.now() } = {
     const payload = record?.payload || {};
 
     if (record?.type === "token_usage_record") {
+      if (record.turn_id && turnId && record.turn_id !== turnId) latestPlan = null;
       if (record.turn_id) turnId = record.turn_id;
       if (!sawTerminal) sawActivityAfterTerminal = true;
       continue;
@@ -122,15 +148,10 @@ function summarizeRolloutActivity(lines, { mtimeMs = 0, nowMs = Date.now() } = {
         const rawArgs = typeof payload.input === "string"
           ? payload.input
           : (typeof payload.arguments === "string" ? payload.arguments : "");
-        if (rawName === "update_plan" || fullName.endsWith(".update_plan") || rawName === "update_steps") {
-          try {
-            const parsedPlan = typeof (payload.arguments ?? payload.input) === "string"
-              ? JSON.parse(payload.arguments ?? payload.input)
-              : (payload.arguments ?? payload.input);
-            if (parsedPlan && (Array.isArray(parsedPlan.plan) || Array.isArray(parsedPlan.steps) || Array.isArray(parsedPlan.entries))) {
-              latestPlan = parsedPlan;
-            }
-          } catch {}
+        const planTurn = payload.turn_id || payload.internal_chat_message_metadata_passthrough?.turn_id;
+        if (!planTurn || !turnId || planTurn === turnId) {
+          const steps = codexPlanSteps(payload);
+          if (steps) latestPlan = { plan: steps };
         }
         if (fullName === "clock.sleep" || (rawName === "sleep" && !rawNs)) {
           const durMs = parseSleepDurationMs(payload.arguments ?? payload.input);
@@ -161,6 +182,7 @@ function summarizeRolloutActivity(lines, { mtimeMs = 0, nowMs = Date.now() } = {
     if (record?.type !== "event_msg") continue;
 
     if (payload.type === "task_started") {
+      latestPlan = null;
       turnId = payload.turn_id || turnId;
       status = "running";
       phase = "思考与规划";
@@ -171,6 +193,7 @@ function summarizeRolloutActivity(lines, { mtimeMs = 0, nowMs = Date.now() } = {
       sawTerminal = false;
       sawActivityAfterTerminal = true;
     } else if (payload.type === "user_message") {
+      if (sawTerminal || (payload.turn_id && payload.turn_id !== turnId)) latestPlan = null;
       turnId = "";
       status = "running";
       phase = "已收到指令";
@@ -215,8 +238,10 @@ function summarizeRolloutActivity(lines, { mtimeMs = 0, nowMs = Date.now() } = {
       sawActivityAfterTerminal = true;
       tailPhase = phaseFromCompletedItem(payload.item);
       tailText = payload.item?.command ? String(payload.item.command).slice(0, 180) : "";
-    } else if (payload.type === "plan_update" && (Array.isArray(payload.plan) || Array.isArray(payload.entries))) {
-      latestPlan = payload;
+    } else if (payload.type === "plan_update") {
+      if (payload.turn_id && turnId && payload.turn_id !== turnId) continue;
+      const steps = codexPlanSteps(payload);
+      if (steps) latestPlan = { plan: steps };
       if (!sawTerminal) sawActivityAfterTerminal = true;
     } else if (payload.type === "token_count") {
       if (!sawTerminal) sawActivityAfterTerminal = true;

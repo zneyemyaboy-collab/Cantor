@@ -4,6 +4,18 @@
 
 ## v0.2.10 (2026-12-15) — HarmonyOS connections, progress and delivery receipts
 
+### Conversation progress and running tasks
+
+- When you send follow-up instructions during a task, earlier progress stays above your message. Late parts of the same update fill in where it started.
+- Reopening a Codex conversation restores the checklist when Codex provides one. New tasks start without the previous checklist.
+- A moving dot inside the Cantor C marks running tasks in the list and conversation header. It stays still when you enable reduced motion.
+
+### Downloads on slow connections and faster model selection
+
+- Cantor groups attachment checks and backs off when the gateway is unavailable. See download progress on your phone. If the connection drops or the gateway is temporarily unavailable, Cantor retries and resumes when it can verify that the file is unchanged. Tap Continue on the same page after retries pause.
+- On HarmonyOS 1.0.5, Cantor receives the file and checks its size before opening the system save dialog. If you cancel or a write fails, choose a location again on the same page without downloading the file again.
+- Model and reasoning changes appear immediately. The last selection wins. Sending waits for confirmation from your computer and keeps the draft if confirmation fails. Balance updates retain loaded reasoning levels for the same account and workspace.
+
 ### WeChat videos and large attachments
 
 - Import the selected File Transfer video after matching its cover and duration. An incomplete or unverified download keeps your draft and asks you to retry.

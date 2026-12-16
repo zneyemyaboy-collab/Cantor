@@ -24,6 +24,7 @@ const paths={
  find:'<circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/>',plus:'<path d="M12 4.5v15m-7.5-7.5h15"/>',close:'<path d="m5.5 5.5 13 13m-13 0 13-13"/>',
  mic:'<rect x="8.5" y="2" width="7" height="13" rx="3.5"/><path d="M5 11a7 7 0 0 0 14 0m-7 7v4"/>',
  wait:'<path d="M18 17.5c2.2-.7 3.4-2.4 3.4-4.9v-4c0-3-2-5.2-5.3-5.2H8c-3.4 0-5.5 2-5.5 5.2v4c0 2.9 1.5 4.7 4.5 5.1l-.4 3.6 5-3.5h4.8z"/><path d="M8 10.8h.2m3.7 0h.2m3.7 0h.2" stroke-width="2.6"/>',
+ running:'<path fill="currentColor" stroke="none" d="M18.72 5.42c.7.86-.31 1.87-1.14 1.19C12.6 2.51 5.29 5.44 5.29 12c0 6.34 7.07 9.56 12.1 5.6.98-.77 2.06.39 1.27 1.32a9.8 9.8 0 0 1-17.1-6.9 9.8 9.8 0 0 1 17.16-6.6Z"/><g class="cantor-orbit" stroke="none" fill="currentColor"><circle cx="15.25" cy="12" r="2.95"/></g>',
  run:'<path d="M3 11v3m4.5-7v11M12 4v16m4.5-12v8m4.5-6v4" stroke-width="2.15"/>',
  done:'<circle cx="12" cy="12" r="9.1"/><path d="m8 12.2 2.8 2.8 5.4-5.9"/>',check:'<path d="m4.3 12.4 5.2 5.2L20 6.7"/>',
  pin:'<path d="m14 3 7 7-2.5.7-4.1 4.8.3 3.6L5 9.3l3.7.3 4.7-4.1L14 3ZM4 20l5.5-5.5"/>',

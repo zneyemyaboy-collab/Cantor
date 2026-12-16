@@ -131,12 +131,26 @@ input, textarea { color: var(--text); }
 .chat-meta { min-width: 0; font-size: 12.5px; color: var(--text-secondary); }
 .chat-state-badge { display: flex; align-items: center; gap: 4px; flex: none; color: var(--accent); background: transparent; padding: 0; }
 .chat-state-badge[data-state="running"] { color: var(--mint); }
-.chat-state-badge[data-state="running"]::before {
-  content: ""; width: 14px; height: 15px;
-  background: linear-gradient(currentColor 0 0) 0 50% / 2px 5px,
-    linear-gradient(currentColor 0 0) 33% 50% / 2px 11px,
-    linear-gradient(currentColor 0 0) 66% 50% / 2px 15px, linear-gradient(currentColor 0 0) 100% 50% / 2px 6px;
-  background-repeat: no-repeat;
+/* A still Cantor C with a small moving point. Two quarter-cycle-offset
+   translations form a shallow ellipse without a script or layout work. */
+@media (prefers-reduced-motion: no-preference) {
+  .cantor-orbit, .cantor-orbit circle {
+    animation: cantor-across 2400ms cubic-bezier(.37, 0, .63, 1) var(--orbit-phase, 0ms) infinite;
+  }
+  .cantor-orbit circle {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation-name: cantor-rise;
+    animation-delay: calc(var(--orbit-phase, 0ms) - 600ms);
+  }
+}
+@keyframes cantor-across {
+  0%, 100% { transform: translateX(4px); }
+  50% { transform: translateX(-4.4px); }
+}
+@keyframes cantor-rise {
+  0%, 100% { transform: translateY(-1.28px) scale(.78); }
+  50% { transform: translateY(1.28px) scale(1.04); }
 }
 .chat-header-right { gap: 2px; }
 .chat-quota-btn { border: 0; background: transparent; color: var(--text-secondary); height: 40px; padding: 0 6px; gap: 6px; font-size: 13px; }
@@ -200,9 +214,44 @@ input, textarea { color: var(--text); }
 .model-chip .ctrl-chip-text { min-width: 0; letter-spacing: -.15px; overflow: hidden; text-overflow: ellipsis; }
 .model-chip .effort-chip { flex: none; max-width: 4em; font-weight: 600; color: var(--effort-label); }
 .model-chip:disabled { opacity: .6; }
+.composer-controls .model-chip[aria-busy="true"] { position: relative; }
+.model-chip[aria-busy="true"]::after {
+  content: ""; position: absolute; bottom: 3px; right: 14px; width: 15px; height: 2px;
+  border-radius: 2px; background: var(--effort-label, var(--accent));
+  animation: duskpulse .75s .14s ease-in-out infinite alternate; pointer-events: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .model-chip[aria-busy="true"]::after { animation: none; }
+}
 .action-btn.is-busy .ic, .effort-fast[aria-busy="true"] .ic { animation: duskpulse .65s ease-in-out infinite alternate; }
 @keyframes duskpulse { to { opacity: .35; } }
 .toast { bottom: calc(var(--safe-bottom) + 130px); font-size: 13px; }
+.download-notice:not([hidden]) {
+  position: fixed; z-index: 91; inset: calc(var(--safe-top) + 64px) 12px auto;
+  max-width: 420px; margin: auto; padding: 9px 6px 10px 14px; overflow: hidden;
+  display: flex; align-items: center; gap: 4px; border-radius: 16px;
+  background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow-fab);
+}
+.download-notice::after {
+  content: ""; position: absolute; inset: auto 0 0; height: 3px; pointer-events: none;
+  background: linear-gradient(to right, var(--accent) var(--transfer), var(--accent-soft) var(--transfer));
+}
+.download-notice div { flex: 1; min-width: 0; }
+.download-notice strong, .download-notice small {
+  display: block; line-height: 1.45; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.download-notice strong { font-weight: 550; font-size: 14px; color: var(--text); }
+.download-notice small {
+  font-size: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums;
+  white-space: normal; overflow-wrap: anywhere;
+}
+.download-notice :is(button, a) {
+  border: none; background: transparent; min-height: 40px; min-width: 40px; padding: 0 8px;
+  line-height: 40px; font-size: 14px; font-weight: 600; color: var(--accent); text-decoration: none;
+  touch-action: manipulation;
+}
+.download-notice [data-dismiss] { font-weight: 400; color: var(--text-secondary); font-size: 21px; }
+
 .queued-item { padding-block: 0; padding-right: 4px; }
 .queued-strip .queued-cancel {
   min-width: 56px; min-height: 44px; padding: 0 9px; touch-action: manipulation;

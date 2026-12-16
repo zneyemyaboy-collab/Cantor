@@ -19,6 +19,7 @@ parser.add_argument("--screens", type=Path)
 parser.add_argument("--gallery-only", action="store_true")
 parser.add_argument("--queue-only", action="store_true", help="Run only the touch queue regression on direct and relay paths")
 parser.add_argument("--dusk", action="store_true", help="Run the mobile controls and review flow suite")
+parser.add_argument("--weak-network", action="store_true", help="Run interrupted transfer and model selection checks")
 args = parser.parse_args()
 if args.screens:
     args.screens.mkdir(parents=True, exist_ok=True)
@@ -97,6 +98,12 @@ window.fetch=async (path, opt={})=>{
   }
   if(route==="/api/thread/file") {
     const p = url.searchParams.get("path") || "";
+    if(url.searchParams.get("mode")==="raw" && url.searchParams.get("download")==="1") {
+      f.lastDownload=url.href;
+      return new Response(new Uint8Array([137,80,78,71]),{status:206,headers:{
+        "Content-Type":"image/png","Content-Length":"4","Content-Range":"bytes 0-3/4",ETag:'"png"'
+      }});
+    }
     const isVid = /\.(mp4|mov|webm)$/i.test(p);
     return ok({
       kind: isVid ? "video" : "text",
@@ -266,6 +273,19 @@ def check_gallery_edges(page, provider, width):
     measure()
     page.set_viewport_size({"width":width,"height":855})
 
+def verify_staged_download(page, name):
+    save = page.locator("#downloadNotice a")
+    save.wait_for(state="visible", timeout=4000)
+    assert save.get_attribute("download") == name
+    assert save.get_attribute("href").startswith("blob:")
+    assert page.evaluate("name=>!fixture.saved && fixture.lastDownload.includes(name) && fixture.lastDownload.endsWith('download=1')", name)
+    with page.expect_download(timeout=5000) as actual:
+        save.click()
+    assert actual.value.suggested_filename == name
+    assert actual.value.path().read_bytes() == bytes((137,80,78,71))
+    page.locator("#downloadNotice [data-dismiss]").click()
+
+
 def check_portrait_reply(page, provider, width):
     # Final answers have a different DOM path than tool output. Reproduce
     # three phone screenshots delivered as Markdown file links.
@@ -301,7 +321,7 @@ def check_portrait_reply(page, provider, width):
     album.locator(".media-img-btn").nth(2).click()
     assert page.locator("#lightboxCounter").inner_text()=="3 / 3"
     page.locator("#lightboxDownloadBtn").click()
-    assert page.evaluate('fixture.saved.name==="phone-preview-3.png" && fixture.saved.url.endsWith("download=1")')
+    verify_staged_download(page, "phone-preview-3.png")
     page.locator("#lightboxCloseBtn").click()
     print(json.dumps(dict(provider=provider,portrait=metrics,width=width)),flush=True)
 
@@ -667,7 +687,7 @@ def check_gallery(page, prefix, provider, width, errors):
     assert "download=1" in gallery.locator(".media-img-btn").nth(8).get_attribute("data-lightbox-dl")
     ev("window.HarmonyBridge={downloadFile:(url,name)=>fixture.saved={url,name}}")
     page.locator("#lightboxDownloadBtn").click()
-    assert ev('fixture.saved.name==="series-9.png" && fixture.saved.url.includes("series-9.png") && fixture.saved.url.endsWith("download=1")')
+    verify_staged_download(page, "series-9.png")
     page.locator("#lightboxCloseBtn").click()
     at("5–8 / 10")
     ev("fixture.grow(13)")
@@ -919,9 +939,12 @@ def check(browser, prefix, width, dark, provider=None, queue=False):
             start=start.replace("GPT 模拟 ","Gemini 模拟 ")
         elif provider=="deepseek":
             start=start.replace("GPT 模拟 ","DeepSeek 模拟 ")
-    if args.dusk:
+    if args.dusk or args.weak_network:
         from mobile_dusk_checks import dusk_fixture, check_dusk
         start += dusk_fixture
+        if args.weak_network:
+            from mobile_weak_checks import weak_fixture, check_weak
+            start += weak_fixture
         if width in (320,430):
             # Exercise the ArkWeb fallback independently of the installed Chrome.
             start += """
@@ -953,6 +976,9 @@ def check(browser, prefix, width, dark, provider=None, queue=False):
         return ev('p => fixture.requests.filter(x=>x.route===p).length',path)
     try:
         page.goto("https://cantor.invalid"+prefix+"/m")
+        if args.weak_network:
+            check_weak(page, prefix, errors, args.screens)
+            return
         if args.dusk:
             check_dusk(page, width, dark, prefix, errors, args.screens if width in (390,360) else None)
             return
@@ -1197,7 +1223,7 @@ with sync_playwright() as tool:
         if args.dusk:
             screensizes.extend([("",320,False),("/i/line-02",430,True)])
         for settings in screensizes:
-            if args.dusk:
+            if args.dusk or args.weak_network:
                 check(browser,*settings)
                 continue
             if not args.gallery_only:
