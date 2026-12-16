@@ -109,13 +109,14 @@ export function createMobileTransport({
   }
 
   async function get(path) {
-    const limit = path.startsWith("/api/thread/queue?") ? 4_000
+    const limit = path.startsWith("/api/models?") ? 6_000
+      : path.startsWith("/api/thread/queue?") ? 4_000
       : path.startsWith("/api/thread/activity?") ? 6_000
       : path.startsWith("/api/thread?") || path.startsWith("/api/thread/file?") ? 30_000
       : path.startsWith("/api/wechat/inbox") ? 5_000 : 15_000;
     // Some GET endpoints consume a token or perform a download. Retry only
     // read-only snapshots and only after an explicit gateway failure.
-    const snapshot = /^\/api\/(?:threads(?:\/search)?|thread(?:\/(?:activity|turn))?|providers|quotas|wechat\/inbox)(?:\?|$)/.test(path);
+    const snapshot = /^\/api\/(?:models|threads(?:\/search)?|thread(?:\/(?:activity|turn))?|providers|quotas|wechat\/inbox)(?:\?|$)/.test(path);
     const deadline = Date.now() + limit;
     for (let attempt = 0; ; attempt++) {
       try {
@@ -137,7 +138,8 @@ export function createMobileTransport({
 
   async function post(path, body = {}) {
     if (!deliveryRoutes.has(path)) {
-      const timeout = path === "/api/thread/upload" ? 120_000 : path === "/api/wechat/capture" ? 600_000
+      const timeout = path === "/api/thread/prefs" && body.choiceStamp ? 4_000
+        : path === "/api/thread/upload" ? 120_000 : path === "/api/wechat/capture" ? 600_000
         : path === "/api/thread/queue/cancel" ? 8_000 : path === "/api/voice/transcribe" ? 45_000 : 30_000;
       if (probeRoutes.has(path)) return request(path, body, timeout);
       pendingWrites++;

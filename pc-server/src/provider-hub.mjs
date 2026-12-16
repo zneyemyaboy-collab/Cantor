@@ -1450,6 +1450,7 @@ export class ProviderHub {
   #uploads;
   #pendingRequests = new Map();
   #activeTurns = new Map();
+  #modelSelections = new Map();
   #dispatchingThreads = new Set();
   #completedTurnIds = new Set();
   #threadLastErrors = new Map();
@@ -4420,7 +4421,36 @@ export class ProviderHub {
     return count;
   }
 
-  async updateThreadPrefs(compositeId, {
+  async updateThreadPrefs(compositeId, patch = {}) {
+    const stamp = patch.choiceStamp;
+    if (stamp === undefined) return this.#saveThreadPrefs(compositeId, patch);
+    // Only an explicit, reversible effort/model selection can be retried.
+    // A delayed request must not overwrite a newer choice from the same tab.
+    if (typeof stamp?.client !== "string" || !/^[a-f0-9]{32}$/.test(stamp.client) ||
+        typeof (patch.model ?? "") !== "string" || !Number.isSafeInteger(stamp.sequence) ||
+        stamp.sequence < 1 || typeof patch.effort !== "string" || patch.permissionMode ||
+        patch.serviceTier !== undefined) {
+      throw Object.assign(new Error("无效的模型选择"), { status: 400 });
+    }
+    const key = stamp.client + ":" + compositeId;
+    const fingerprint = JSON.stringify([patch.model || "", patch.effort]);
+    const last = this.#modelSelections.get(key);
+    if (last && stamp.sequence <= last.sequence) {
+      if (stamp.sequence === last.sequence && last.fingerprint === fingerprint) return last.result;
+      throw Object.assign(new Error("已选择更新的模型或档位"), { status: 409, code: "stale_choice" });
+    }
+    if (!last && this.#modelSelections.size >= 512) {
+      this.#modelSelections.delete(this.#modelSelections.keys().next().value);
+    }
+    const result = (last?.result || Promise.resolve()).catch(() => {}).then(() =>
+      this.#saveThreadPrefs(compositeId, patch));
+    this.#modelSelections.delete(key);
+    this.#modelSelections.set(key, { sequence: stamp.sequence, fingerprint, result });
+    return result;
+  }
+
+  async #saveThreadPrefs(compositeId, {
+    choiceStamp,
     model = "",
     effort,
     serviceTier,
@@ -4445,6 +4475,7 @@ export class ProviderHub {
     }
     this.#broadcast("thread_prefs_updated", {
       threadId: compositeId,
+      ...(choiceStamp ? { choiceStamp: { client: choiceStamp.client, sequence: choiceStamp.sequence } } : {}),
       prefs,
       autoApprovedCount,
     });

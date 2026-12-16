@@ -15,6 +15,11 @@ import { findHealthyAlternate, lineKind, navigationUrl, probeLine } from '../mod
 const WEB_LOG_DOMAIN = 0x0000;
 const WEB_LOG_TAG = 'AgentRemoteWeb';
 
+interface LegacyDownload {
+  name: string;
+  generation: number;
+}
+
 interface NativeNoticePayload {
   id?: string;
   kind?: string;
@@ -32,6 +37,7 @@ class HarmonyBridgeProxy {
   private onReload: () => void;
   private onLabel: () => string;
   private onTheme: (isDark: boolean, colors: string) => void;
+  private onFileBlock: (id: string, action: string, offset: number, value: string) => boolean;
   private onDownload: (url: string, fileName: string) => void;
   private onRequestNotifyPerm: () => void;
   private onGetNotifyPerm: () => string;
@@ -46,6 +52,7 @@ class HarmonyBridgeProxy {
     onReload: () => void,
     onLabel: () => string,
     onTheme: (isDark: boolean, colors: string) => void,
+    onFileBlock: (id: string, action: string, offset: number, value: string) => boolean,
     onDownload: (url: string, fileName: string) => void,
     onRequestNotifyPerm: () => void,
     onGetNotifyPerm: () => string,
@@ -60,6 +67,7 @@ class HarmonyBridgeProxy {
     this.onLabel = onLabel;
     this.onTheme = onTheme;
     this.onDownload = onDownload;
+    this.onFileBlock = onFileBlock;
     this.onRequestNotifyPerm = onRequestNotifyPerm;
     this.onGetNotifyPerm = onGetNotifyPerm;
     this.onShowNotify = onShowNotify;
@@ -90,6 +98,10 @@ class HarmonyBridgeProxy {
 
   syncPalette(isDark: boolean, colors: string): void {
     this.onTheme(isDark, colors);
+  }
+
+  saveFileBlock(id: string, action: string, offset: number, value: string): boolean {
+    return this.onFileBlock(id, action, offset, value);
   }
 
   downloadFile(url: string, fileName: string): void {
@@ -135,6 +147,12 @@ struct Index {
   private webController: webview.WebviewController = new webview.WebviewController();
   private downloadDelegate: webview.WebDownloadDelegate = new webview.WebDownloadDelegate();
   private downloads: Downloads = new Downloads();
+  private legacyDownloads: Map<string, LegacyDownload> = new Map<string, LegacyDownload>();
+  private exportId: string = '';
+  private exportSize: number = 0;
+  private exportName: string = '';
+  private exportTimer: number = -1;
+  private pickerPending: boolean = false;
   private downloadPickerQueue: Promise<void> = Promise.resolve();
   private pageGeneration: number = 0;
   private nextNotificationId: number = 1000;
@@ -202,6 +220,9 @@ struct Index {
     (isDark: boolean, colors: string) => {
       this.palette = new LinePalette(isDark, colors);
       this.applySystemTheme(isDark);
+    },
+    (id: string, action: string, offset: number, value: string) => {
+      return this.handleFileBlock(id, action, offset, value);
     },
     (url: string, fileName: string) => { this.startMediaDownload(url, fileName); },
     () => { this.requestNotificationEnable(); },
@@ -648,6 +669,7 @@ struct Index {
 
   aboutToDisappear(): void {
     this.onPageHide();
+    this.clearWebExport();
     this.clearSplashTimers();
     this.stopSplashVideoSafely();
     if (this.fullScreenExitHandler !== null) {
@@ -960,6 +982,7 @@ struct Index {
   private connectToProfile(profile: ConnectionProfile, usePairUrl: boolean): void {
     this.restoreSessionOnAttach = false;
     const targetUrl = navigationUrl(profile, usePairUrl);
+    this.clearWebExport();
     this.pageGeneration += 1;
     this.navigationFailures = 0;
     this.pageLoaded = false;
@@ -1070,34 +1093,102 @@ struct Index {
     }
   }
 
-  private async chooseDownloadTarget(item: webview.WebDownloadItem, id: string, name: string,
-    generation: number): Promise<void> {
-    if (generation !== this.pageGeneration) {
-      item.cancel();
-      return;
-    }
+  private async chooseDownloadedFile(id: string, name: string, size: number, generation: number): Promise<string> {
+    let result = 'failed';
     try {
-      const context = this.getAbilityContext();
-      const savePicker = new picker.DocumentViewPicker(context);
-      const saveOpts = new picker.DocumentSaveOptions();
-      saveOpts.newFileNames = [name];
-      const uris: Array<string> = await savePicker.save(saveOpts);
-      if (generation !== this.pageGeneration || !uris || uris.length === 0) {
-        item.cancel();
-        return;
-      }
-      const path = this.downloads.stage(id, context.cacheDir, name, uris[0]);
-      if (!path) {
-        item.cancel();
-        return;
-      }
-      item.start(path);
-      this.showTip('正在下载：' + name);
+      // A save picker creates a file even if a subsequent request fails. Only
+      // open it after the final byte is already in the private cache.
+      if (generation !== this.pageGeneration) return 'cancelled';
+      if (!(await this.downloads.ready(id, size))) return 'incomplete';
+      if (generation !== this.pageGeneration) return 'cancelled';
+      const savePicker = new picker.DocumentViewPicker(this.getAbilityContext());
+      const options = new picker.DocumentSaveOptions();
+      options.newFileNames = [name];
+      const uris = await savePicker.save(options);
+      if (generation !== this.pageGeneration || !uris || uris.length === 0) return 'cancelled';
+      if (!this.downloads.setDestination(id, uris[0])) return 'failed';
+      result = await this.downloads.finish(id, true) ? 'saved' : 'failed';
     } catch (error) {
       const err = error as BusinessError;
-      hilog.error(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'chooseDownloadTarget failed: %{public}d', err.code);
+      hilog.warn(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'File export failed: %{public}d', err.code);
+    } finally {
       await this.downloads.finish(id, false);
-      item.cancel();
+    }
+    return result;
+  }
+
+  private queueDownloadedFile(id: string, name: string, size: number, generation: number,
+    done: (status: string) => void): void {
+    this.downloadPickerQueue = this.downloadPickerQueue.then(async () => {
+      const status = await this.chooseDownloadedFile(id, name, size, generation);
+      done(status);
+    }).catch(() => { done('failed'); });
+  }
+
+  private clearWebExport(): void {
+    const id = this.exportId;
+    this.exportId = '';
+    this.pickerPending = false;
+    clearTimeout(this.exportTimer);
+    if (id) this.downloads.finish(id, false);
+  }
+
+  private exportReply(id: string, state: string, next: number, generation: number): void {
+    if (generation !== this.pageGeneration || this.exportId !== id) return;
+    if (state !== 'next') this.clearWebExport();
+    // id is restricted to 32 hex digits. No path or content crosses this callback.
+    const script = 'window.LoomaFileSaveAck && window.LoomaFileSaveAck("' + id + '","' +
+      state + '",' + next.toString() + ')';
+    try {
+      this.webController.runJavaScript(script).catch(() => {
+        if (this.exportId === id) this.clearWebExport();
+      });
+    } catch {
+      if (this.exportId === id) this.clearWebExport();
+    }
+  }
+
+  private handleFileBlock(id: string, action: string, offset: number, value: string): boolean {
+    if (!/^[0-9a-f]{32}$/.test(id) || !this.webAttached || !this.pageLoaded || !this.activeProfile ||
+        this.currentPageUrl.split(/[?#]/)[0] !== profileBase(this.activeProfile) + '/m' ||
+        !Number.isSafeInteger(offset) || offset < 0) return false;
+    const generation = this.pageGeneration;
+    if (action === 'start') {
+      if (this.exportId || !value || value.length > 512 ||
+          (offset === 0 && !/\.(txt|csv|log|md)$/i.test(value))) return false;
+      this.exportName = this.sanitizeFileName(value);
+      this.exportSize = offset;
+      if (!this.downloads.stage(id, this.getAbilityContext().cacheDir, this.exportName, '', offset)) return false;
+      this.exportId = id;
+      this.exportTimer = setTimeout(() => { if (this.exportId === id) this.clearWebExport(); }, 60000);
+      return true;
+    }
+    if (this.exportId !== id) return false;
+    if (action === 'cancel') {
+      this.clearWebExport();
+      return true;
+    }
+    if (this.pickerPending) return false;
+    if (action === 'save' && offset === this.exportSize) {
+      this.pickerPending = true;
+      clearTimeout(this.exportTimer);
+      this.queueDownloadedFile(id, this.exportName, offset, generation,
+        (status: string) => { this.exportReply(id, status, offset, generation); });
+      return true;
+    }
+    if (action !== 'part' || value.length > 349528) return false;
+    try {
+      const bytes: Uint8Array = value ? this.base64Helper.decodeSync(value) : new Uint8Array(0);
+      if (!bytes.length && this.exportSize !== 0) return false;
+      clearTimeout(this.exportTimer);
+      this.exportTimer = setTimeout(() => { if (this.exportId === id) this.clearWebExport(); }, 60000);
+      this.downloads.append(id, offset, bytes).then((ok: boolean) => {
+        this.exportReply(id, ok ? 'next' : 'failed', offset + bytes.length, generation);
+      }).catch(() => { this.exportReply(id, 'failed', offset, generation); });
+      return true;
+    } catch {
+      this.clearWebExport();
+      return false;
     }
   }
 
@@ -1112,6 +1203,15 @@ struct Index {
         url = item.getUrl();
       }
       const pending = this.downloads.takeName(url);
+      // Unsolicited navigation must not start caching external files. Older
+      // Cantor pages also use local blob: links for verified attachments.
+      if (this.legacyDownloads.size >= 4 || !this.activeProfile ||
+          (!pending && !matchesProfile(this.activeProfile, url) &&
+          !url.startsWith('blob:' + this.activeProfile.origin + '/'))) {
+        item.cancel();
+        this.showTip('无法下载此链接，请检查来源或稍后重试');
+        return;
+      }
       if (!id) {
         item.cancel();
         this.showTip('下载标识缺失，请重试');
@@ -1127,22 +1227,42 @@ struct Index {
           : (rawSuggested.length > 0 ? rawSuggested : pending)
       );
       const generation = this.pageGeneration;
-      this.downloadPickerQueue = this.downloadPickerQueue
-        .then(() => this.chooseDownloadTarget(item, id, chosenName, generation))
-        .catch(() => { this.showTip('无法选择保存位置'); });
+      try {
+        const path = this.downloads.stage(id, this.getAbilityContext().cacheDir, chosenName, '');
+        if (!path) { item.cancel(); return; }
+        this.legacyDownloads.set(id, { name: chosenName, generation: generation });
+        item.start(path);
+      } catch {
+        this.legacyDownloads.delete(id);
+        this.downloads.finish(id, false);
+        item.cancel();
+        this.showTip('无法暂存下载，请检查手机空间');
+      }
     });
 
-    this.downloadDelegate.onDownloadUpdated((_item: webview.WebDownloadItem) => {});
-
     this.downloadDelegate.onDownloadFinish((item: webview.WebDownloadItem) => {
-      this.downloads.finish(item.getGuid(), true).then((ok: boolean) => {
-        this.showTip(ok ? '已保存到手机文件' : '保存文件失败');
+      const id = item.getGuid();
+      const info = this.legacyDownloads.get(id);
+      this.legacyDownloads.delete(id);
+      if (!info) return;
+      let expected = -1;
+      try {
+        const declared = item.getTotalBytes();
+        expected = declared > 0 ? declared : item.getReceivedBytes();
+      } catch {}
+      this.queueDownloadedFile(id, info.name, expected, info.generation, (status: string) => {
+        if (status === 'cancelled' || info.generation !== this.pageGeneration) return;
+        this.showTip(status === 'saved' ? '已保存到手机文件' :
+          (status === 'incomplete' ? '未完整下载，请重试' : '保存失败，请检查手机空间或更换位置'));
       });
     });
 
     this.downloadDelegate.onDownloadFailed((item: webview.WebDownloadItem) => {
-      this.downloads.finish(item.getGuid(), false);
-      this.showTip('下载失败，请检查网络连接');
+      const id = item.getGuid();
+      const info = this.legacyDownloads.get(id);
+      this.legacyDownloads.delete(id);
+      this.downloads.finish(id, false);
+      if (info && info.generation === this.pageGeneration) this.showTip('文件未下载完成，请重试');
     });
 
     try {
@@ -1226,6 +1346,7 @@ struct Index {
                   'syncTheme',
                   'syncPalette',
                   'downloadFile',
+                  'saveFileBlock',
                   'requestNotificationPermission',
                   'getNotificationPermission',
                   'showNotification',
@@ -1274,6 +1395,7 @@ struct Index {
                   !matchesProfile(this.activeProfile, event.url)) {
                   return;
                 }
+                this.clearWebExport();
                 this.pageGeneration += 1;
                 this.pageLoaded = false;
                 if (this.navigationTimer === -1) this.watchNavigation();

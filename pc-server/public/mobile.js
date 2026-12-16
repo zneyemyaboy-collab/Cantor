@@ -1,12 +1,14 @@
-import { icon, effortChoices, effortTone, speedChoices, preferenceChange, matchesThread, renderIcons, mountEffort, bindSheetNavigation } from "./mobile-dusk.js?v=20261215f5";
+import { icon, effortChoices, effortTone, speedChoices, preferenceChange, matchesThread, renderIcons, mountEffort, bindSheetNavigation, bindPressFeedback } from "./mobile-dusk.js?v=9ea63fc4612f";
 import { createSessionState } from "./session-state.js?v=58eef9410fb1";
 import { bindThreadMenu, groupConversations, copyMobileText, createThreadTitles } from "./mobile-conversation.js?v=1d0a5e4e156f";
 import { createMobileBalance, balanceTime, readQuotaSnapshot } from "./mobile-balance.js?v=bd4c63e1dc17";
 import { createQuotaMonitor, quotaWarningText, isLegacyQuotaNotice, isOldBalance } from "./quota-alerts.js?v=c0afda8b9801";
 import { createHistory, createReads, createRefreshTimer, quotaFor, retainQuota, sameDraft, canQueueAfterSteer } from "./mobile-sync.js?v=2ad561e16e58";
+import { createDownloadPanel } from "./mobile-download.js?v=f77c60e80e95";
+import { createModelSync, retainModelCatalogs } from "./mobile-preferences.js?v=8249a4ed27bb";
 import { fitsShare, unpackShare } from "./mobile-share.js?v=5603d8c6c910";
 import { uploadAttachments } from "./mobile-upload.js?v=fec0dfa37f92";
-import { createMobileTransport, mobileBase, createId } from "./mobile-transport.js?v=20261215f8";
+import { createMobileTransport, mobileBase, createId } from "./mobile-transport.js?v=262d834b4c30";
 import { bindMobileRealtime, isWeChatCaptureNetworkError, recoverWeChatCaptureResult } from "./mobile-realtime.js?v=20261215f8";
 
 const ALLOWED_PROVIDERS = new Set(["codex", "antigravity", "deepseek"]);
@@ -236,6 +238,7 @@ const state = {
   streamingThought: "",
   streamingTurnId: "",
   streamingItemId: "",
+  streamingThoughtId: "",
   streamingItemPhase: "",
   retiringLiveText: false,
   retiringLiveThought: false,
@@ -2288,10 +2291,17 @@ function renderMediaCardsHtml(mediaItems, batchId = "") {
   return sections.join("");
 }
 
+let downloadToPhone;
+
 function triggerMediaDownload(url, fileName) {
   if (!url) return;
   const cleanName = String(fileName || "download").trim() || "download";
   const absUrl = new URL(url, window.location.origin).href;
+  downloadToPhone ||= createDownloadPanel({
+    root: $("downloadNotice"), base: connectionBase, toast: showToast, makeId: createId,
+    read: readFileAsDataUrl, hold: holdLineFor,
+  });
+  if (downloadToPhone(absUrl, cleanName)) return;
   try {
     if (window.HarmonyBridge && typeof window.HarmonyBridge.downloadFile === "function") {
       window.HarmonyBridge.downloadFile(absUrl, cleanName);
@@ -2311,38 +2321,107 @@ function triggerMediaDownload(url, fileName) {
 
 function cachedFileProbe(url) {
   const cached = state.fileProbeCache.get(url);
-  if (!cached || cached.expiresAt > Date.now()) return cached;
-  state.fileProbeCache.delete(url);
-  return null;
+  return cached && cached.expiresAt > Date.now() ? cached.result : null;
+}
+
+// Repainting a live turn must not poll a missing file every 15 seconds or
+// expand a gateway error into dozens of HEAD requests. A transient failure is
+// unknown, never evidence that the file was deleted. Manual saves bypass this.
+function rememberFileProbe(url, result) {
+  const cache = state.fileProbeCache;
+  const previous = cache.get(url);
+  const failures = result?.ok ? 0 : Math.min(6, (previous?.failures || 0) + 1);
+  const ttl = result?.ok ? 120000 : result
+    ? Math.min(300000, 15000 * 2 ** (failures - 1))
+    : Math.min(30000, 2000 * 2 ** (failures - 1));
+  cache.delete(url);
+  if (cache.size >= 200) cache.delete(cache.keys().next().value);
+  cache.set(url, { result, failures, expiresAt: Date.now() + ttl });
+  return result;
 }
 
 // Keep a backlog of preview checks from starving the active turn and SSE.
 const probeWaiters = [];
 let probeCount = 0;
-function probeFile(url) {
+async function withProbeSlot(read) {
+  if (probeCount >= 3) await new Promise(resolve => probeWaiters.push(resolve));
+  else probeCount++;
+  try {
+    return await read();
+  } finally {
+    const next = probeWaiters.shift();
+    if (next) next();
+    else probeCount--;
+  }
+}
+
+// Rendered messages are separate roots. Group their file lookups during
+// this one synchronous paint, keyed by thread, in server-sized batches.
+const openProbeBatches = new Map();
+function cardProbe(url) {
+  if (!state.batchFileProbeSupported || state.fileProbeInFlight.has(url) ||
+      state.fileProbeCache.get(url)?.expiresAt > Date.now()) return probeFile(url);
+  let u;
+  try { u = new URL(url, window.location.origin); } catch { return probeFile(url); }
+  const threadId = u.searchParams.get("threadId");
+  const path = u.searchParams.get("path");
+  if (!threadId || !path || !u.pathname.endsWith("/api/thread/file")) return probeFile(url);
+  let batch = openProbeBatches.get(threadId);
+  if (!batch || (batch.paths.size >= 32 && !batch.paths.has(path))) {
+    batch = { paths: new Set() };
+    openProbeBatches.set(threadId, batch);
+    batch.read = Promise.resolve().then(() => {
+      if (openProbeBatches.get(threadId) === batch) openProbeBatches.delete(threadId);
+      if (batch.paths.size === 1) return undefined;
+      return withProbeSlot(async () => {
+        if (!state.batchFileProbeSupported) return undefined;
+        try {
+          const resp = await apiPost("/api/thread/files/probe", { threadId, paths: [...batch.paths] });
+          return Array.isArray(resp?.results) ? new Map(resp.results.map(row => [row?.path, row])) : null;
+        } catch (err) {
+          if (err?.status !== 404 && err?.status !== 405) return null;
+          state.batchFileProbeSupported = false;
+          return undefined;
+        }
+      });
+    });
+  }
+  batch.paths.add(path);
+  return probeFile(url, batch.read, path);
+}
+
+function probeFile(url, batch, path) {
+  const previous = state.fileProbeCache.get(url);
+  if (previous?.expiresAt > Date.now()) return Promise.resolve(previous.result);
   const existing = state.fileProbeInFlight.get(url);
   if (existing) return existing;
   const job = (async () => {
-    if (probeCount >= 3) await new Promise(resolve => probeWaiters.push(resolve));
-    else probeCount++;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
-    try {
-      const resp = await fetch(url, { method: "HEAD", credentials: "same-origin", signal: controller.signal });
-      const size = Number(resp.headers.get("content-length") || NaN);
-      if (!resp.ok && ![403, 404, 410].includes(resp.status)) return null;
-      const result = { ok: resp.ok, size, expiresAt: Date.now() + (resp.ok ? 120000 : 15000) };
-      if (state.fileProbeCache.size >= 200) state.fileProbeCache.delete(state.fileProbeCache.keys().next().value);
-      state.fileProbeCache.set(url, result);
-      return result;
-    } catch {
-      return null;
-    } finally {
-      clearTimeout(timer);
-      const next = probeWaiters.shift();
-      if (next) next();
-      else probeCount--;
+    if (batch) {
+      const rows = await batch;
+      // undefined means a singleton or a legacy host. Missing rows in a
+      // modern response must not trigger a burst of fallback requests.
+      if (rows !== undefined) {
+        const row = rows?.get(path);
+        if (typeof row?.ok !== "boolean") return rememberFileProbe(url, null);
+        if (!row.ok && row.status && ![403, 404, 410].includes(row.status)) return rememberFileProbe(url, null);
+        return rememberFileProbe(url, { ok: Boolean(row.ok), size: Number(row.size ?? NaN) });
+      }
     }
+    return withProbeSlot(async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      try {
+        const resp = await fetch(url, {
+          method: "HEAD", credentials: "same-origin", redirect: "manual", priority: "low", signal: controller.signal,
+        });
+        if (!resp.ok && ![403, 404, 410].includes(resp.status)) return rememberFileProbe(url, null);
+        return rememberFileProbe(url, { ok: resp.ok, size: Number(resp.headers.get("content-length") || NaN) });
+      } catch {
+        return rememberFileProbe(url, null);
+      } finally {
+        clearTimeout(timer);
+      }
+    });
   })().finally(() => state.fileProbeInFlight.delete(url));
   state.fileProbeInFlight.set(url, job);
   return job;
@@ -2376,96 +2455,13 @@ function hydrateAttachmentCards(root) {
     }
   };
 
-  const pendingNodes = [];
   for (const el of nodes) {
-    if (el.dataset.probed === "1") continue;
-    const probeUrl = el.dataset.probeUrl || "";
-    if (!probeUrl) continue;
-    const cached = cachedFileProbe(probeUrl);
-    if (cached) {
-      applyProbeResult(el, cached);
-      continue;
-    }
-    pendingNodes.push({ el, probeUrl });
+    if (el.dataset.probed === "1" || !el.dataset.probeUrl) continue;
+    const url = el.dataset.probeUrl;
+    const cached = cachedFileProbe(url);
+    if (cached) applyProbeResult(el, cached);
+    else void cardProbe(url).then(res => { if (res && el.isConnected) applyProbeResult(el, res); });
   }
-  if (!pendingNodes.length) return;
-
-  const fallbackSingleProbe = (items) => {
-    for (const { el, probeUrl } of items) {
-      void probeFile(probeUrl).then(result => {
-        if (result && el.isConnected) applyProbeResult(el, result);
-      });
-    }
-  };
-
-  // Batch multiple file-card probes into 1 round-trip instead of N serial HEAD requests.
-  if (state.batchFileProbeSupported && pendingNodes.length >= 2) {
-    const groups = new Map();
-    const ungrouped = [];
-    for (const item of pendingNodes) {
-      try {
-        const u = new URL(item.probeUrl, window.location.origin);
-        const tid = u.searchParams.get("threadId") || "";
-        const fp = u.searchParams.get("path") || "";
-        if (tid && fp && u.pathname.endsWith("/api/thread/file")) {
-          if (!groups.has(tid)) groups.set(tid, []);
-          groups.get(tid).push({ ...item, path: fp });
-          continue;
-        }
-      } catch {}
-      ungrouped.push(item);
-    }
-    if (ungrouped.length) fallbackSingleProbe(ungrouped);
-    for (const [tid, group] of groups.entries()) {
-      if (group.length < 2) {
-        fallbackSingleProbe(group);
-        continue;
-      }
-      const uniquePaths = [];
-      const byPath = new Map();
-      for (const entry of group) {
-        if (!byPath.has(entry.path)) {
-          byPath.set(entry.path, []);
-          uniquePaths.push(entry.path);
-        }
-        byPath.get(entry.path).push(entry);
-      }
-      void apiPost("/api/thread/files/probe", { threadId: tid, paths: uniquePaths.slice(0, 32) })
-        .then((resp) => {
-          const list = Array.isArray(resp?.results) ? resp.results : null;
-          if (!list) {
-            fallbackSingleProbe(group);
-            return;
-          }
-          const handled = new Set();
-          for (const row of list) {
-            const entries = byPath.get(row?.path);
-            if (!entries) continue;
-            handled.add(row.path);
-            const ok = Boolean(row.ok);
-            const res = {
-              ok,
-              size: Number.isFinite(Number(row.size)) ? Number(row.size) : NaN,
-              expiresAt: Date.now() + (ok ? 120000 : 15000),
-            };
-            for (const entry of entries) {
-              if (state.fileProbeCache.size >= 200) state.fileProbeCache.delete(state.fileProbeCache.keys().next().value);
-              state.fileProbeCache.set(entry.probeUrl, res);
-              if (entry.el.isConnected) applyProbeResult(entry.el, res);
-            }
-          }
-          const missed = group.filter((g) => !handled.has(g.path));
-          if (missed.length) fallbackSingleProbe(missed);
-        })
-        .catch((err) => {
-          if (err?.status === 404 || err?.status === 405) state.batchFileProbeSupported = false;
-          fallbackSingleProbe(group);
-        });
-    }
-    return;
-  }
-
-  fallbackSingleProbe(pendingNodes);
 }
 
 let viewingAlbum = null;
@@ -3925,7 +3921,7 @@ function cleanToolDisplayName(rawName) {
 }
 
 function isPlanToolName(rawName) {
-  return /^(?:update_steps|todowrite|todo_write|update_plan|task_plan|plan)$/i.test(String(rawName || "").trim());
+  return /^(?:(?:functions\.)?update_(?:steps|plan)|todowrite|todo_write|task_plan|plan)$/i.test(String(rawName || "").trim());
 }
 
 function normalizePlanStatus(raw) {
@@ -4043,9 +4039,13 @@ function extractLatestPlanFromThread(thread) {
   const turns = Array.isArray(thread?.turns) ? thread.turns : [];
   if (!turns.length) return null;
   const lastTurnIdx = turns.length - 1;
-  const startIdx = Math.max(0, lastTurnIdx - 2);
+  // Codex persists steers inside the same turn. Only synthetic providers can
+  // split a single running task across several transcript turns.
+  const startIdx = thread.provider === "codex" ? lastTurnIdx : Math.max(0, lastTurnIdx - 2);
   for (let ti = lastTurnIdx; ti >= startIdx; ti -= 1) {
     const turn = turns[ti];
+    const stored = extractPlanStepsFromPayload(turn?.plan);
+    if (stored.length) return { steps: stored, turnId: turn.id || "", isLatestTurn: ti === lastTurnIdx, source: "history" };
     const items = Array.isArray(turn?.items) ? turn.items : [];
     for (let ii = items.length - 1; ii >= 0; ii -= 1) {
       const it = items[ii];
@@ -4068,26 +4068,71 @@ function extractLatestPlanFromThread(thread) {
   return null;
 }
 
-function updateLivePlanForThread(threadId, rawPayload, turnId = "") {
+function updateLivePlanForThread(threadId, rawPayload, turnId = "", source = "live") {
   if (!threadId) return false;
   const steps = extractPlanStepsFromPayload(rawPayload);
   if (!steps.length) return false;
+  const previous = state.livePlanByThread.get(threadId);
+  if (previous && previous.turnId === turnId) {
+    const sameSteps = planStepsSignature(previous.steps) === planStepsSignature(steps);
+    if (sameSteps && (source === "snapshot" || previous.source === source)) return false;
+    // Do not roll a just-received live update back with an older poll.
+    if (source === "snapshot" && previous.source === "live" &&
+        summarizePlanSteps(previous.steps).done > summarizePlanSteps(steps).done) return false;
+  }
+  if (!previous && state.livePlanByThread.size >= 64) {
+    state.livePlanByThread.delete(state.livePlanByThread.keys().next().value);
+  }
   state.livePlanByThread.set(threadId, {
     steps,
     turnId: turnId || "",
     updatedAt: Date.now(),
     isLatestTurn: true,
-    source: "live",
+    source,
   });
   return true;
+}
+
+// A new HTTP request can still observe the previous on-disk turn after the
+// live start event. Remember only known predecessors. An unseen ID can be a
+// legitimate new turn whose start was missed while the phone was offline.
+const codexTurns = new Map();
+function previousCodexTurn(threadId, id) {
+  return Boolean(id && codexTurns.get(threadId)?.includes(id, 1));
+}
+
+function rememberCodexTurn(threadId, id) {
+  if (!id || previousCodexTurn(threadId, id)) return;
+  const recent = codexTurns.get(threadId) || [];
+  if (recent[0] === id) return;
+  const active = threadId === state.activeThreadId;
+  const ids = new Set([id, active && state.streamingTurnId,
+    state.livePlanByThread.get(threadId)?.turnId,
+    active && state.activeThread?.turns?.at(-1)?.id, ...recent].filter(Boolean));
+  codexTurns.delete(threadId);
+  if (codexTurns.size >= 64) codexTurns.delete(codexTurns.keys().next().value);
+  codexTurns.set(threadId, [...ids].slice(0, 8));
+}
+
+function readSnapshotPlan(threadId, data) {
+  const raw = data?.plan ?? data?.activity?.plan;
+  if (!raw) return false;
+  const turnId = data.activity?.turnId || data.streaming?.turnId || data.thread?.turns?.at(-1)?.id || state.streamingTurnId;
+  if (previousCodexTurn(threadId, turnId)) return false;
+  return updateLivePlanForThread(threadId, raw, turnId || "", "snapshot");
 }
 
 function getActiveThreadPlan() {
   const t = state.activeThread;
   if (!t || !state.activeThreadId) return null;
   const running = isThreadRunning(t);
-  const livePlan = state.livePlanByThread.get(t.id) || null;
-  const histPlan = extractLatestPlanFromThread(t);
+  const current = t.provider === "codex" && ((running && state.streamingTurnId) || t.turns?.at(-1)?.id);
+  const matches = plan => !previousCodexTurn(t.id, plan?.turnId) &&
+    (!current || !plan?.turnId || plan.turnId === current);
+  const cached = state.livePlanByThread.get(t.id);
+  const history = extractLatestPlanFromThread(t);
+  const livePlan = matches(cached) ? cached : null;
+  const histPlan = matches(history) ? history : null;
 
   let chosen = null;
   if (livePlan?.steps?.length) {
@@ -5451,7 +5496,7 @@ function renderThreadList() {
       </div>`;
   };
 
-  const symbol = { waiting: "wait", running: "run", queued: "clock", paused: "warn", done: "done", archive: "archive" };
+  const symbol = { waiting: "wait", running: "running", queued: "clock", paused: "warn", done: "done", archive: "archive" };
   root.innerHTML = groups.map((g) => {
     const collapsed = !query && collapsedGroups.has(g.key);
     return `
@@ -5462,12 +5507,41 @@ function renderThreadList() {
         <div class="group-card"${collapsed ? " hidden" : ""}>${g.items.map((t) => renderRow(t, g)).join("")}</div>
       </section>`;
   }).join("");
+  // A fresh list replaces the SVG on every provider event. Continue from
+  // the same point on the clock instead of restarting the orbit each time.
+  root.querySelector(".cantor-orbit")?.style.setProperty("--orbit-phase", `-${Math.round(performance.now() % 2400)}ms`);
 }
 
 /* 共用模型和思考强度入口，权限放在附件菜单。 */
 const permissionIcon = { safe: "lock", workspace: "shield", plan: "write", full: "tools", turbo: "run" };
 const permissionName = { safe: "只读安全", workspace: "工作区读写", plan: "规划模式", full: "全自动", turbo: "极速全自动" };
+// Speed and permission actions require an explicit, separate receipt. Model
+// choices can be edited while a previous selection is crossing the network.
 const preferenceSaves = new Set();
+const modelSync = createModelSync({
+  clientId: createId(),
+  write: (threadId, patch, choiceStamp) => apiPost("/api/thread/prefs", { threadId, ...patch, choiceStamp }),
+  changed(threadId) {
+    if (state.activeThreadId !== threadId) return;
+    renderChatControlChips();
+    updateComposerButtons();
+  },
+  confirmed(threadId, prefs, patch) {
+    applyThreadFlags(threadId, prefs);
+    invalidateSnapshot(threadId);
+    if (state.activeThread?.id !== threadId) return;
+    const thread = state.activeThread;
+    if (patch.model && patch.model !== thread.model) thread.serviceTier = prefs.serviceTier || "";
+    if (patch.model) thread.model = prefs.model;
+    thread.reasoningEffort = prefs.reasoningEffort || "";
+  },
+  failed(threadId, err, uncertain) {
+    invalidateSnapshot(threadId);
+    if (state.activeThreadId !== threadId) return;
+    showToast(uncertain ? "档位未确认，正在核对，草稿已保留" : "配置保存失败：" + err.message);
+    if (uncertain) void loadActiveThread(threadId, { silent: true });
+  },
+});
 const contextUse = new Map();
 function paintContextRing(threadId) {
   const ring = $("chatContextRing");
@@ -5481,7 +5555,7 @@ function paintContextRing(threadId) {
 
 function controlContext(scope) {
   const chat = scope === "chat";
-  const t = chat ? state.activeThread : null;
+  const t = chat ? modelSync.project(state.activeThread) : null;
   const provider = chat ? t?.provider : state.newProvider;
   if (!provider || (chat && t.id !== state.activeThreadId)) return null;
   const profileId = activeProfile(provider, t);
@@ -5511,6 +5585,7 @@ function paintChips(ctx) {
   model.dataset.pickMode = scope + (adjustment ? "-effort" : "-model");
   model.setAttribute("aria-label", adjustment ? `模型和思考强度 · ${title} · ${display}` : "模型 · " + title);
   model.disabled = preferenceSaves.has(threadId);
+  model.setAttribute("aria-busy", String(modelSync.pending(threadId)));
 }
 
 function renderChatControlChips() {
@@ -5547,7 +5622,8 @@ function renderChatHeader() {
     badge.textContent = "待回复";
     badge.hidden = false;
   } else if (running) {
-    badge.textContent = t.desktopLive ? "桌面运行" : "运行中";
+    const label = t.desktopLive ? "桌面运行" : "运行中";
+    if (badge.textContent !== label || !badge.firstElementChild) badge.innerHTML = icon("running", 14) + label;
     badge.hidden = false;
   } else {
     badge.hidden = true;
@@ -6172,6 +6248,13 @@ function renderChatStream({ forceDom = false } = {}) {
   }
 
   const parts = [];
+  const pushPending = (entry) => {
+    if (entry.lead) {
+      const html = renderSteerLead(entry, recent);
+      if (html) parts.push(html);
+    }
+    parts.push(renderOptimisticBubbleHtml(entry));
+  };
   const groups = new Map();
   // Store references only for this render. No second copy of long Markdown in HTML.
   const replies = [];
@@ -6183,7 +6266,7 @@ function renderChatStream({ forceDom = false } = {}) {
     const preEntries = beforeTurnPending.get(turnIdx);
     if (preEntries) {
       for (const entry of preEntries) {
-        parts.push(renderOptimisticBubbleHtml(entry));
+        pushPending(entry);
       }
     }
     const turn = turns[turnIdx];
@@ -6296,13 +6379,13 @@ function renderChatStream({ forceDom = false } = {}) {
     const postEntries = afterTurnPending.get(turnIdx);
     if (postEntries) {
       for (const entry of postEntries) {
-        parts.push(renderOptimisticBubbleHtml(entry));
+        pushPending(entry);
       }
     }
   }
 
   for (const entry of trailingPending) {
-    parts.push(renderOptimisticBubbleHtml(entry));
+    pushPending(entry);
   }
 
   stream.__traceGroups = groups;
@@ -7608,6 +7691,12 @@ async function applyPickerValue(value, confirmed = false) {
   if (!mode || !value || !contextStillOpen(ctx)) return closePickerSheet();
   const { scope, threadId, provider, profileId } = ctx;
   const type = mode.split("-")[1];
+  if (scope === "chat" && (type === "speed" || type === "perm") && modelSync.pending(threadId)) {
+    const version = pickerVersion;
+    const accepted = await modelSync.settled(threadId);
+    if (version !== pickerVersion || !contextStillOpen(ctx)) return;
+    if (!accepted) return closePickerSheet();
+  }
   const now = controlContext(scope);
   if (now.modelId !== ctx.modelId || now.permission !== ctx.permission ||
       now.choices.current !== ctx.choices.current || now.speed?.current.id !== ctx.speed?.current.id || preferenceSaves.has(threadId)) {
@@ -7627,7 +7716,7 @@ async function applyPickerValue(value, confirmed = false) {
       (type === "speed" && value === ctx.speed.current.id)) return;
   const entry = findModelEntry(provider, type === "model" ? value : ctx.modelId, profileId);
   if (type === "model" && !entry) return showToast("该模型已不可用，请重新选择");
-  const t = scope === "chat" ? state.activeThread : { reasoningEffort: state.newEffort };
+  const t = scope === "chat" ? modelSync.project(state.activeThread) : { reasoningEffort: state.newEffort };
   const change = type === "speed"
     ? { serviceTier: value, model: ctx.modelId }
     : preferenceChange(type, value, t, entry);
@@ -7643,6 +7732,10 @@ async function applyPickerValue(value, confirmed = false) {
     if (change.permissionMode) state.newPermissionMode = change.permissionMode;
     renderNewControlChips();
     return;
+  }
+
+  if (type === "model" || type === "effort") {
+    return holdLineFor(modelSync.select(threadId, change));
   }
 
   // Keep commands on the last acknowledged preferences until this round trip
@@ -7682,6 +7775,14 @@ async function applyPickerValue(value, confirmed = false) {
 function applyLoadedThreadData(threadId, data, { forceScroll = false } = {}) {
   if (!data || threadId !== state.activeThreadId) return;
   const threadObj = { ...(data.thread || data) };
+  // Keep valid history and approval/queue updates, but never let a lagging
+  // activity snapshot replace a newer live turn, its text, or its checklist.
+  if (previousCodexTurn(threadId, data.activity?.turnId || data.streaming?.turnId)) {
+    data = { ...data, activity: null, streaming: null, plan: null, activityCursor: "" };
+    threadObj.live = state.livePhaseByThread.has(threadId);
+  } else if (previousCodexTurn(threadId, data.streaming?.turnId)) {
+    data = { ...data, streaming: null };
+  }
   const turns = Array.isArray(threadObj?.turns) ? threadObj.turns : [];
   const lastTurn = turns.length ? turns[turns.length - 1] : null;
   const hasExplicitLiveFlag = typeof threadObj?.live === "boolean";
@@ -7717,7 +7818,10 @@ function applyLoadedThreadData(threadId, data, { forceScroll = false } = {}) {
   if (serverRunning) {
     threadObj.live = true;
     const activeId = data.activity?.turnId || data.streaming?.turnId;
-    if (activeId) state.streamingTurnId = activeId;
+    if (activeId) {
+      if (threadObj.provider === "codex") rememberCodexTurn(threadId, activeId);
+      state.streamingTurnId = activeId;
+    }
     state.liveFalseStreakByThread.delete(threadId);
     ensureLiveStartedAt(threadId, Number(lastTurn?.startedAt || 0));
     const actPhase = String(data.activity?.phase || "").trim();
@@ -7746,6 +7850,7 @@ function applyLoadedThreadData(threadId, data, { forceScroll = false } = {}) {
     state.streamingText = "";
     state.streamingThought = "";
     state.streamingTurnId = "";
+    state.streamingItemId = state.streamingThoughtId = state.streamingItemPhase = "";
     state.retiringLiveText = false;
     state.retiringLiveThought = false;
   }
@@ -7761,12 +7866,13 @@ function applyLoadedThreadData(threadId, data, { forceScroll = false } = {}) {
     const others = state.pendingRequests.filter((r) => r.threadId !== threadId);
     state.pendingRequests = [...others, ...data.pendingRequests];
   }
-  if (data.streaming && typeof data.streaming.text === "string" && data.streaming.text && !state.streamingText) {
+  if (typeof data.streaming?.text === "string" && data.streaming.text && !state.streamingText &&
+      !isSteerReplay(threadId, "text", data.streaming.text, data.streaming.itemId) &&
+      !isTextAlreadyPersistedInTurns(turns, data.streaming.text)) {
     state.streamingText = data.streaming.text;
+    state.streamingItemId = data.streaming.itemId || "";
   }
-  if (data.plan) {
-    updateLivePlanForThread(threadId, data.plan, data.streaming?.turnId || "");
-  }
+  readSnapshotPlan(threadId, data);
   renderChatHeader();
   renderChatStream();
   renderTaskPlanDock();
@@ -7895,6 +8001,7 @@ function showHomeView({ pushState = false } = {}) {
   state.streamingText = "";
   state.streamingThought = "";
   state.streamingTurnId = "";
+  state.streamingItemId = state.streamingThoughtId = state.streamingItemPhase = "";
   state.retiringLiveText = false;
   state.retiringLiveThought = false;
   state.activityCursor = "";
@@ -7929,6 +8036,7 @@ async function openThread(threadId, { pushState = true, seedThread = null } = {}
   state.streamingText = "";
   state.streamingThought = "";
   state.streamingTurnId = "";
+  state.streamingItemId = state.streamingThoughtId = state.streamingItemPhase = "";
   state.retiringLiveText = false;
   state.retiringLiveThought = false;
   state.activityCursor = "";
@@ -8194,10 +8302,110 @@ function currentTurnId(thread) {
   return (last?.status === "inProgress" ? last.id : "") || "";
 }
 
+// A pending steer lives inside #chatStream. Uncommitted output normally lives
+// in #liveTurnBox BELOW it. Pin only the uncommitted part to the pending
+// message, then start a fresh live buffer. The server transcript takes over
+// when the message is acknowledged. No copy of the transcript is persisted.
+function pinSteerLead(threadId, entry) {
+  if (!entry?.isSteer || state.activeThread?.id !== threadId) return;
+  const turns = state.activeThread.turns || [];
+  const text = isTextAlreadyPersistedInTurns(turns, state.streamingText) ? "" : state.streamingText;
+  const thought = isThoughtAlreadyPersistedInTurns(turns, state.streamingThought) ? "" : state.streamingThought;
+  if (text || thought) {
+    entry.lead = {
+      text, thought, textId: state.streamingItemId, thoughtId: state.streamingThoughtId,
+      turnId: state.streamingTurnId, phase: state.streamingItemPhase,
+    };
+  }
+  state.streamingText = state.streamingThought = "";
+  state.streamingItemId = state.streamingThoughtId = state.streamingItemPhase = "";
+  state.retiringLiveText = state.retiringLiveThought = false;
+}
+
+function restoreSteerLead(threadId, entry) {
+  const lead = entry?.lead;
+  if (!lead || state.activeThread?.id !== threadId || state.streamingText || state.streamingThought ||
+      (lead.turnId && state.streamingTurnId && lead.turnId !== state.streamingTurnId)) return;
+  state.streamingText = lead.text;
+  state.streamingThought = lead.thought;
+  state.streamingItemId = lead.textId;
+  state.streamingThoughtId = lead.thoughtId;
+  state.streamingItemPhase = lead.phase;
+  state.retiringLiveText = state.retiringLiveThought = true;
+}
+
+function renderSteerLead(entry, turns) {
+  const lead = entry.lead;
+  const thought = isThoughtAlreadyPersistedInTurns(turns, lead.thought) ? "" : lead.thought.trim();
+  const text = isTextAlreadyPersistedInTurns(turns, lead.text) ? ""
+    : stripAgentInternalMarkup(lead.text, { allowIncomplete: true }).trim();
+  if (!text && !thought) return "";
+  const media = (value) => extractMediaFromText(value, entry.threadId)
+    .filter(item => !item.verifyRequired || !item.probeUrl || cachedFileProbe(item.probeUrl)?.ok);
+  const previews = thought ? media(thought).filter(item => item.kind === "image" || item.kind === "video") : [];
+  const attachments = text ? media(text) : [];
+  const md = text && renderMarkdown(text, { isStreaming: true, promotedPaths: buildPromotedMediaPathSet(attachments) });
+  return `<div data-steer-lead="${escapeHtml(entry.id)}">
+    ${thought ? renderClaudeThinkingHtml(thought, { label: "思考过程" }) : ""}
+    ${previews.length ? renderClaudeTraceMediaBlockHtml(previews, { variant: "surface" }) : ""}
+    ${text ? `<div class="msg-agent progress-update"><div class="msg-agent-body">${md}</div>${renderMediaCardsHtml(attachments)}</div>` : ""}
+  </div>`;
+}
+
+// Coalesce late chunks into their existing block only. Never concatenate
+// a previous item onto the fresh reply or redraw the full conversation.
+function updateSteerLead(threadId, params, field, complete = false) {
+  const itemId = params?.item?.id || params?.itemId || params?.msg?.item_id;
+  if (!itemId) return false;
+  const entry = state.pendingUserMessages.get(threadId)?.find(({ lead }) =>
+    lead && lead[field + "Id"] === itemId && (!params.turnId || !lead.turnId || lead.turnId === params.turnId));
+  if (!entry) return false;
+  const lead = entry.lead;
+  const done = field + "Done";
+  if (lead[done]) return true;
+  if (complete) {
+    lead[field] = params.item.text || lead[field];
+    lead[done] = true;
+  } else {
+    lead[field] += String(params.delta || params.msg?.delta || "");
+  }
+  if (lead.refresh) return true;
+  lead.refresh = setTimeout(() => {
+    lead.refresh = 0;
+    if (state.activeThread?.id !== threadId) return;
+    const previous = $("chatStream")?.querySelector(`[data-steer-lead="${entry.id}"]`);
+    if (!previous) return;
+    const html = renderSteerLead(entry, state.activeThread.turns || []);
+    if (!html) return previous.remove();
+    const next = parseStreamBlockElement(html);
+    restoreOpenDetailKeys(next, collectOpenDetailKeys(previous));
+    previous.replaceWith(next);
+    hydrateAttachmentCards(next);
+    scrollChatToBottomIfAuto();
+  }, 48);
+  return true;
+}
+
+function isSteerReplay(threadId, field, value, itemId) {
+  if (!value) return false;
+  return state.pendingUserMessages.get(threadId)?.some(({ lead }) =>
+    lead && (itemId && lead[field + "Id"] ? itemId === lead[field + "Id"] :
+      lead[field] === value || (value.length >= 10 && lead[field].startsWith(value)))) || false;
+}
+
 function appendLocalMessage(threadId, entry) {
+  pinSteerLead(threadId, entry);
   const stream = $("chatStream");
   if (stream && entry && state.loadingThreadId !== threadId) {
     stream.querySelector(":scope > .empty-state")?.remove();
+    if (entry.lead) {
+      const html = renderSteerLead(entry, state.activeThread.turns || []);
+      if (html) {
+        const pinned = parseStreamBlockElement(html);
+        stream.appendChild(pinned);
+        hydrateAttachmentCards(pinned);
+      }
+    }
     stream.appendChild(parseStreamBlockElement(renderOptimisticBubbleHtml(entry)));
     state.lastRenderedStreamKey = "";
     state.lastRenderedStreamThreadId = threadId;
@@ -8213,7 +8421,7 @@ async function handleSendPrompt() {
   const input = $("promptInput");
   const draft = currentDraft();
   const rawText = draft.text.trim();
-  const thread = state.activeThread;
+  const thread = modelSync.project(state.activeThread);
   if ((!rawText && !draft.attachments.length) || !thread || thread.id !== state.activeThreadId ||
       state.loadingThreadId || chatSends.has(thread.id) || preferenceSaves.has(thread.id)) return;
 
@@ -8241,7 +8449,27 @@ async function handleSendPrompt() {
   chatSends.add(tid);
   updateComposerButtons();
   try {
-    const uploaded = await uploadAndPrepareAttachments(tid, draft.attachments);
+    // Accept the tap immediately and keep the draft attached until the chosen
+    // model is confirmed. Never submit using a reverted or superseded setting.
+    const pendingChoice = modelSync.pending(tid);
+    const waitNotice = pendingChoice ? setTimeout(() => {
+      if (state.activeThreadId === tid) showToast("正在同步所选档位，确认后发送", 1200);
+    }, 500) : 0;
+    let uploaded, accepted;
+    try {
+      [uploaded, accepted] = await Promise.all([
+        uploadAndPrepareAttachments(tid, draft.attachments), modelSync.settled(tid),
+      ]);
+    } finally {
+      clearTimeout(waitNotice);
+    }
+    if (!accepted) return;
+    if (state.activeThread?.id === tid && (modelSync.pending(tid) || preferenceSaves.has(tid) ||
+        (state.activeThread.model || "") !== opts.model || (state.activeThread.reasoningEffort || "") !== opts.effort ||
+        (state.activeThread.permissionMode || "workspace") !== opts.permissionMode)) {
+      showToast("会话配置已变化，请核对后发送，草稿已保留");
+      return;
+    }
     if (view !== viewVersion || state.activeThread?.id !== tid ||
         state.activeThread.archived || (state.activeThread.desktopLive && isThreadRunning(state.activeThread)) ||
         !sameDraft(draft, input.value, state.chatAttachments) ||
@@ -8264,7 +8492,7 @@ async function handleSendPrompt() {
     showDraft(null);
     invalidateSnapshot(tid);
     state.autoScroll = true;
-    pending = addPendingUserMessage(tid, baseText, thread.turns, {
+    pending = addPendingUserMessage(tid, baseText, state.activeThread.turns, {
       displayText: rawText || (media.length ? "" : baseText), media, isSteer: running,
     });
     if (!running) {
@@ -8275,6 +8503,7 @@ async function handleSendPrompt() {
       state.streamingText = "";
       state.streamingThought = "";
       state.streamingTurnId = "";
+      state.streamingItemId = state.streamingThoughtId = state.streamingItemPhase = "";
       state.retiringLiveText = false;
       state.retiringLiveThought = false;
       state.activeThread.live = true;
@@ -8291,6 +8520,7 @@ async function handleSendPrompt() {
       submitted = true;
     } catch (error) {
       if (!running || !canQueueAfterSteer(error)) throw error;
+      restoreSteerLead(tid, pending);
       if (pending) removePendingUserMessage(tid, pending.id);
       pending = null;
       const version = snapshotVersion;
@@ -8324,6 +8554,7 @@ async function handleSendPrompt() {
       scheduleRefreshThreads(100);
       return;
     }
+    restoreSteerLead(tid, pending);
     if (pending) removePendingUserMessage(tid, pending.id);
     if (detached) restoreUnsentDraft(tid, draft, Boolean(err.uncertain));
     const active = state.activeThreadId === tid;
@@ -10546,6 +10777,8 @@ function startLiveActivityPolling() {
           const raw = await apiGet(`/api/thread/activity?id=${encodeURIComponent(targetId)}${cursorQs}`).catch(() => null);
           const act = desktopSessions.activity(targetId, raw, state.activityCursor);
           if (act && version === snapshotVersion && state.activeThreadId === targetId) {
+            if (previousCodexTurn(targetId, act.activity?.turnId || act.streaming?.turnId)) return;
+            if (previousCodexTurn(targetId, act.streaming?.turnId)) act.streaming = null;
             const prevLive = Boolean(state.activeThread?.live);
             if (act.cursor) state.activityCursor = act.cursor;
             if (Array.isArray(act.queuedTurns)) {
@@ -10582,7 +10815,8 @@ function startLiveActivityPolling() {
               const srvThought = typeof act.streaming?.thought === "string" ? act.streaming.thought : "";
               let streamUpdated = false;
               const effectiveTurns = dedupeSyntheticTrailingTurns(state.activeThread?.turns || [], targetId);
-              if (srvText) {
+              if (srvText && !isSteerReplay(targetId, "text", srvText, act.streaming?.itemId) &&
+                  !isTextAlreadyPersistedInTurns(effectiveTurns, srvText)) {
                 if (state.retiringLiveText) {
                   if (!isTextAlreadyPersistedInTurns(effectiveTurns, srvText) && srvText !== state.streamingText) {
                     state.streamingText = srvText;
@@ -10598,7 +10832,8 @@ function startLiveActivityPolling() {
                 state.retiringLiveText = false;
                 streamUpdated = true;
               }
-              if (srvThought) {
+              if (srvThought && !isSteerReplay(targetId, "thought", srvThought, act.streaming?.thoughtId) &&
+                  !isThoughtAlreadyPersistedInTurns(effectiveTurns, srvThought)) {
                 if (state.retiringLiveThought) {
                   if (!isThoughtAlreadyPersistedInTurns(effectiveTurns, srvThought) && srvThought !== state.streamingThought) {
                     state.streamingThought = srvThought;
@@ -10614,20 +10849,20 @@ function startLiveActivityPolling() {
                 state.retiringLiveThought = false;
                 streamUpdated = true;
               }
+              const previousTurnId = state.streamingTurnId;
               const activeId = act.activity?.turnId || act.streaming?.turnId;
               if (activeId && activeId !== state.streamingTurnId) {
+                if (state.activeThread?.provider === "codex") rememberCodexTurn(targetId, activeId);
                 state.streamingTurnId = activeId;
-                state.streamingText = srvText;
-                state.streamingThought = srvThought;
+                state.streamingText = isSteerReplay(targetId, "text", srvText, act.streaming?.itemId) ? "" : srvText;
+                state.streamingThought = isSteerReplay(targetId, "thought", srvThought, act.streaming?.thoughtId) ? "" : srvThought;
+                state.streamingItemId = act.streaming?.itemId || "";
+                state.streamingThoughtId = act.streaming?.thoughtId || "";
                 state.retiringLiveText = false;
                 state.retiringLiveThought = false;
                 streamUpdated = true;
               }
-              if (act.plan) {
-                if (updateLivePlanForThread(targetId, act.plan, act.streaming?.turnId || "")) {
-                  renderTaskPlanDock();
-                }
-              }
+              if (readSnapshotPlan(targetId, act) || activeId && activeId !== previousTurnId) renderTaskPlanDock();
               if (streamUpdated || phaseChanged || !prevLive || !wasRunning) {
                 renderChatHeader();
                 renderLiveTurn();
@@ -10824,12 +11059,13 @@ function bindSseEvents(listen) {
     } catch {}
   });
 
-  listen("profiles_updated", () => {
+  listen("profiles_updated", ev => {
     // The server broadcasts profiles_updated before the refresh POST returns.
     // Its own event must not discard the active balance request or its result.
     profileReads.clear({ keepForced: "quota" });
-    state.modelsByProvider.clear();
-    state.modelsFetchedAt.clear();
+    let nextProfiles;
+    try { nextProfiles = JSON.parse(ev.data).profiles; } catch {}
+    retainModelCatalogs(state.modelsByProvider, state.modelsFetchedAt, state.profiles, nextProfiles);
     void refreshProfiles().then(() => {
       void refreshQuotas();
       if (state.activeThreadId) scheduleActiveThreadReload(120, { force: true });
@@ -10838,7 +11074,8 @@ function bindSseEvents(listen) {
 
   listen("thread_prefs_updated", (ev) => {
     try {
-      const { threadId, prefs } = JSON.parse(ev.data || "{}");
+      const { threadId, prefs, choiceStamp } = JSON.parse(ev.data || "{}");
+      if (modelSync.observe(threadId, prefs, choiceStamp)) return;
       applyThreadFlags(threadId, prefs);
       invalidateSnapshot(threadId);
       if (state.activeThread?.id === threadId && prefs) {
@@ -10938,6 +11175,11 @@ function bindSseEvents(listen) {
     const pName = providerName(evt.provider);
     const started = evt.method === "turn/started" || evt.type === "turn_started";
     const completed = evt.method === "turn/completed" || evt.type === "turn_completed";
+    if (evt.type === "codex_notification" || evt.provider === "codex") {
+      const id = evt.params?.turn?.id || evt.params?.turnId || evt.turn?.id;
+      if (previousCodexTurn(tid, id)) return;
+      if (started) rememberCodexTurn(tid, id);
+    }
     if (started || completed) {
       invalidateSnapshot(tid);
       const row = state.threads.find((thread) => thread.id === tid);
@@ -10963,6 +11205,8 @@ function bindSseEvents(listen) {
         return;
       }
       if (method === "turn/started") {
+        const startedId = params?.turn?.id || params?.turnId || "";
+        if (!startedId || state.livePlanByThread.get(tid)?.turnId !== startedId) state.livePlanByThread.delete(tid);
         state.livePhaseByThread.set(tid, "Codex 正在执行…");
         state.liveFalseStreakByThread.delete(tid);
         state.liveStartedAtByThread.set(tid, Date.now());
@@ -10970,13 +11214,15 @@ function bindSseEvents(listen) {
         if (isActive) {
           state.streamingText = "";
           state.streamingThought = "";
-          state.streamingTurnId = params?.turn?.id || "";
-          state.streamingItemId = "";
+          state.streamingTurnId = startedId;
+          state.planDockExpanded = null;
+          state.streamingItemId = state.streamingThoughtId = "";
           state.streamingItemPhase = "";
           state.retiringLiveText = false;
           state.retiringLiveThought = false;
           if (state.activeThread) state.activeThread.live = true;
           renderChatHeader();
+          renderTaskPlanDock();
           renderLiveTurn();
         }
         renderThreadList();
@@ -10989,7 +11235,7 @@ function bindSseEvents(listen) {
           state.retiringLiveText = false;
         }
         if (it.type === "plan" || isPlanToolName(it.tool || it.name || it.toolName)) {
-          if (updateLivePlanForThread(tid, it.arguments ?? it.steps ?? it.plan ?? it.entries ?? it.input, state.streamingTurnId)) {
+          if (updateLivePlanForThread(tid, it.arguments ?? it.steps ?? it.plan ?? it.entries ?? it.input, params.turnId || (isActive ? state.streamingTurnId : ""))) {
             if (isActive) renderTaskPlanDock();
           }
         }
@@ -11006,12 +11252,13 @@ function bindSseEvents(listen) {
         }
         renderThreadList();
       } else if (method === "turn/plan/updated") {
-        if (updateLivePlanForThread(tid, params?.plan ?? params?.steps ?? params?.entries, params?.turnId || "")) {
+        if (updateLivePlanForThread(tid, params?.plan ?? params?.steps ?? params?.entries, params?.turnId || (isActive ? state.streamingTurnId : ""))) {
           if (isActive) renderTaskPlanDock();
         }
       } else if (method === "item/agentMessage/delta" || method === "codex/event/agent_message_content_delta") {
         state.livePhaseByThread.set(tid, "Codex 回复中…");
         if (isActive) {
+          if (updateSteerLead(tid, params, "text")) return;
           const itemId = params?.itemId || params?.msg?.item_id || "";
           if (state.retiringLiveText || (itemId && state.streamingItemId && itemId !== state.streamingItemId)) {
             state.streamingText = "";
@@ -11025,10 +11272,13 @@ function bindSseEvents(listen) {
       } else if (method === "item/reasoning/summaryTextDelta") {
         state.livePhaseByThread.set(tid, "Codex 思考中…");
         if (isActive) {
-          if (state.retiringLiveThought) {
+          if (updateSteerLead(tid, params, "thought")) return;
+          const thoughtId = params?.itemId || "";
+          if (state.retiringLiveThought || (thoughtId && state.streamingThoughtId && state.streamingThoughtId !== thoughtId)) {
             state.streamingThought = "";
             state.retiringLiveThought = false;
           }
+          state.streamingThoughtId = thoughtId;
           state.streamingThought += String(params?.delta || "");
           scheduleLiveTurnRender(64);
         }
@@ -11049,7 +11299,9 @@ function bindSseEvents(listen) {
       } else if (method === "item/completed") {
         if (isActive && params?.item?.type === "agentMessage") {
           const item = params.item;
-          if (!state.streamingItemId || !item.id || item.id === state.streamingItemId) {
+          if (!updateSteerLead(tid, params, "text", true) &&
+              (!state.streamingItemId || !item.id || item.id === state.streamingItemId)) {
+            if (item.id) state.streamingItemId = item.id;
             state.streamingText = item.text || state.streamingText;
             state.streamingItemPhase = item.phase || state.streamingItemPhase;
             state.retiringLiveText = true;
@@ -11186,6 +11438,7 @@ function bindSseEvents(listen) {
 /* 事件绑定 */
 let sheetNavigation;
 function bindEvents() {
+  bindPressFeedback(document, window);
   sheetNavigation = bindSheetNavigation([
     [$("mediaLightbox"), closeLightbox],
     [$("pickerSheetBackdrop"), closePickerSheet],
@@ -12390,6 +12643,59 @@ function bindEvents() {
   };
 }
 
+// Read paired-host reminders only in the native shell. Never notify desktop browsers.
+function startLocalMobileNotices() {
+  if (!hasNativeNotificationBridge()) return;
+  const storageKey = "cantor-mobile-local-seen-v1";
+  let seen = new Set();
+  try {
+    const saved = JSON.parse(localStorage.getItem(storageKey) || "[]");
+    if (Array.isArray(saved)) seen = new Set(saved.slice(-64));
+  } catch {}
+  let pending = false;
+  async function poll() {
+    if (pending || !state.notifyPrefs.enabled || !hasNativeNotificationBridge()) return;
+    pending = true;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const res = await fetch(connectionBase + "/mobile-local-notices.json", {
+        cache: "no-store", signal: controller.signal, redirect: "error",
+      });
+      if (!res.ok) return;
+      const { notices } = await res.json();
+      if (!Array.isArray(notices)) return;
+      for (const item of notices.slice(0, 10)) {
+        if (!item || typeof item.id !== "string" || !item.id || seen.has(item.id) ||
+            typeof item.title !== "string" || typeof item.body !== "string") continue;
+        if (!state.notifyPrefs.enabled || !hasNativeNotificationBridge()) return;
+        const allowed = getDeviceNotificationPermission() === "granted";
+        if (!allowed && document.visibilityState !== "visible") continue;
+        const notice = { id: item.id, kind: "local_alert", severity: "urgent",
+          dedupeKey: "local:" + item.id, title: item.title.slice(0, 64), body: item.body.slice(0, 140) };
+        if (allowed) {
+          if (!deliverMobileNotice(notice, { force: true })) continue;
+        } else {
+          showInAppNoticeBanner(notice);
+        }
+        seen.add(item.id);
+        try { localStorage.setItem(storageKey, JSON.stringify([...seen].slice(-64))); } catch {}
+      }
+    } catch {
+      // Retry on reconnection or foreground without blocking the conversation.
+    } finally {
+      clearTimeout(timer);
+      pending = false;
+    }
+  }
+  setTimeout(poll, 3000);
+  setInterval(poll, 45000);
+  window.addEventListener("online", poll);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") void poll();
+  });
+}
+
 async function boot() {
   initTheme();
   bindEvents();
@@ -12397,6 +12703,7 @@ async function boot() {
     void consumeNativeSharedPayload();
   };
   initNotifications();
+  startLocalMobileNotices();
   const hadCache = hydrateCachedThreads();
   if (!hadCache) ensureMobiusLoaderLoop();
   realtimeControl = bindMobileRealtime({

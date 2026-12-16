@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createFileTransfer } from "../public/mobile-download.js";
 import { createRelayServer } from "../relay/relay-server.mjs";
 import { RemoteBridge } from "../src/remote-bridge.mjs";
 
@@ -87,4 +88,47 @@ test("relay cancels upstream requests that time out before headers or stall mid-
   await assert.rejects(stream.text(), err => err.name !== "TimeoutError");
   await wait(200);
   assert.equal(closed, 2);
+});
+
+test("mobile transfer recovers through the real relay after 502 and severed upstream, with working controls", async t => {
+  const data = Buffer.alloc(2 * 1024 * 1024 + 19);
+  for (let i = 0; i < data.length; i++) data[i] = i % 251;
+  const offsets = [], retries = [];
+  let interrupt, lostAt = 0, health;
+  const { base, headers, bridge } = await fixture(t, (req, res) => {
+    if (req.url === "/health") { res.end("ok"); return; }
+    const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range || "");
+    if (!range) { res.writeHead(400); res.end(); return; }
+    const from = Number(range[1]), end = Math.min(data.length, Number(range[2]) + 1);
+    offsets.push(from);
+    if (offsets.length === 1) { res.writeHead(502); res.end("busy"); return; }
+    res.writeHead(206, {
+      "Content-Type": "application/octet-stream", "Content-Length": end - from,
+      "Content-Range": "bytes " + from + "-" + (end - 1) + "/" + data.length, ETag: 'W/"original"',
+    });
+    if (offsets.length === 3) {
+      interrupt = () => res.destroy();
+      res.write(data.subarray(from, from + 128 * 1024));
+      return;
+    }
+    res.end(data.subarray(from, end));
+  });
+  const transfer = createFileTransfer(base + "/api/thread/file?threadId=one&path=test.pdf&mode=raw&download=1", {
+    wait: async () => {},
+    request: (url, opts) => fetch(url, { ...opts, headers: { ...headers, ...opts.headers } }),
+  });
+  const blob = await transfer.receive(AbortSignal.timeout(20000), ({ received, retry }) => {
+    if (retry) { retries.push(retry); lostAt = received; }
+    if (!health && received >= 128 * 1024) {
+      health = fetch(base + "/health", { headers, signal: AbortSignal.timeout(5000) })
+        .then(r => r.text()).then(result => { interrupt(); return result; }, () => { interrupt(); return "failed"; });
+    }
+  });
+  assert.equal(await health, "ok");
+  assert.deepEqual(retries, [1, 2]);
+  assert.ok(lostAt >= 128 * 1024);
+  assert.deepEqual(offsets.slice(0, 4), [0, 0, 65536 - 8192, lostAt - 8192]);
+  assert.ok(offsets.length > 4 && offsets.length <= 10);
+  assert.deepEqual(Buffer.from(await blob.arrayBuffer()), data);
+  assert.equal(bridge.statusSnapshot().lastDisconnect, null);
 });

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 
 const DEFER_DONE_STATUSES = new Set(["completed", "done", "success"]);
-const NON_DEFERRABLE_TOOL_RE = /^(?:update_steps|todowrite|todo_write|update_plan|task_plan|plan|ask_question|request_user_input|ask_user_question|view_image|image_view|generate_image|image_generation|imagegen|image-generator)$/i;
+const NON_DEFERRABLE_TOOL_RE = /^(?:(?:functions\.)?update_(?:steps|plan)|todowrite|todo_write|task_plan|plan|ask_question|request_user_input|ask_user_question|view_image|image_view|generate_image|image_generation|imagegen|image-generator)$/i;
 const READ_TOOL_RE = /^(?:read|read_file|view_file|view_file_outline|view_code_item|open_file)$/i;
 const EDIT_TOOL_RE = /^(?:edit|edit_file|write_to_file|write_file|replace_file_content|multi_replace_file_content|apply_patch|apply_edits)$/i;
 const SEARCH_TOOL_RE = /batch_search$|^(?:grep_search|find_by_name|search_web|search|web_search|search_files|list_dir)$|quick_outline$|read_slices$/i;

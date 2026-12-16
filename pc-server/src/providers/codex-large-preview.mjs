@@ -1,4 +1,5 @@
 import { createReadStream } from "node:fs";
+import { codexPlanSteps } from "./codex-thread-activity.mjs";
 import { open, stat } from "node:fs/promises";
 import * as zlib from "node:zlib";
 import {
@@ -27,6 +28,9 @@ const BUF_TYPE_RESPONSE_ITEM = Buffer.from('"type":"response_item"');
 const BUF_PAYLOAD_MESSAGE = Buffer.from('"payload":{"type":"message"');
 const BUF_PAYLOAD_FUNCTION_CALL = Buffer.from('"payload":{"type":"function_call"');
 const BUF_PAYLOAD_FUNCTION_CALL_OUTPUT = Buffer.from('"payload":{"type":"function_call_output"');
+const BUF_CUSTOM_TOOL_CALL = Buffer.from('"payload":{"type":"custom_tool_call"');
+const BUF_PLAN_NAME = Buffer.from('update_plan"');
+const BUF_STEPS_NAME = Buffer.from('update_steps"');
 const BUF_CLOCK_SLEEP_NAME = Buffer.from('"name":"sleep"');
 const BUF_CLOCK_SLEEP_FULL_NAME = Buffer.from('"name":"clock.sleep"');
 const BUF_TYPE_TURN_CONTEXT = Buffer.from('"type":"turn_context"');
@@ -35,6 +39,7 @@ const largePreviewCache = new Map();
 const compressedPreviewCache = new Map();
 const PREVIEW_EVENT_TYPES = new Set([
   "task_started",
+  "plan_update",
   "task_complete",
   "turn_aborted",
   "user_message",
@@ -136,6 +141,8 @@ function previewRecordType(record) {
       if (payload.role === "user") return "response_user_message";
       if (payload.role === "assistant") return "response_agent_message";
     }
+    if ((payload.type === "function_call" || payload.type === "custom_tool_call")
+        && /^(?:functions\.)?update_(?:steps|plan)$/.test(payload.name)) return "plan_update";
     if (payload.type === "function_call" && isClockSleepCallPayload(payload)) {
       return "response_clock_sleep";
     }
@@ -510,6 +517,13 @@ function createPreviewTurnBuilder({ automationNames = null } = {}) {
         return;
       }
       if (!current) return;
+      if (type === "plan_update") {
+        const id = payload.turn_id || payload.internal_chat_message_metadata_passthrough?.turn_id;
+        const target = id ? turnById.get(id) : current;
+        const steps = codexPlanSteps(payload);
+        if (target && steps) target.plan = steps;
+        return;
+      }
       if (isMessageRecordType(type)) {
         const item = previewItem(current, record, sequence, { automationNames });
         const userPlainText = item.type === "userMessage" ? extractUserItemPlainText(item) : "";
@@ -633,6 +647,11 @@ function previewTurns(records, limit, { automationNames = null } = {}) {
   return builder.finish(limit);
 }
 
+function mightContainPlan(buffer) {
+  return (buffer.includes(BUF_PAYLOAD_FUNCTION_CALL) || buffer.includes(BUF_CUSTOM_TOOL_CALL))
+    && (buffer.includes(BUF_PLAN_NAME) || buffer.includes(BUF_STEPS_NAME));
+}
+
 function matchesPreviewLinePrefix(prefixBuf) {
   if (prefixBuf.includes(BUF_TYPE_EVENT_MSG) || prefixBuf.includes(BUF_TYPE_TURN_CONTEXT)) {
     return true;
@@ -643,6 +662,7 @@ function matchesPreviewLinePrefix(prefixBuf) {
   return Boolean(
     prefixBuf.includes(BUF_PAYLOAD_MESSAGE)
     || prefixBuf.includes(BUF_PAYLOAD_FUNCTION_CALL)
+    || prefixBuf.includes(BUF_CUSTOM_TOOL_CALL)
     || prefixBuf.includes(BUF_PAYLOAD_FUNCTION_CALL_OUTPUT),
   );
 }
@@ -657,7 +677,7 @@ function matchesOversizedPreviewLinePrefix(prefixBuf, lineLength) {
   if (!prefixBuf.includes(BUF_TYPE_RESPONSE_ITEM)) {
     return false;
   }
-  if (prefixBuf.includes(BUF_PAYLOAD_MESSAGE)) {
+  if (prefixBuf.includes(BUF_PAYLOAD_MESSAGE) || mightContainPlan(prefixBuf)) {
     return true;
   }
   if (
@@ -682,7 +702,8 @@ function matchesPreviewLineBuffer(lineBuf) {
     && mayBeResponseItem
     && lineBuf.includes(BUF_PAYLOAD_FUNCTION_CALL_OUTPUT);
   const mayBeTurnCtx = lineBuf.includes(BUF_TYPE_TURN_CONTEXT);
-  return Boolean(mayBeEvent || mayBeMessage || mayBeClockSleepCall || mayBeShortFunctionCallOutput || mayBeTurnCtx);
+  return Boolean(mayBeEvent || mayBeMessage || mayBeClockSleepCall || mayBeShortFunctionCallOutput || mayBeTurnCtx
+    || (mayBeResponseItem && mightContainPlan(lineBuf)));
 }
 
 function automationCacheSig(automationNames) {

@@ -24,6 +24,7 @@ const paths={
  find:'<circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/>',plus:'<path d="M12 4.5v15m-7.5-7.5h15"/>',close:'<path d="m5.5 5.5 13 13m-13 0 13-13"/>',
  mic:'<rect x="8.5" y="2" width="7" height="13" rx="3.5"/><path d="M5 11a7 7 0 0 0 14 0m-7 7v4"/>',
  wait:'<path d="M18 17.5c2.2-.7 3.4-2.4 3.4-4.9v-4c0-3-2-5.2-5.3-5.2H8c-3.4 0-5.5 2-5.5 5.2v4c0 2.9 1.5 4.7 4.5 5.1l-.4 3.6 5-3.5h4.8z"/><path d="M8 10.8h.2m3.7 0h.2m3.7 0h.2" stroke-width="2.6"/>',
+ running:'<path fill="currentColor" stroke="none" d="M18.72 5.42c.7.86-.31 1.87-1.14 1.19C12.6 2.51 5.29 5.44 5.29 12c0 6.34 7.07 9.56 12.1 5.6.98-.77 2.06.39 1.27 1.32a9.8 9.8 0 0 1-17.1-6.9 9.8 9.8 0 0 1 17.16-6.6Z"/><g class="cantor-orbit" stroke="none" fill="currentColor"><circle cx="15.25" cy="12" r="2.95"/></g>',
  run:'<path d="M3 11v3m4.5-7v11M12 4v16m4.5-12v8m4.5-6v4" stroke-width="2.15"/>',
  done:'<circle cx="12" cy="12" r="9.1"/><path d="m8 12.2 2.8 2.8 5.4-5.9"/>',check:'<path d="m4.3 12.4 5.2 5.2L20 6.7"/>',
  pin:'<path d="m14 3 7 7-2.5.7-4.1 4.8.3 3.6L5 9.3l3.7.3 4.7-4.1L14 3ZM4 20l5.5-5.5"/>',
@@ -88,6 +89,91 @@ export function matchesThread(thread, query) {
   const fields = [thread.name, thread.title, thread.provider, thread.cwd, thread.preview, thread.followUpNote];
   const haystack = fields.filter(Boolean).join(" ").toLowerCase();
   return words.every(word => haystack.includes(word));
+}
+
+// This layer only paints. Native clicks, focus, gestures and request dispatch
+// keep their usual timing. Hold on the inner glyph so the hit box stays put.
+export function bindPressFeedback(doc, view) {
+  const reduced = view.matchMedia("(prefers-reduced-motion: reduce)");
+  const controls = 'button, summary, [role="button"], .q-opt, .download-notice a[download]';
+  const iconButtons = ".action-btn,.icon-btn,.thread-more,.message-copy,.media-dl-btn,.effort-fast,.effort-reset,.device-link,.lightbox-btn,.task-plan-dismiss,[data-dismiss]";
+  const rows = ".thread-row,.picker-opt,.file-card-main,.chat-title-wrap,.group-label button,.action-list button,.notice-entry,.q-opt,summary,.task-plan-bar,.media-img-btn,.wx-inbox-item,.file-viewer-dir-item,.primary-full-btn,.secondary-full-btn,.attention-bar,.supplement,.wx-review-row";
+  const disabled = ':disabled, [aria-disabled="true"], [inert], [hidden], #submitNewTaskBtn.is-empty';
+  const listen = { capture: true, passive: true };
+  let active, recoil;
+
+  function cancel() {
+    if (!active) return;
+    clearTimeout(active.timer);
+    active.down?.cancel();
+    delete active.button.dataset.pressing;
+    active = null;
+  }
+  function clear() {
+    cancel();
+    recoil?.cancel();
+    recoil = null;
+  }
+  function begin(event, id) {
+    clear();
+    const button = event.target.closest?.(controls);
+    if (!button || button.closest(disabled) || event.target.matches?.(":disabled")) return;
+    const row = button.matches(rows);
+    const compact = button.matches(iconButtons);
+    const glyph = compact && button.querySelector(":scope > svg, :scope > [data-icon]");
+    const press = active = { button, id, x: event.clientX, y: event.clientY, row, glyph };
+    const show = () => {
+      if (active !== press || !button.isConnected || button.closest(disabled)) return;
+      button.dataset.pressing = compact ? "icon" : row ? "row" : "key";
+      if (glyph && !reduced.matches) {
+        press.down = glyph.animate?.([{ scale: "1" }, { scale: ".83" }],
+          { duration: 82, easing: "cubic-bezier(.2,.8,.35,1)", fill: "forwards" });
+      }
+    };
+    // Avoid flashing rows as a finger starts to scroll.
+    if (row && event.pointerType === "touch") press.timer = setTimeout(show, 55);
+    else show();
+  }
+  function release(id) {
+    if (!active || active.id !== id) return;
+    const { button, row, glyph } = active;
+    cancel();
+    if (reduced.matches || !button.isConnected || button.closest(disabled)) return;
+    const target = glyph || button;
+    const [depth, rebound] = glyph ? [".83", "1.07"] : row ? [".989", "1"] : [".957", "1.012"];
+    recoil = target.animate?.([
+      { scale: depth, easing: "cubic-bezier(.18,.72,.26,1)" },
+      { scale: rebound, offset: row ? .93 : .58, easing: "ease-in-out" },
+      { scale: "1" },
+    ], { duration: glyph ? 225 : row ? 140 : 190 });
+    if (recoil) recoil.onfinish = event => {
+      if (event.target === recoil) recoil = null;
+    };
+  }
+
+  doc.addEventListener("pointerdown", event => {
+    if (!event.isPrimary || event.button !== 0) return clear();
+    begin(event, event.pointerId);
+  }, listen);
+  doc.addEventListener("pointermove", event => {
+    if (active && active.id === event.pointerId &&
+        Math.hypot(event.clientX - active.x, event.clientY - active.y) > 10) cancel();
+  }, listen);
+  doc.addEventListener("pointerup", event => release(event.pointerId), listen);
+  doc.addEventListener("pointercancel", cancel, listen);
+  doc.addEventListener("contextmenu", clear, listen);
+  doc.addEventListener("scroll", event => {
+    if (active && event.target.contains?.(active.button)) cancel();
+  }, listen);
+  doc.addEventListener("keydown", event => {
+    if (!event.repeat && !event.isComposing && (event.key === " " || event.key === "Enter") &&
+        !event.target.closest?.("input, textarea, [contenteditable]")) begin(event, event.key);
+  }, listen);
+  doc.addEventListener("keyup", event => release(event.key), listen);
+  doc.addEventListener("visibilitychange", clear);
+  view.addEventListener("blur", clear);
+  view.addEventListener("pagehide", clear);
+  reduced.addEventListener?.("change", clear);
 }
 
 export function renderIcons(root) {

@@ -29,3 +29,4 @@ cloudflared/
 .agent-metrics.json
 .agent-metrics.*.json
 docs/tech-article-assets/
+/public/mobile-local-notices.json*

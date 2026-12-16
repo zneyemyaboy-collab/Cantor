@@ -3411,6 +3411,7 @@ export async function createAgentControlServer({
         const body = await readJsonBody(request);
         context.threadId = body.threadId || "";
         const result = await hub.updateThreadPrefs(body.threadId, {
+          ...(Object.hasOwn(body, "choiceStamp") ? { choiceStamp: body.choiceStamp } : {}),
           model: body.model || "",
           ...(Object.hasOwn(body, "effort") ? { effort: typeof body.effort === "string" ? body.effort : "" } : {}),
           ...(Object.hasOwn(body, "serviceTier") ? { serviceTier: body.serviceTier } : {}),

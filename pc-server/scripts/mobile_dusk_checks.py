@@ -323,12 +323,14 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     loc("#filePreviewModal").wait_for(state="hidden")
     ev("window.HarmonyBridge={downloadFile:(url,name)=>{fixture.saved={url,name}}}")
     click(".file-card .media-dl-btn")
+    loc("#downloadNotice a").wait_for()
     assert ev("""() => {
-        const {url,name}=fixture.saved;
-        const link=new URL(url);
-        return name.endsWith(".md") && link.pathname===fixture.base+"/api/thread/file" &&
+        const {download:name,href}=document.querySelector("#downloadNotice a");
+        const link=new URL(fixture.lastDownload);
+        return !fixture.saved && href.startsWith("blob:") && name.endsWith(".md") && link.pathname===fixture.base+"/api/thread/file" &&
           link.searchParams.get("threadId")==="antigravity:900" && link.searchParams.get("download")==="1";
     }""")
+    click("#downloadNotice [data-dismiss]")
     ev("delete window.HarmonyBridge")
     click("#backBtn")
     click('[data-open-thread="codex:b:sample"]')

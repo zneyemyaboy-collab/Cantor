@@ -425,6 +425,38 @@ test("relay mobile send flow delivers Antigravity turns, returns explicit errors
   }
   assert.equal(pendingCount, 1);
 
+  // A phone may retry only an explicit reversible choice. A stale selection
+  // must not restore the previous effort or answer the pending approval.
+  const choice = (sequence, effort, extra = {}) => fetch(apiUrl("api/thread/prefs", basePrefix), {
+    method: "POST",
+    headers: { Cookie: cookieHeader, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      threadId: permThreadId, model: "gemini-4-carbon-high", effort,
+      choiceStamp: { client: "b".repeat(32), sequence }, ...extra,
+    }),
+  });
+  const first = await choice(1, "low");
+  assert.equal(first.status, 200);
+  assert.equal((await first.json()).prefs.reasoningEffort, "low");
+  const [second, duplicate] = await Promise.all([choice(2, "high"), choice(2, "high")]);
+  assert.equal(second.status, 200);
+  assert.equal(duplicate.status, 200);
+  const accepted = await second.json();
+  assert.equal(accepted.prefs.reasoningEffort, "high");
+  assert.equal(accepted.autoApprovedCount, 0);
+  assert.deepEqual(await duplicate.json(), accepted);
+  for (const invalid of [choice(2, "low"), choice(1, "low")]) {
+    const reply = await invalid;
+    assert.equal(reply.status, 409);
+    assert.equal((await reply.json()).error.code, "stale_choice");
+  }
+  for (const bad of [{ permissionMode: "turbo" }, { serviceTier: "priority" },
+    { choiceStamp: { client: ["b".repeat(32)], sequence: 3 } }, { choiceStamp: null }]) {
+    const reply = await choice(3, "high", bad);
+    assert.equal(reply.status, 400);
+    await reply.text();
+  }
+
   const prefsRes = await fetch(apiUrl("api/thread/prefs", basePrefix), {
     method: "POST",
     headers: {
