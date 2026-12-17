@@ -4,7 +4,7 @@ set -euo pipefail
 APP_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$APP_DIR/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
-OUT_APK="$DIST_DIR/Cantor-android-v1.0.2.apk"
+OUT_APK="$DIST_DIR/Cantor-android-v1.2.0.apk"
 
 BUILD_ONLY=0
 INSTALL_ONLY=0

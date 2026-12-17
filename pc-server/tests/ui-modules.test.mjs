@@ -6199,11 +6199,11 @@ test("release-notes UI renders multi-dimensional version tabs, category filters,
   assert.match(indexHtml, /data-update-tab="cli"/);
 
   const releaseNotesMd = await readFile(fileURLToPath(new URL("../RELEASE_NOTES.md", import.meta.url)), "utf8");
-  assert.match(releaseNotesMd, /^# Agent Control 更新说明/m);
+  assert.match(releaseNotesMd, /^# Cantor 更新说明/m);
   assert.equal(/\p{Extended_Pictographic}/u.test(releaseNotesMd), false);
 
   const releaseNotesEnMd = await readFile(fileURLToPath(new URL("../RELEASE_NOTES.en.md", import.meta.url)), "utf8");
-  assert.match(releaseNotesEnMd, /^# Agent Control Release Notes/m);
+  assert.match(releaseNotesEnMd, /^# Cantor Release Notes/m);
   assert.equal(/\p{Extended_Pictographic}/u.test(releaseNotesEnMd), false);
 
   const bilingualSnap = {

@@ -1,7 +1,7 @@
 {
   "name": "agent-control",
   "version": "0.2.10",
-  "description": "Self-hosted remote control console for local Codex, Claude Code, and Antigravity sessions.",
+  "description": "Cantor · Local-first mobile control for Codex, Antigravity and DeepSeek Harness.",
   "private": true,
   "license": "MIT",
   "type": "module",

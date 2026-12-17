@@ -81,6 +81,39 @@ test("CodexAppServerClient handles huge multi-chunk lines in O(N) and skips JSON
   assert.equal(kept.size, hugeBlob.length);
 });
 
+test("desktop MCP config refresh is per profile, coalesces and never replays a turn", async t => {
+  const dir = await mkdtemp(resolve(os.tmpdir(), "cantor-desktop-MCP-"));
+  const file = resolve(dir, "config.toml");
+  const calls = [];
+  let fail = false;
+  const proc = createMockSpawnForRpc((msg, stdout) => {
+    if (msg.method === "initialized") return;
+    calls.push(msg.method);
+    assert.deepEqual(msg.params, {});
+    const response = fail ? { error: { code:-32601, message:"not supported" } } : { result: {} };
+    stdout.write(JSON.stringify({id:msg.id,...response})+"\n");
+  })();
+  proc.pid = 0;
+  const client = new CodexAppServerClient({
+    codexHome:dir, platform:"win32", executable:"mock-codex.exe", spawnImpl:()=>proc
+  });
+  t.after(async()=>{proc.kill();await rm(dir,{recursive:true,force:true});});
+  assert.equal(await client.refreshDesktopToolsIfChanged(),false);
+  await client.ensureReady();
+  assert.equal(await client.refreshDesktopToolsIfChanged(),false);
+  await writeFile(file,"# example configuration\n");
+  assert.deepEqual(await Promise.all([client.refreshDesktopToolsIfChanged(),client.refreshDesktopToolsIfChanged()]),[true,true]);
+  assert.equal(await client.refreshDesktopToolsIfChanged(),false);
+  assert.deepEqual(calls,["config/mcpServer/reload"]);
+  fail=true;
+  await appendFile(file,"# sample change\n");
+  assert.equal(await client.refreshDesktopToolsIfChanged(),false);
+  fail=false;
+  assert.equal(await client.refreshDesktopToolsIfChanged(),true);
+  assert.equal(await client.refreshDesktopToolsIfChanged(),false);
+  assert.deepEqual(calls,Array(3).fill("config/mcpServer/reload"));
+});
+
 test("settleStaleCodexTurns settles leftover inProgress turns and items without mutating input", () => {
   const original = [{
     id: "turn-zombie",

@@ -1,3 +1,4 @@
+import { bindNoticeEvents, createAttentionPage, createAlertPoller, attentionTransport, parseDotNotice } from "./mobile-attention.js?v=8efa112793eb";
 import { icon, effortChoices, effortTone, speedChoices, preferenceChange, matchesThread, renderIcons, mountEffort, bindSheetNavigation, bindPressFeedback } from "./mobile-dusk.js?v=9ea63fc4612f";
 import { createSessionState } from "./session-state.js?v=58eef9410fb1";
 import { bindThreadMenu, groupConversations, copyMobileText, createThreadTitles } from "./mobile-conversation.js?v=1d0a5e4e156f";
@@ -9,7 +10,7 @@ import { createModelSync, retainModelCatalogs } from "./mobile-preferences.js?v=
 import { fitsShare, unpackShare } from "./mobile-share.js?v=5603d8c6c910";
 import { uploadAttachments } from "./mobile-upload.js?v=fec0dfa37f92";
 import { createMobileTransport, mobileBase, createId } from "./mobile-transport.js?v=262d834b4c30";
-import { bindMobileRealtime, isWeChatCaptureNetworkError, recoverWeChatCaptureResult } from "./mobile-realtime.js?v=20261215f8";
+import { bindMobileRealtime, isWeChatCaptureNetworkError, recoverWeChatCaptureResult } from "./mobile-realtime.js?v=ace80844db80";
 
 const ALLOWED_PROVIDERS = new Set(["codex", "antigravity", "deepseek"]);
 
@@ -9119,7 +9120,7 @@ function registerNotificationServiceWorker() {
   navigator.serviceWorker.addEventListener("message", (event) => {
     const data = event?.data;
     if (data?.type === "looma_open_thread" && data.threadId) {
-      void openThread(String(data.threadId));
+      window.LoomaOpenThread?.(String(data.threadId));
     }
   });
 }
@@ -9330,7 +9331,11 @@ function hideInAppNoticeBanner() {
   state.activeBannerNotice = null;
 }
 
-function dispatchSystemNotification(notice) {
+function traceNotice(stage) {
+  try { window.HarmonyBridge?.recordNoticeStage?.(stage); } catch {}
+}
+
+function dispatchSystemNotification(notice, via = "local") {
   const payload = {
     id: notice.id || `ntf_${Date.now()}`,
     kind: notice.kind || "task_completed",
@@ -9338,6 +9343,7 @@ function dispatchSystemNotification(notice) {
     title: notice.title || "Cantor 通知",
     body: notice.body || "",
     threadId: notice.threadId || "",
+    via,
     sound: Boolean(state.notifyPrefs.sound),
     vibrate: Boolean(state.notifyPrefs.vibrate),
   };
@@ -9345,9 +9351,9 @@ function dispatchSystemNotification(notice) {
   // 1. 优先走鸿蒙 / 安卓原生系统通知桥接
   if (hasNativeNotificationBridge()) {
     try {
-      window.HarmonyBridge.showNotification(JSON.stringify(payload));
-      return true;
-    } catch {}
+      // Older shells return void. Only an explicit rejection is a failure.
+      return window.HarmonyBridge.showNotification(JSON.stringify(payload)) !== false;
+    } catch { return false; }
   }
 
   // 2. 浏览器 / PWA 系统通知
@@ -9369,7 +9375,7 @@ function dispatchSystemNotification(notice) {
       const n = new Notification(payload.title, opts);
       n.onclick = () => {
         try { window.focus(); } catch {}
-        if (payload.threadId) void openThread(payload.threadId);
+        if (payload.threadId) window.LoomaOpenThread?.(payload.threadId);
         n.close();
       };
       return true;
@@ -9378,7 +9384,7 @@ function dispatchSystemNotification(notice) {
   return false;
 }
 
-function deliverMobileNotice(rawNotice, { force = false } = {}) {
+function deliverMobileNotice(rawNotice, { force = false, via = "local" } = {}) {
   if (!rawNotice || typeof rawNotice !== "object") return false;
   const kind = String(rawNotice.kind || "task_completed");
   if (!force && isLegacyQuotaNotice(rawNotice)) {
@@ -9408,7 +9414,10 @@ function deliverMobileNotice(rawNotice, { force = false } = {}) {
     createdAtMs: nowMs,
   };
 
-  state.lastNoticePollMs = Math.max(state.lastNoticePollMs, nowMs);
+  // A Dot event must never skip older Codex messages on the history cursor.
+  if (kind !== "attention" && kind !== "local_alert") {
+    state.lastNoticePollMs = Math.max(state.lastNoticePollMs, nowMs);
+  }
   if (kind === "task_completed" && notice.threadId) {
     state.lastCompletedNoticeAtByThread.set(notice.threadId, nowMs);
     untrackRunningThread(notice.threadId);
@@ -9435,7 +9444,11 @@ function deliverMobileNotice(rawNotice, { force = false } = {}) {
 
   const shouldSendSystem = force || !isVisible || !state.notifyPrefs.onlyWhenBackground || !isViewingSameThread;
   if (shouldSendSystem) {
-    dispatchSystemNotification(notice);
+    const accepted = dispatchSystemNotification(notice, via);
+    if (!accepted && !isVisible) {
+      state.seenNoticeKeys.delete(dedupeKey);
+      return false;
+    }
   }
   if (isVisible) {
     showInAppNoticeBanner(notice);
@@ -9591,6 +9604,7 @@ function checkClientQuotaLowAlerts(quotas) {
 
 function renderNotifyTrigger() {
   const enabled = Boolean(state.notifyPrefs.enabled);
+  try { window.HarmonyBridge?.syncNoticesEnabled?.(enabled); } catch {}
   const hasUnread = state.unreadNoticeCount > 0;
   for (const [btnId, dotId] of [["notifyBtn", "notifyBadgeDot"], ["chatNotifyBtn", "chatNotifyBadgeDot"]]) {
     const btn = $(btnId);
@@ -9642,16 +9656,21 @@ function setIssueEnabled(key, enabled) {
   if (!$("connSheetBackdrop").hidden) renderConnection();
 }
 
+let attentionPage;
+const attentionApi = attentionTransport(apiGet,apiPost);
 function showNotifyPage(page) {
   const initial = $("notifySheetBackdrop").hidden;
   noticePage = page;
   $("noticeInbox").hidden = page !== "inbox";
+  $("attentionPage").hidden = page !== "attention";
+  if (page === "attention") attentionPage.open();
+  else attentionPage?.close();
   $("noticeSettings").hidden = page !== "settings";
   $("notifyWebhookDetails").hidden = page !== "webhook";
   $("noticeManage").hidden = page !== "inbox";
   $("noticeDone").hidden = page === "inbox";
   $("noticeDone").textContent = page === "webhook" ? "关闭" : "完成";
-  $("noticePageTitle").textContent = { inbox: "通知中心", settings: "通知设置", webhook: "电脑端推送" }[page];
+  $("noticePageTitle").textContent = { inbox: "通知中心", settings: "通知设置", webhook: "电脑端推送", attention: "置顶关注" }[page];
   $("notifySheetBackdrop").hidden = false;
   renderNotifySheet();
   if (initial) void syncNotifyConfigFromServer();
@@ -9666,6 +9685,12 @@ function readNotice(key) {
 }
 
 function bindNoticePages() {
+  attentionPage = createAttentionPage({
+    root:$("attentionPage"), ...attentionApi, escape:escapeHtml, toast:showToast, copy:copyMobileText,
+    active:()=>noticePage==="attention" && !$("notifySheetBackdrop").hidden,
+    enabled:()=>state.notifyPrefs.enabled,
+  });
+  $("openAttention").onclick = () => showNotifyPage("attention");
   $("noticeManage").onclick = $("noticePreferences").onclick = () => showNotifyPage("settings");
   $("openWebhook").onclick = () => showNotifyPage("webhook");
   $("noticeDone").onclick = closeNotifySheet;
@@ -9697,7 +9722,7 @@ function renderNotifyRecentList() {
     const key = noticeKey(n);
     const unixSec = Math.floor(Number(n.createdAtMs || Date.now()) / 1000);
     const type = noticeType(n);
-    const info = n.kind === "approval_required" ? "待回复" : n.kind === "task_completed" ? "已完成" :
+    const info = n.kind === "attention" ? "置顶关注" : n.kind === "approval_required" ? "待回复" : n.kind === "task_completed" ? "已完成" :
       type === "quota" ? "额度提醒" : type === "connection" ? "设备连接" : "模型异常";
     const tag = ALLOWED_PROVIDERS.has(n.provider) ? providerName(n.provider) : "";
     const unread = unreadNotices.has(key);
@@ -9843,6 +9868,7 @@ function backNotifyPage() {
 }
 
 function closeNotifySheet() {
+  attentionPage?.close();
   $("notifySheetBackdrop").hidden = true;
   $("notifyWebhookSecretInput").value = "";
   delete $("notifyWebhookUrlInput").dataset.editing;
@@ -9856,6 +9882,9 @@ function initNotifications() {
   window.LoomaOpenThread = (threadId) => {
     const tid = String(threadId || "").trim();
     if (!tid) return;
+    const dotId=parseDotNotice(tid);
+    if (dotId!==null) return openDotNotice(dotId);
+    if (tid.startsWith("cantor-dot:")) return false;
     closeNotifySheet();
     void openThread(tid);
   };
@@ -10710,6 +10739,7 @@ async function applyWeChatImport({ autoSend = true } = {}) {
 // A native line switch replaces this page. Expose only a synchronous yes/no,
 // including drafts on other threads and detached answer cards retained by the UI.
 window.LoomaCanSwitchLine = (manual = false) => {
+  if (dotPage?.protected()) return false;
   if (manual !== true && state.sseConnected) return false;
   if (mobileApi.hasOutstanding?.() !== false || draftOperations || dictation || wxCaptureRequestId ||
       chatSends.size || approvalsInFlight.size || queueActions.size || preferenceSaves.size ||
@@ -10960,11 +10990,13 @@ function refreshAfterServerRestart() {
 }
 
 /* SSE 实时流监听 */
-function bindSseEvents(listen) {
+function bindSseEvents(listen, pollAttention) {
   listen("ready", (ev) => {
     recoverPendingCommands();
     try {
       const data = JSON.parse(ev.data || "{}");
+      if (pollAttention) traceNotice(data.mobileNoticeVersion === 2 ? "ready2" :
+        data.attentionStream ? "ready1" : "ready0");
       if (Array.isArray(data.pendingRequests)) {
         if (!state.loadingThreadId) invalidateSnapshot(state.activeThreadId);
         state.pendingRequests = data.pendingRequests;
@@ -10986,17 +11018,19 @@ function bindSseEvents(listen) {
         state.notifyLastWebhookStatus = data.notifications.lastWebhookStatus || null;
       }
     } catch {}
+    // Recover anything missed while disconnected, even on a silent SSE reconnect.
+    if (pollAttention) void pollAttention();
     if (state.activeThreadId && !state.loadingThreadId) {
       scheduleActiveThreadReload(150, { force: true });
     }
   });
 
-  listen("mobile_notice", (ev) => {
-    try {
-      const { notice } = JSON.parse(ev.data || "{}");
-      if (notice) deliverMobileNotice(notice, { force: notice.kind === "test" });
-    } catch {}
-  });
+  bindNoticeEvents(listen, (notice, via) => {
+    traceNotice(notice.kind === "attention" ? (via === "legacy" ? "rxLegacy" : "rxDot") :
+      notice.kind === "test" ? "rxTest" : notice.kind === "approval_required" ? "rxApproval" : "rxOther");
+    if (notice.kind === "attention") return pollAttention?.receive(notice, via);
+    return deliverMobileNotice(notice, { force: notice.kind === "test", via });
+  }, Boolean(pollAttention));
 
   listen("notification_config_updated", (ev) => {
     try {
@@ -11457,10 +11491,40 @@ function bindSseEvents(listen) {
 }
 
 /* 事件绑定 */
-let sheetNavigation;
+let sheetNavigation, dotPage;
+let openMobileDot, dotOpening;
+function openDotNotice(id) {
+  if (!openMobileDot) return false;
+  if (id) readNotice("attention:"+id);
+  closeNotifySheet();
+  hideInAppNoticeBanner();
+  void openMobileDot(id);
+  return true;
+}
 function bindEvents() {
   bindPressFeedback(document, window);
+  // Load the optional single-tab channel separately. A missing host or module
+  // must never block the existing provider list, alerts or paired sessions.
+  const dotRoot = $("dotPage");
+  const dotLaunch = $("dotLaunch");
+  if (dotRoot && dotLaunch) {
+    openMobileDot = async (noticeId="") => {
+      dotLaunch.disabled = true;
+      try {
+        if (!dotPage) {
+          dotOpening ??= import("./mobile-dot.js?v=18b5101dea76")
+            .then(({createDotPage})=>createDotPage({ root: dotRoot, launch: dotLaunch, get: apiGet, base: connectionBase }));
+          dotPage = await dotOpening;
+        }
+        if (!dotPage) throw new Error("Unsupported view");
+        dotPage.open(noticeId);
+      } catch { dotOpening=null; showToast("Dot 页面暂时无法打开，请检查连接或刷新 Cantor"); }
+      finally { dotLaunch.disabled = false; }
+    };
+    dotLaunch.onclick = () => void openMobileDot();
+  }
   sheetNavigation = bindSheetNavigation([
+    ...(dotRoot ? [[dotRoot, () => dotPage?.back()]] : []),
     [$("mediaLightbox"), closeLightbox],
     [$("pickerSheetBackdrop"), closePickerSheet],
     [$("wxReview"), closeWxReview],
@@ -12415,6 +12479,20 @@ function bindEvents() {
       btn.textContent = "测试远程推送";
     }
   });
+  const dotTest=$("notifyDotTestBtn");
+  if (dotTest && hasNativeNotificationBridge()) {
+    dotTest.hidden=false;
+    dotTest.addEventListener("click",()=>{
+      if (getDeviceNotificationPermission()!=="granted") {
+        showToast("请先开启 Cantor 的系统通知权限");
+        return;
+      }
+      // A local test only. No server event, webhook, model call or read receipt.
+      const ok=dispatchSystemNotification({kind:"test",severity:"urgent",threadId:"cantor-dot",
+        title:"Cantor · Dot 跳转测试",body:"点此通知打开 Dot 对话。测试不会发送聊天消息。"});
+      showToast(ok?"请点手机通知栏里的 Dot 跳转测试":"系统通知暂不可用");
+    });
+  }
   $("notifyTestBtn")?.addEventListener("click", async () => {
     if (getDeviceNotificationPermission() === "prompt") {
       await requestDeviceNotificationPermission();
@@ -12460,6 +12538,7 @@ function bindEvents() {
     const key = btn.dataset.noticeKey;
     const type = noticeType({ dedupeKey: key });
     readNotice(key);
+    if (btn.dataset.kind === "attention") return openDotNotice(parseDotNotice(tid) || "");
     if (tid || type !== "model") closeNotifySheet();
     if (tid && state.activeThreadId !== tid) void openThread(tid);
     else if (type === "quota") openQuotaSheet();
@@ -12470,6 +12549,7 @@ function bindEvents() {
     const notice = state.activeBannerNotice;
     if (noticeKey(notice)) readNotice(noticeKey(notice));
     hideInAppNoticeBanner();
+    if (notice?.kind === "attention") return openDotNotice(parseDotNotice(tid) || "");
     if (!tid && noticeType(notice) === "quota") openQuotaSheet();
     if (!tid && noticeType(notice) === "connection") openConnSheet();
     if (tid) void openThread(tid);
@@ -12625,7 +12705,7 @@ function bindEvents() {
             if (list.length) {
               mergeRecentNotices(list);
               for (const n of list.slice().reverse()) {
-                deliverMobileNotice(n);
+                deliverMobileNotice(n, { via: "catchup" });
               }
             }
           })
@@ -12667,6 +12747,11 @@ function bindEvents() {
 // Read paired-host reminders only in the native shell. Never notify desktop browsers.
 function startLocalMobileNotices() {
   if (!hasNativeNotificationBridge()) return;
+  const pollAttention = createAlertPoller({
+    get:attentionApi.get, ready:()=>state.notifyPrefs.enabled && hasNativeNotificationBridge(),
+    deliver:(notice,via)=>deliverMobileNotice(notice,{force:true,via}),
+    storage:{getItem:key=>localStorage.getItem(key),setItem:(key,value)=>localStorage.setItem(key,value)},
+  });
   const storageKey = "cantor-mobile-local-seen-v1";
   let seen = new Set();
   try {
@@ -12676,6 +12761,7 @@ function startLocalMobileNotices() {
   let pending = false;
   async function poll() {
     if (pending || !state.notifyPrefs.enabled || !hasNativeNotificationBridge()) return;
+    void pollAttention();
     pending = true;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8000);
@@ -12710,11 +12796,13 @@ function startLocalMobileNotices() {
     }
   }
   setTimeout(poll, 3000);
-  setInterval(poll, 45000);
+  // One timer for both feeds. Foreground and reconnect checks catch up after suspension.
+  setInterval(poll, 10000);
   window.addEventListener("online", poll);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") void poll();
   });
+  return pollAttention;
 }
 
 async function boot() {
@@ -12724,13 +12812,15 @@ async function boot() {
     void consumeNativeSharedPayload();
   };
   initNotifications();
-  startLocalMobileNotices();
+  const pollAttention = startLocalMobileNotices();
   const hadCache = hydrateCachedThreads();
   if (!hadCache) ensureMobiusLoaderLoop();
   realtimeControl = bindMobileRealtime({
     document,
     window,
-    connect: () => new EventSource(connectionBase + "/api/events"),
+    // Keep the old capability flag until all paired hosts understand notices=2.
+    connect: () => new EventSource(connectionBase + "/api/events" + (pollAttention ? "?attention=1&notices=2" : "")),
+    backgroundEnabled: () => Boolean(pollAttention && state.notifyPrefs.enabled),
     probe: async () => {
       const probeStart = performance.now();
       const abort = new AbortController();
@@ -12748,9 +12838,10 @@ async function boot() {
         clearTimeout(deadline);
       }
     },
-    bindEvents: bindSseEvents,
+    bindEvents: listen => bindSseEvents(listen, pollAttention),
     onState: (status) => {
       state.sseConnected = status === "online";
+      if (pollAttention) traceNotice(state.sseConnected ? "online" : "down");
       setConnDot(status);
     },
     onSync: ({ httpOnly = false, restarted = false } = {}) => {

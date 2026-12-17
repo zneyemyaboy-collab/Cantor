@@ -1,7 +1,7 @@
 {
-  "name": "RemoDeck",
-  "short_name": "RemoDeck",
-  "description": "Self-hosted remote control console for local Codex, Claude Code, and Antigravity sessions.",
+  "name": "Cantor",
+  "short_name": "Cantor",
+  "description": "Cantor · Control local Codex, Antigravity and DeepSeek Harness sessions.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
@@ -17,6 +17,11 @@
       "src": "./icon.svg",
       "sizes": "any",
       "type": "image/svg+xml"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
     }
   ]
 }

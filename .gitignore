@@ -17,6 +17,7 @@ test-server*.log
 *.pem
 *.key
 harmony-app/.sign/
+harmony-app/entry/src/main/resources/rawfile/cantor-push.pub
 android-app/local.properties
 **/keystore.properties
 
@@ -40,6 +41,8 @@ harmony-app/entry/.preview/
 
 # Android build artifacts
 android-app/.gradle/
+android-app/.kotlin/
+android-app/local.properties
 android-app/.idea/
 android-app/build/
 android-app/app/build/
@@ -53,3 +56,7 @@ tools/LoomaHiddenHost.exe.previous
 dist/*.hap
 dist/*.apk
 dist/*.aab
+dist/cantor-dot-qa/
+
+# Local mock CLI transcript output
+/projects/-tmp-mock-claude/

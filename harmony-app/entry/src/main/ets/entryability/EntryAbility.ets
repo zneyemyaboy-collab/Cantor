@@ -4,6 +4,7 @@ import { window } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo, fileUri } from '@kit.CoreFileKit';
 import { systemShare } from '@kit.ShareKit';
+import { noticeRoute } from '../model/NoticeRoute';
 import { copySharedFile, mergeShares, MAX_SHARED_FILES, MAX_SHARED_BYTES, StagedSharePayload,
   StagedSharedFile } from '../model/SharedFiles';
 
@@ -23,18 +24,19 @@ export default class EntryAbility extends UIAbility {
   }
 
   private handleIncomingWant(want: Want): void {
+    if (want && want.parameters && typeof want.parameters['openThreadId'] === 'string') {
+      const threadId = noticeRoute(want.parameters['openThreadId'] as string);
+      if (threadId) {
+        hilog.info(LOG_DOMAIN, LOG_TAG, 'Received notification route');
+        AppStorage.setOrCreate<string>('pendingThreadId', threadId);
+      }
+      return;
+    }
     if (want && want.parameters && typeof want.parameters['pairUrl'] === 'string') {
       const incoming = (want.parameters['pairUrl'] as string).trim();
       if (incoming.length > 0) {
         hilog.info(LOG_DOMAIN, LOG_TAG, 'Received incoming pairUrl via Want');
         AppStorage.setOrCreate<string>('pendingPairUrl', incoming);
-      }
-    }
-    if (want && want.parameters && typeof want.parameters['openThreadId'] === 'string') {
-      const threadId = (want.parameters['openThreadId'] as string).trim();
-      if (threadId.length > 0) {
-        hilog.info(LOG_DOMAIN, LOG_TAG, 'Received incoming openThreadId via notification Want');
-        AppStorage.setOrCreate<string>('pendingThreadId', threadId);
       }
     }
     if (want && (want.action === 'ohos.want.action.sendData' || want.action === 'ohos.want.action.viewData')) {

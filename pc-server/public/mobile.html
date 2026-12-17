@@ -27,7 +27,10 @@
   <link rel="stylesheet" href="./fonts/antigravity-fonts.css?v=20261212m20" />
   <link rel="stylesheet" href="./mobile.css?v=20261215m91" />
   <link rel="stylesheet" href="./mobile-dusk.css?v=20261216n3" />
-  <link rel="modulepreload" href="./mobile.js?v=20261216n4" />
+  <link rel="stylesheet" href="./mobile-attention.css?v=34186b8df8dd" />
+  <link rel="stylesheet" href="./mobile-dot.css?v=d4e91dbbce16" />
+  <link rel="modulepreload" href="./mobile.js?v=3ba853d9c80a" />
+  <link rel="modulepreload" href="./mobile-attention.js?v=8efa112793eb" />
   <link rel="modulepreload" href="./mobile-dusk.js?v=9ea63fc4612f" />
   <link rel="modulepreload" href="./session-state.js?v=58eef9410fb1" />
   <link rel="modulepreload" href="./mobile-conversation.js?v=1d0a5e4e156f" />
@@ -39,7 +42,7 @@
   <link rel="modulepreload" href="./mobile-share.js?v=5603d8c6c910" />
   <link rel="modulepreload" href="./mobile-upload.js?v=fec0dfa37f92" />
   <link rel="modulepreload" href="./mobile-transport.js?v=262d834b4c30" />
-  <link rel="modulepreload" href="./mobile-realtime.js?v=20261215f8" />
+  <link rel="modulepreload" href="./mobile-realtime.js?v=ace80844db80" />
 </head>
 <body>
   <div id="app" class="app">
@@ -64,6 +67,7 @@
           </button>
         </div>
         <div class="header-right">
+          <button type="button" id="dotLaunch" aria-label="Dot 对话" aria-haspopup="dialog" aria-controls="dotPage">Dot</button>
           <button type="button" class="icon-btn" id="searchBtn" aria-label="搜索会话" title="搜索会话" data-icon="find"></button>
           <button type="button" id="notifyBtn" class="icon-btn notify-icon-btn" aria-label="通知中心">
             <span data-icon="bell"></span><span id="notifyBadgeDot" class="notify-badge-dot" hidden></span>
@@ -431,9 +435,11 @@
             <button type="button" id="notifyClearRecentBtn" class="text-btn">清空本机记录</button>
           </div>
           <div class="action-list notice-foot">
+            <button type="button" id="openAttention"><span data-icon="desktop"></span>置顶关注<small>微信 · QQ</small><span data-icon="right"></span></button>
             <button type="button" id="noticePreferences"><span data-icon="bell"></span>通知设置<small></small><span data-icon="right"></span></button>
           </div>
         </section>
+        <section id="attentionPage" class="page-body" hidden></section>
         <section id="noticeSettings" class="page-body" hidden>
         <div class="notify-master-card">
           <div class="notify-row-main">
@@ -514,7 +520,8 @@
         <div class="action-list">
           <button type="button" id="openWebhook"><span data-icon="desktop"></span>电脑端推送<small id="notifyWebhookStateTag">未启用</small><span data-icon="right"></span></button>
         </div>
-        <button type="button" id="notifyTestBtn" class="text-btn">发送测试通知</button>
+          <button type="button" id="notifyTestBtn" class="text-btn">发送测试通知</button>
+          <button type="button" id="notifyDotTestBtn" class="text-btn" hidden>测试 Dot 通知跳转</button>
         </section>
         <section id="notifyWebhookDetails" class="page-body" hidden>
           <div class="notify-webhook-body">
@@ -719,6 +726,7 @@
     </div>
     <div id="toast" class="toast" role="status" hidden></div>
   </div>
-  <script type="module" src="./mobile.js?v=20261216n4"></script>
+  <dialog hidden id="dotPage" aria-labelledby="dotHeading"></dialog>
+  <script type="module" src="./mobile.js?v=3ba853d9c80a"></script>
 </body>
 </html>

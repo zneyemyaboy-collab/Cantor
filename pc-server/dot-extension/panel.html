@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+  <meta charset="utf-8"><title>Cantor · Dot</title>
+  <link rel="stylesheet" href="panel.css"><script type="module" src="panel.js"></script>
+</head>
+<body>
+  <header><span class="star" aria-hidden="true">✳</span> Cantor <span class="sep">/</span> Dot</header>
+  <main>
+    <h1 id="title">连接当前 Dot</h1>
+    <p id="detail" aria-live="polite"></p>
+    <section id="pair" hidden>
+      <small>手机配对码 <span id="remaining"></span></small>
+      <strong id="pin"></strong>
+    </section>
+    <button id="bind" hidden>只连接这个标签页</button>
+    <button id="reserve" hidden>绑定此页，稍后配对</button>
+    <button id="issue" hidden>显示手机配对码</button>
+    <button id="hide" hidden>独立收起 Dot 窗口</button>
+    <button id="local" hidden>电脑接管</button>
+    <button id="return" hidden>交回手机</button>
+    <button id="stop" hidden>断开并清除临时对话</button>
+    <button id="reload" hidden>重新加载扩展</button>
+    <small id="shortcut" hidden>在 Dot 页预留配对 <kbd id="keys"></kbd></small>
+  </main>
+  <footer>手机进入 Dot 对话时自动收起这个标签页。只同步本次手机发出的文字及后续回复。原网页保留记录。刷新或关闭网页会断开。</footer>
+</body></html>

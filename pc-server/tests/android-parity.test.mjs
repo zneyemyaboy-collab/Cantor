@@ -5,19 +5,20 @@ import { readFile } from "node:fs/promises";
 const root = new URL("../../", import.meta.url);
 const readRepo = (rel) => readFile(new URL(rel, root), "utf8");
 
-test("Independent mobile releases keep Android v1.0.2 packaging and HarmonyOS v1.0.5 metadata consistent", async () => {
+test("Coordinated mobile releases keep Android v1.2.0 packaging and HarmonyOS v1.2.0 metadata consistent", async () => {
   const gradle = await readRepo("android-app/app/build.gradle.kts");
   const harmony = JSON.parse(await readRepo("harmony-app/AppScope/app.json5"));
   const ps1 = await readRepo("android-app/build-and-install.ps1");
   const sh = await readRepo("android-app/build-and-install.sh");
 
-  assert.match(gradle, /versionCode\s*=\s*10002\b/);
-  assert.match(gradle, /versionName\s*=\s*"1\.0\.2"/);
-  assert.equal(harmony.app.versionName, "1.0.5");
-  assert.equal(harmony.app.versionCode, 1000006);
-  assert.match(ps1, /Cantor-android-v1\.0\.2\.apk/);
+  assert.match(gradle, /versionCode\s*=\s*10200\b/);
+  assert.match(gradle, /versionName\s*=\s*"1\.2\.0"/);
+  assert.equal(harmony.app.versionName, "1.2.0");
+  assert.equal(harmony.app.versionCode, 1000200);
+  assert.equal(harmony.app.bundleName, "com.agentremote.cantor");
+  assert.match(ps1, /Cantor-android-v1\.2\.0\.apk/);
   assert.match(ps1, /\$BuildOnly -and \$InstallOnly/);
-  assert.match(sh, /Cantor-android-v1\.0\.2\.apk/);
+  assert.match(sh, /Cantor-android-v1\.2\.0\.apk/);
   assert.match(sh, /--build-only.*--install-only/);
 });
 
@@ -28,6 +29,14 @@ test("Android manifest registers single/multi share and content open-with intent
   assert.match(manifest, /android:scheme="content"/);
   assert.match(manifest, /application\/vnd\.openxmlformats-officedocument\.presentationml\.presentation/);
   assert.match(manifest, /android:launchMode="singleTask"/);
+  assert.match(manifest, /android:name="\.DotCatchUp"[\s\S]*android:permission="android.permission.BIND_JOB_SERVICE"/);
+  const catchUp = await readRepo("android-app/app/src/main/java/com/looma/remote/DotCatchUp.kt");
+  assert.match(catchUp, /DotAlerts\.enabled\(this, id\)/);
+  assert.match(catchUp, /profile\.origin\.startsWith\("https:\/\/"\)/);
+  assert.match(catchUp, /probeLine\(profile\)\?\.lineId != known/);
+  assert.match(catchUp, /instanceFollowRedirects = false/);
+  assert.match(catchUp, /\.optJSONObject\(0\)\?\.optString\("id"\)/);
+  assert.doesNotMatch(catchUp, /\/api\/thread|\/api\/attention\/page/);
 });
 
 test("Android ConnectionStore and LineHealth isolate relay PCs and enforce strict health verification", async () => {
@@ -66,8 +75,13 @@ test("Android SharedFiles and JS bridge match mobile-share.js protocol and safet
   const webShare = await readRepo("pc-server/public/mobile-share.js");
 
   assert.match(shared, /MAX_SHARED_FILES = 10\b/);
-  assert.match(shared, /MAX_SHARED_BYTES = 60L \* 1024L \* 1024L/);
-  assert.match(shared, /MAX_SHARED_FILE_BYTES = 40L \* 1024L \* 1024L/);
+  assert.doesNotMatch(shared, /MAX_SHARED_(?:FILE_)?BYTES/);
+  assert.match(shared, /usableSpace/);
+  assert.match(main, /fun saveFileBlock\(/);
+  assert.match(main, /window\.LoomaFileSaveAck/);
+  assert.match(main, /window\.LoomaCanSwitchLine/);
+  assert.match(main, /fun syncPalette\(/);
+  assert.match(main, /deliverPendingThreadToWeb\(attempt \+ 1\)/);
   assert.match(shared, /Regex\("\^sh_\[0-9_\]\{6,48\}\$"\)/);
   assert.match(shared, /Base64\.NO_WRAP/);
   assert.match(shared, /dst\.length\(\) != saved/);

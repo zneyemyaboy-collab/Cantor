@@ -1,9 +1,9 @@
 {
   "app": {
-    "bundleName": "com.agentremote.harmony",
+    "bundleName": "com.agentremote.cantor",
     "vendor": "agentremote",
-    "versionCode": 1000006,
-    "versionName": "1.0.5",
+    "versionCode": 1000200,
+    "versionName": "1.2.0",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
   }

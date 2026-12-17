@@ -1221,6 +1221,7 @@ export class CodexProvider {
 
     await this.#maybeRecycleStaleClient(profileId).catch(() => null);
     const client = await this.#getClient(profileId);
+    if (!this.#writers.hasAnyActive(profileId)) await client.refreshDesktopToolsIfChanged();
     const policy = codexExecutionPolicy(permissionMode);
     const created = await client.request("thread/start", {
       cwd,
@@ -1373,6 +1374,9 @@ export class CodexProvider {
     const client = await this.#getClient(profileId);
     const policy = codexExecutionPolicy(permissionMode);
     const input = buildCodexInputItems(text, images);
+    if (!steer && !inMemoryActive && !this.#writers.hasAnyActive(profileId)) {
+      await client.refreshDesktopToolsIfChanged();
+    }
 
     let activeTurnId = inMemoryActive?.turnId || expectedTurnId || "";
     if (steer && !activeTurnId && inMemoryActive) {

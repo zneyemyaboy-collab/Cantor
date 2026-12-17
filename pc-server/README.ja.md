@@ -1,6 +1,8 @@
+> [Cantor のインストールとペアリング](../README.md) · デスクトップ版は [RemoDeck](https://github.com/guuguo/remodeck) をベースにしています。
+
 [简体中文](README.md) · [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [繁體中文](README.zh-TW.md)
 
-# RemoDeck
+# Cantor
 
 > *(旧称 Agent Control)* **Codex**・**Claude Code**・**Antigravity**・**Grok**・**Qoder**・**ZCode** を PC とスマホから一括管理できるセルフホスト型リモートコンソール。1 行のコマンドで導入でき、元ツールの設定や履歴 DB は一切変更しません。
 

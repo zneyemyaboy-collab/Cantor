@@ -1,4 +1,5 @@
 export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync, onOffline,
+  backgroundEnabled = () => false,
   document, window, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout,
 }) {
   let heartbeatMs = 35_000;
@@ -23,6 +24,9 @@ export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync
   let activityVersion = 0;
 
   const isVisible = () => document.visibilityState !== "hidden";
+  // Native notification clients can reconnect while the WebView is runnable.
+  // Ordinary browser tabs and phones with alerts disabled stay quiet.
+  const canConnect = () => isVisible() || (backgroundEnabled() && window.navigator?.onLine !== false);
   const checkHealth = () => {
     if (healthRequest) return healthRequest;
     const pending = Promise.resolve().then(probe).catch(() => null).finally(() => {
@@ -70,11 +74,10 @@ export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync
   }
 
   function queueRetry() {
-    // An outage may outlive a backgrounded WebView's timers. Keep exactly
-    // one retry pending while visible, even if the first HTTP probe fails.
-    if (!isVisible() || source || retryTimer != null) return;
-    retryTimer = setTimer(open, retryDelay);
-    retryDelay = Math.min(retryDelay * 2, 15_000);
+    if (!canConnect() || source || retryTimer != null) return;
+    const delay = isVisible() ? Math.min(retryDelay, 15_000) : Math.max(5_000, retryDelay);
+    retryTimer = setTimer(open, delay);
+    retryDelay = Math.min(delay * 2, isVisible() ? 15_000 : 60_000);
   }
 
   function disconnect() {
@@ -130,7 +133,7 @@ export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync
   function open() {
     clearTimer(retryTimer);
     retryTimer = undefined;
-    if (!isVisible()) return;
+    if (!canConnect()) return;
     closeSource();
     try {
       source = connect();
@@ -231,7 +234,13 @@ export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync
       invalidateProbe();
       clearTimer(retryTimer);
       retryTimer = undefined;
-    } else void resume();
+      queueRetry();
+    } else {
+      clearTimer(retryTimer);
+      retryTimer = undefined;
+      retryDelay = 1_000;
+      void resume();
+    }
   });
   window.addEventListener("offline", () => {
     invalidateProbe();
@@ -241,7 +250,8 @@ export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync
   window.addEventListener("online", () => {
     // A previous TCP connection may remain half open after a handoff.
     if (now() - lastActivity >= 1_000) networkChanged = true;
-    void resume();
+    if (!isVisible()) queueRetry();
+    else void resume();
   });
   window.addEventListener("pageshow", resume);
   open();

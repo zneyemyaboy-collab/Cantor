@@ -3,10 +3,11 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <meta name="ac-ui-version" content="20261215d" />
-  <title>RemoDeck · 多智能体远程控制台</title>
+  <meta name="ac-ui-version" content="20261217a" />
+  <title>Cantor · 多智能体远程控制台</title>
   <link rel="icon" href="./favicon.ico" sizes="any" />
   <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="icon" type="image/png" href="./icon-192.png?v=cantor12" />
   <link rel="apple-touch-icon" href="./icon-192.png" />
   <link rel="manifest" href="./manifest.webmanifest" />
   <script>
@@ -22,8 +23,8 @@
       } catch {}
     })();
   </script>
-  <link rel="stylesheet" href="./app.css?v=20261215d" />
-  <link rel="stylesheet" href="./project-workspace.css?v=20261215d" />
+  <link rel="stylesheet" href="./app.css?v=20261217a" />
+  <link rel="stylesheet" href="./project-workspace.css?v=20261217a" />
   <link rel="stylesheet" href="./tycoon-assistant.css?v=20261204a" />
   <link rel="stylesheet" href="./sprite-assistant.css?v=20261204a" />
   <link rel="stylesheet" href="./vendor/xterm.css?v=20261204a" />
@@ -45,7 +46,7 @@
             aria-label="切换日间与深色模式"
           >
             <span class="brand-dot" id="sseStatusDot" title="实时连接状态"></span>
-            <strong>RemoDeck</strong>
+            <strong>Cantor</strong>
             <span id="themeToggleIcon" class="brand-theme-icon" data-icon="monitor" data-icon-size="12" aria-hidden="true"></span>
           </button>
           <div class="brand-row-meta">
@@ -947,7 +948,7 @@
           <label class="update-toggle-row">
             <input id="automationsGlobalToggle" type="checkbox" checked />
             <span class="update-toggle-copy">
-              <strong>原 App 未开启时，由 RemoDeck 到点自动唤起执行</strong>
+              <strong>原 App 未开启时，由 Cantor 到点自动唤起执行</strong>
               <small>每 30 秒检查一次 Codex / Claude / 自定义计划任务；若原客户端已运行过则自动跳过，绝不重复触发或篡改原库。</small>
             </span>
           </label>
@@ -1044,7 +1045,7 @@
         <button type="button" id="closeInstanceManagerBtn" class="icon-btn" data-close-modal="instanceManagerModal" aria-label="关闭"><span class="btn-icon-glyph" data-icon="close" data-icon-size="14" aria-hidden="true"></span></button>
       </div>
       <div class="modal-body instance-manager-modal-body">
-        <p class="instance-mgr-intro">每个实例使用独立隔离目录保存登录态；首次登录授权后即可关闭外部窗口，平时由 RemoDeck 在后台直接接管控制。</p>
+        <p class="instance-mgr-intro">每个实例使用独立隔离目录保存登录态；首次登录授权后即可关闭外部窗口，平时由 Cantor 在后台直接接管控制。</p>
         <div id="instProviderTabs" class="inst-provider-tabs" role="tablist" aria-label="选择智能体">
           <button type="button" class="inst-provider-tab is-active" data-inst-provider="codex">Codex</button>
           <button type="button" class="inst-provider-tab" data-inst-provider="claude">Claude Code（支持 API）</button>
@@ -1161,7 +1162,7 @@
       </div>
       <div class="modal-body">
         <div class="engine-extra-head" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
-          <p class="instance-mgr-intro" style="margin:0;">直接在 RemoDeck 内一键安装或自动识别本机 AI 引擎（支持 ACP CLI 与 custom-clis.json）；所有凭据仍仅保留在各工具原生目录中。</p>
+          <p class="instance-mgr-intro" style="margin:0;">直接在 Cantor 内一键安装或自动识别本机 AI 引擎（支持 ACP CLI 与 custom-clis.json）；所有凭据仍仅保留在各工具原生目录中。</p>
           <button type="button" id="rescanLocalClisBtn" class="btn-secondary btn-xs" style="flex-shrink:0;">重新扫描本机 CLI</button>
         </div>
         <div id="engineConnectStatus" class="composer-status" role="status" aria-live="polite" hidden></div>
@@ -1201,7 +1202,7 @@
 
   <script src="./vendor/xterm.js?v=20261204a"></script>
   <script src="./vendor/xterm-addon-fit.js?v=20261204a"></script>
-  <script type="module" src="./i18n.js?v=20261215d"></script>
-  <script type="module" src="./app.js?v=20261215d"></script>
+  <script type="module" src="./i18n.js?v=20261217a"></script>
+  <script type="module" src="./app.js?v=20261217a"></script>
 </body>
 </html>

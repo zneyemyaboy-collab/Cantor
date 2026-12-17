@@ -1054,7 +1054,9 @@ test("Windows desktop installer script and icon/manifest assets satisfy invarian
   assert.match(iconSvg, /<svg\b/);
 
   const manifest = JSON.parse(await readFile(resolve(repoRoot, "public", "manifest.webmanifest"), "utf8"));
-  assert.equal(manifest.name, "RemoDeck");
+  assert.equal(manifest.name, "Cantor");
+  assert.equal(manifest.short_name, "Cantor");
+  assert.ok(manifest.icons.some((item) => item.src === "./icon-512.png"));
   assert.equal(manifest.start_url, "./");
   assert.ok(manifest.icons.some((item) => item.src === "./icon-192.png"));
   assert.ok(manifest.icons.some((item) => item.src === "./icon.svg"));

@@ -1,6 +1,8 @@
+> [Cantor 安装与手机配对](../README.md) · 电脑端基于 [RemoDeck](https://github.com/guuguo/remodeck)。下文保留上游功能说明和演示，安装 Cantor 请从仓库根目录开始。
+
 [简体中文](README.md) · **[English](README.en.md)** · [日本語](README.ja.md) · [한국어](README.ko.md) · [繁體中文](README.zh-TW.md)
 
-<h1 align="center">RemoDeck</h1>
+<h1 align="center"><img src="../docs/assets/cantor-icon.png" alt="" width="64" /><br/>Cantor</h1>
 
 <p align="center">
   <strong>用一个超省内存的轻量桌面端，取代一堆重型 AI 客户端</strong>（原 Agent Control）<br />
@@ -63,8 +65,8 @@ Linux 支持 GTK/WebKitGTK 原生桌面壳和 systemd 用户服务；桌面依�
 **更喜欢先看源码再手动启动？**
 
 ```bash
-git clone https://github.com/guuguo/remodeck.git
-cd remodeck
+git clone https://github.com/zneyemyaboy-collab/Cantor.git
+cd Cantor/pc-server
 npm install
 npm start
 ```
@@ -195,7 +197,7 @@ curl -fsSL https://raw.githubusercontent.com/guuguo/remodeck/main/install.sh | b
 - **任意带 Docker 的服务器（一行容器脚本）**：
 
 ```bash
-git clone https://github.com/guuguo/remodeck.git && cd remodeck
+git clone https://github.com/zneyemyaboy-collab/Cantor.git && cd Cantor/pc-server
 ./deploy/one-click.sh --url https://relay.example.com
 # 如无公网 80/443 入站，可加 --cf-token <CloudflareTunnelToken> 自动打通 HTTPS
 ```
@@ -237,8 +239,8 @@ RELAY_PUBLIC_URL=https://relay.example.com RELAY_KEY=你的密钥 npm run invite
 ### 5. 本地开发与零消耗测试
 
 ```bash
-git clone https://github.com/guuguo/remodeck.git
-cd remodeck
+git clone https://github.com/zneyemyaboy-collab/Cantor.git
+cd Cantor/pc-server
 npm install
 npm run check
 npm test

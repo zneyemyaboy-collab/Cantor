@@ -17,8 +17,9 @@ import java.net.URLDecoder
 import java.util.concurrent.ThreadLocalRandom
 
 internal const val MAX_SHARED_FILES = 10
-internal const val MAX_SHARED_BYTES = 60L * 1024L * 1024L
-internal const val MAX_SHARED_FILE_BYTES = 40L * 1024L * 1024L
+// Never exceed the WebView's safe integer range or consume the last free disk space.
+private const val MAX_EXACT_BYTES = 9_007_199_254_740_991L
+private const val FREE_RESERVE = 16L * 1024L * 1024L
 private const val MAX_READ_CHUNK_BYTES = 1024 * 1024
 private const val SHARED_EXPIRE_MS = 2L * 3600L * 1000L
 private val SHARE_TOKEN_RE = Regex("^sh_[0-9_]{6,48}$")
@@ -122,8 +123,7 @@ internal fun mergeShares(first: StagedSharePayload, next: StagedSharePayload): S
     var bytes = files.sumOf { it.size }
     for (f in next.files) {
         if (files.size < MAX_SHARED_FILES &&
-            f.size in 1L..MAX_SHARED_FILE_BYTES &&
-            bytes + f.size <= MAX_SHARED_BYTES
+            f.size in 1L..(MAX_EXACT_BYTES - bytes)
         ) {
             files.add(f)
             bytes += f.size
@@ -180,7 +180,7 @@ private fun copySharedUri(
     limit: Long,
     reportedSize: Long
 ): Long {
-    val cap = minOf(limit, MAX_SHARED_FILE_BYTES)
+    val cap = minOf(limit, (dst.parentFile?.usableSpace ?: 0L) - FREE_RESERVE)
     if (cap <= 0L) return 0L
     if (reportedSize > 0L && reportedSize > cap) return 0L
 
@@ -275,7 +275,7 @@ internal fun extractShareFromIntent(context: Context, intent: Intent, inboxDir: 
 
     val files = mutableListOf<StagedSharedFile>()
     var skipped = 0
-    var remaining = MAX_SHARED_BYTES
+    var remaining = MAX_EXACT_BYTES
     var index = 0
     for (uri in uris) {
         if (files.size >= MAX_SHARED_FILES || remaining <= 0L) {

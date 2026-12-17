@@ -5,19 +5,19 @@
 ```markdown
 请帮我在当前电脑上完整部署并启动开源项目 **Cantor**（本地优先的手机远程 AI 编程伴侣，支持 Codex / Antigravity / DeepSeek Harness），并为我的 **Android 手机** 完成安装与配对。
 
-项目仓库：https://github.com/zneyemyaboy-collab/Looma
+项目仓库：https://github.com/zneyemyaboy-collab/Cantor
 
 请按以下步骤自动执行，遇到缺失依赖先检查再给出最小化安装，全程不要读取或上传我的任何 AI 账号密钥/凭证：
 
 1. **检查与拉取代码**
    - 检查本机 `git` 和 `node -v`（需要 **Node.js ≥ 22.15**，推荐 **v24 LTS**；若支持 `zstd` 解压 DeepSeek Harness 历史需 v22.15+/v24+）。
-   - 将仓库克隆到一个干净目录（例如 `~/Looma` 或当前工作区下的 `Looma`）：
-     `git clone https://github.com/zneyemyaboy-collab/Looma.git`
-   - 在 `Looma/pc-server` 目录执行 `npm install`。
+   - 将仓库克隆到一个干净目录（例如 `~/Cantor` 或当前工作区下的 `Cantor`）：
+     `git clone https://github.com/zneyemyaboy-collab/Cantor.git`
+   - 在 `Cantor/pc-server` 目录执行 `npm install`。
 
 2. **检查隧道工具（用于 4G/5G 外出访问）**
    - 检查是否已安装 `cloudflared`（`cloudflared --version`）。
-   - 如果没有：Windows 可用 `winget install --id Cloudflare.cloudflared`（或下载官方 `cloudflared-windows-amd64.exe` 放到 `Looma/tools/cloudflared.exe`）；macOS 可用 `brew install cloudflared`；若无法安装也没关系，后端支持免安装的 Pinggy 隧道兜底或纯 Wi-Fi 局域网直连。
+   - 如果没有：Windows 可用 `winget install --id Cloudflare.cloudflared`（或下载官方 `cloudflared-windows-amd64.exe` 放到 `Cantor/tools/cloudflared.exe`）；macOS 可用 `brew install cloudflared`；若无法安装也没关系，后端支持免安装的 Pinggy 隧道兜底或纯 Wi-Fi 局域网直连。
 
 3. **启动 PC 端 Cantor 控制中枢（后台守护）**
    - **Windows 推荐方式**：直接执行 `.\install-daemon.bat`（或 `powershell -ExecutionPolicy Bypass -File .\scripts\install-daemon.ps1`）注册独立后台常驻守护任务（`LoomaRemoteDaemon`，重启 AI 工具或关掉终端也不掉线，开机自启 + 隧道自动重连）；若只需临时前台运行，也可用 `.\start-remote.bat`。
@@ -34,7 +34,7 @@
    - 同时用 `pc-server/node_modules/qrcode` 把两条链接生成清晰 PNG 二维码（方便我直接手机扫码）。
 
 5. **获取并安装 Android 客户端 APK（或免安装 PWA）**
-   - 先检查 `https://github.com/zneyemyaboy-collab/Looma/releases` 是否有预编译好的 `Cantor-android-*.apk`，若有则直接下载到 `dist/`。
+   - 先检查 `https://github.com/zneyemyaboy-collab/Cantor/releases` 是否有预编译好的 `Cantor-android-*.apk`，若有则直接下载到 `dist/`。
    - 若 Release 暂无预编译包，检查本机是否已有 Android Studio / JDK 17 + Gradle + Android SDK（`platforms;android-35`、`build-tools;35.0.0`）：
      - 有编译环境时运行：Windows `powershell -ExecutionPolicy Bypass -File .\android-app\build-and-install.ps1` / macOS & Linux `./android-app/build-and-install.sh`，产出 `dist/Cantor-android-v1.0.0.apk`；
      - 无编译环境时，可指导我 Fork 后启用 `docs/workflows/android-apk.yml`（复制到 `.github/workflows/`）让 GitHub Actions 免费云端编出 APK，或直接使用零安装 **PWA 模式**（手机浏览器打开配对链接 → 添加到主屏幕）。

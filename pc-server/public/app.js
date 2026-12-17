@@ -104,7 +104,7 @@ import {
   sortProfilesByAvailability,
   summarizeTelemetryMobileBadge,
   syncDynamicProviderMeta,
-} from "./instance-switcher.js?v=20261203u";
+} from "./instance-switcher.js?v=20261217a";
 import { bindFollowIntent, humanizeLiveActivity, mergeLiveActivity, summarizeToolUseActivity } from "./live-state.js?v=20261120claude";
 import {
   cleanStreamingAgentText,
@@ -181,10 +181,10 @@ import {
   uint8ArrayToBase64,
 } from "./voice-copilot.js?v=20261124drive";
 import { createTerminalDrawerController, mountEmbeddedTerminal } from "./terminal-drawer.js?v=20261207a";
-import { createEngineConnectController, isFirstRunNeedsOnboarding, renderOnboardingWelcomeHtml } from "./onboarding.js?v=20261207a";
+import { createEngineConnectController, isFirstRunNeedsOnboarding, renderOnboardingWelcomeHtml } from "./onboarding.js?v=20261217a";
 import { createIqBenchController } from "./iq-bench.js?v=20261207a";
 import { createUsageTracker } from "./usage-tracker.js?v=20261203t";
-import { buildUsageAgentPrompt, renderUsageModalHtml } from "./usage-modal.js?v=20261203t";
+import { buildUsageAgentPrompt, renderUsageModalHtml } from "./usage-modal.js?v=20261217a";
 
 const $ = (id) => document.getElementById(id);
 let terminalDrawerController = null;
@@ -962,8 +962,8 @@ function openProjectWindow(cwd) {
 }
 
 const DEFAULT_DOCUMENT_TITLE = typeof document !== "undefined"
-  ? (document.title || "RemoDeck · 多智能体远程控制台")
-  : "RemoDeck · 多智能体远程控制台";
+  ? (document.title || "Cantor · 多智能体远程控制台")
+  : "Cantor · 多智能体远程控制台";
 
 function syncScopedDocumentTitle() {
   if (typeof document === "undefined") return;
@@ -973,7 +973,7 @@ function syncScopedDocumentTitle() {
     const meta = state.projectsMeta?.[state.scopedProjectCwd]
       || Object.entries(state.projectsMeta || {}).find(([k]) => isSameProjectCwd(k, state.scopedProjectCwd))?.[1];
     const projName = meta?.alias || projectBaseName(state.scopedProjectCwd) || "项目";
-    document.title = `${prefix}${projName} · RemoDeck`;
+    document.title = `${prefix}${projName} · Cantor`;
     return;
   }
   document.title = `${prefix}${DEFAULT_DOCUMENT_TITLE}`;
@@ -8148,7 +8148,7 @@ async function triggerProfileLogin({ provider = "", profileId = "", mode = "" } 
         authUrl: res.authUrl,
         loginCommand: res.loginCommand || "",
         title: res.openedBrowser ? "已在浏览器打开独立实例 OAuth 登录页" : "已生成独立实例 OAuth 登录链接",
-        detail: "在浏览器完成授权后，RemoDeck 会自动接管并在后台保持在线；授权后即可关闭浏览器窗口。",
+        detail: "在浏览器完成授权后，Cantor 会自动接管并在后台保持在线；授权后即可关闭浏览器窗口。",
       });
       showToastBanner(
         res.openedBrowser ? "已打开独立登录页" : "已生成独立登录链接",
@@ -8161,7 +8161,7 @@ async function triggerProfileLogin({ provider = "", profileId = "", mode = "" } 
         profileId: cleanProfileId,
         loginCommand: res.loginCommand || "",
         title: "已以独立隔离目录启动 Codex 桌面端",
-        detail: "完成登录或配置后可直接关闭桌面端窗口，RemoDeck 会在后台持续控制该实例。",
+        detail: "完成登录或配置后可直接关闭桌面端窗口，Cantor 会在后台持续控制该实例。",
       });
       showToastBanner("已拉起独立 Codex 客户端", {
         detail: "登录或操作完成后可随时关闭客户端窗口",
@@ -8180,7 +8180,7 @@ async function triggerProfileLogin({ provider = "", profileId = "", mode = "" } 
       }
       showToastBanner(
         res?.openedTerminal ? "已在终端开启独立登录" : "已复制独立登录命令",
-        { detail: "授权完成后可关闭终端，由 RemoDeck 直接调度" },
+        { detail: "授权完成后可关闭终端，由 Cantor 直接调度" },
       );
       setComposerStatus("success", "已准备好独立终端登录引导", { autoClearMs: 3500 });
     }
@@ -9787,11 +9787,11 @@ function applyUpdateStatusSnapshot(snap, { fromReconnectReady = false } = {}) {
       location.reload();
       return;
     }
-    showToastBanner(pending.manualRestart ? "后台服务已重启完成" : "RemoDeck 已更新完成", {
+    showToastBanner(pending.manualRestart ? "后台服务已重启完成" : "Cantor 已更新完成", {
       detail: snap.localShortSha ? `当前版本 ${snap.localShortSha}` : "服务已重新启动",
     });
   } else if (!prevHasUpdate && snap.hasUpdate && snap.behindCount > 0) {
-    showToastBanner("发现 RemoDeck 新版本", {
+    showToastBanner("发现 Cantor 新版本", {
       detail: `领先 ${snap.behindCount} 个提交，点击右上角菜单或侧栏底部即可一键更新`,
     });
   } else if (!state.updateStatus?.desktopApp?.needsUpdate && snap.desktopApp?.installed && snap.desktopApp?.needsUpdate) {
@@ -12596,7 +12596,7 @@ function applyThemeMode(mode = loadThemeMode(), { persist = false } = {}) {
         ? `点击切换为${resolved === "light" ? "深色" : "日间"}模式`
         : "点击恢复跟随系统";
     btn.title = `主题：${modeLabel} · ${nextAction}（右键恢复跟随系统）`;
-    btn.setAttribute("aria-label", `RemoDeck · ${modeLabel}，${nextAction}`);
+    btn.setAttribute("aria-label", `Cantor · ${modeLabel}，${nextAction}`);
     btn.dataset.themeMode = safeMode;
     btn.dataset.theme = resolved;
   }
@@ -16734,7 +16734,7 @@ function bindEvents() {
       const res = await apiPost("api/skills/sync", { action: "uninstall", skillName: "all" });
       state.skillSyncStatus = res;
       renderSkillSyncStatus(res);
-      showToastBanner("已移除由 RemoDeck 托管的三端技能链接");
+      showToastBanner("已移除由 Cantor 托管的三端技能链接");
     } catch (error) {
       showToastBanner("卸载技能失败", { detail: formatActionError(error), error: true });
     } finally {

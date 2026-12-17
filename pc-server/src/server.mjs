@@ -506,11 +506,19 @@ export async function createAgentControlServer({
   const receipts = createCommandReceipts(dataDir);
   const lineId = createHmac("sha256", identity.instanceId).update("looma-line-v1").digest("hex").slice(0, 32);
   const sseClients = new Set();
+  const attentionClients = new Set();
+  const legacyAttentionClients = new Set();
+  let attention, attentionInit;
+  const removeSseClient = (res) => {
+    sseClients.delete(res);
+    const removed = attentionClients.delete(res) || legacyAttentionClients.delete(res);
+    if (removed && !attentionClients.size && !legacyAttentionClients.size) attention?.setAlertSink(null);
+  };
   let telemetryRefresh = null;
   let lastTelemetry = null;
   const writeEvent = (res, chunk) => {
     if (res.writableEnded || res.destroyed) {
-      sseClients.delete(res);
+      removeSseClient(res);
       return;
     }
     try {
@@ -521,14 +529,21 @@ export async function createAgentControlServer({
         return;
       }
     } catch {}
-    sseClients.delete(res);
+    removeSseClient(res);
     res.destroy();
   };
-  const broadcastSse = (eventName, payload) => {
+  const broadcastSse = (eventName, payload, clients = sseClients) => {
     if (eventName === "agent_telemetry") lastTelemetry = { value: payload, at: Date.now() };
-    if (!sseClients.size) return;
+    if (!clients.size) return;
     const chunk = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
-    for (const res of sseClients) writeEvent(res, chunk);
+    for (const res of clients) writeEvent(res, chunk);
+  };
+  const sendMobileNotice = (notice, clients) => broadcastSse("mobile_notice", { notice }, clients);
+  // One envelope for both sources. Do not copy a private inbox row into
+  // general history, webhooks or unrequested streams. Titles are built locally.
+  const sendAttention = ({id, createdAtMs}) => {
+    sendMobileNotice({kind:"attention", id, createdAtMs}, attentionClients);
+    broadcastSse("attention_alert", {id, createdAtMs}, legacyAttentionClients);
   };
   function refreshTelemetry() {
     if (telemetryRefresh || (lastTelemetry && Date.now() - lastTelemetry.at < 5_000)) return;
@@ -568,7 +583,7 @@ export async function createAgentControlServer({
   const notificationService = new MobileNotificationService({
     dataDir,
     hub,
-    onNotice: (notice) => broadcastSse("mobile_notice", { notice }),
+    onNotice: notice => sendMobileNotice(notice),
   });
   await notificationService.load();
 
@@ -596,6 +611,22 @@ export async function createAgentControlServer({
     },
   });
   await wechatImportService.load();
+
+  // An unavailable optional collector must not prevent the paired host from booting.
+  const openAttention = () => attentionInit ??= import("./attention-service.mjs")
+    .then(({ AttentionService }) => {
+      attention = new AttentionService({
+        dataDir, start: !env.AGENT_CONTROL_DISABLE_AUTOMATIONS,
+        ...(env.AGENT_CONTROL_DISABLE_AUTOMATIONS ? { capture: async () => ({}) } : {})
+      });
+      if (attentionClients.size || legacyAttentionClients.size) attention.setAlertSink(sendAttention);
+      return attention;
+    })
+    .catch(() => {
+      attentionInit = null;
+      console.warn("Cantor 关注暂不可用，请检查 Node.js 和本机数据目录。");
+    });
+  if (await stat(resolve(dataDir, "attention", "inbox.sqlite")).catch(() => null)) await openAttention();
 
   const usageAnalytics = new UsageAnalyticsStore({
     dataDir,
@@ -3591,6 +3622,33 @@ export async function createAgentControlServer({
         return;
       }
 
+      if (pathname.startsWith("/api/attention/")) {
+        // No ingestion or model-write route: only the local skill can submit judgments.
+        if (lanAppAuthedId || scopedShareApp || isCrossSiteBrowserRequest(request, { isViaRelay: viaRelay })) {
+          sendJson(response, 403, { error: { message: "仅限已配对客户端" } }, { requestId });
+          return;
+        }
+        if (!attention && pathname === "/api/attention/alerts" && request.method === "GET" &&
+            !await stat(resolve(dataDir, "attention", "inbox.sqlite")).catch(() => null)) {
+          sendJson(response, 200, { alerts: [] }, { requestId });
+          return;
+        }
+        if (!attention) await openAttention();
+        if (!attention) {
+          sendJson(response, 503, { error: { message: "关注服务未启动，请检查本机 Node.js 与数据目录" } }, { requestId });
+          return;
+        }
+        const operation = pathname.slice("/api/attention/".length);
+        const read = ["page", "alerts"].includes(operation);
+        if (request.method !== (read ? "GET" : "POST")) {
+          sendJson(response, 404, { error: { message: "未知关注操作" } }, { requestId });
+          return;
+        }
+        const input = read ? Object.fromEntries(url.searchParams) : await readJsonBody(request, 4096);
+        sendJson(response, 200, await attention.request(operation, input), { requestId });
+        return;
+      }
+
       if (pathname === "/api/wechat/inbox" && request.method === "GET") {
         const captureId = url.searchParams.get("captureRequestId");
         const activeProgress = wechatImportService.getActiveProgress();
@@ -3870,7 +3928,10 @@ export async function createAgentControlServer({
       }
 
       if (pathname === "/api/events" && request.method === "GET") {
-        const remove = () => sseClients.delete(response);
+        const mobileNotices = url.searchParams.get("notices") === "2";
+        const wantsAttention = (mobileNotices || url.searchParams.get("attention") === "1")
+          && !lanAppAuthedId && !scopedShareApp && !isCrossSiteBrowserRequest(request, { isViaRelay: viaRelay });
+        const remove = () => removeSseClient(response);
         response.once("close", remove);
         response.once("error", remove);
         response.writeHead(200, {
@@ -3884,6 +3945,8 @@ export async function createAgentControlServer({
         const initial = {
           bootId,
           heartbeatMs,
+          ...(wantsAttention ? { attentionStream: true } : {}),
+          ...(wantsAttention && mobileNotices ? { mobileNoticeVersion: 2 } : {}),
           instanceId: identity.instanceId,
           label: identity.label,
           pendingRequests: hub.allPendingRequests(),
@@ -3898,6 +3961,10 @@ export async function createAgentControlServer({
         };
         if (response.destroyed || response.writableEnded) return;
         sseClients.add(response);
+        if (wantsAttention) {
+          (mobileNotices ? attentionClients : legacyAttentionClients).add(response);
+          attention?.setAlertSink(sendAttention);
+        }
         writeEvent(response, `retry: 2000\n\nevent: ready\ndata: ${JSON.stringify(initial)}\n\n`);
         refreshTelemetry();
         return;
@@ -4384,6 +4451,7 @@ export async function createAgentControlServer({
 
   const closeResources = async () => {
     clearInterval(heartbeat);
+    await attentionInit;
     receipts.close();
     if (weeklyMemoryStartupTimer) {
       clearTimeout(weeklyMemoryStartupTimer);
@@ -4402,9 +4470,13 @@ export async function createAgentControlServer({
       try { res.end(); } catch {}
     }
     sseClients.clear();
+    attentionClients.clear();
+    legacyAttentionClients.clear();
     closeImageCompressorPool();
     await Promise.allSettled([
       terminalService.closeAll(),
+      attention?.close(),
+      wechatImportService.close(),
       quickTunnel.close(),
       bridge.close(),
       voiceService.close(),
@@ -4559,6 +4631,10 @@ if (isMain) {
       updateServiceOptions: { onSupervisedRestart: () => shutdown("supervised-node-reload") },
     });
     await control.start();
+    if (process.platform==="win32" && !process.env.AGENT_CONTROL_DISABLE_AUTOMATIONS) {
+      void import("./attention-uptime.mjs").then(m=>m.monitorAttention())
+        .catch(()=>console.warn("Cantor 置顶关注恢复检查未能启动。"));
+    }
     process.stdout.write(`Agent Control listening at ${control.url} (instance=${control.identity.instanceId})\n`);
 
     // Capture event-loop stalls without collecting prompts, identifiers or

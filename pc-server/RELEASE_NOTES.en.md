@@ -1,6 +1,64 @@
-# Agent Control Release Notes
+# Cantor Release Notes
 
 > Plain-language English release notes for end users covering key additions, improvements, and fixes in each version. Keep this file in sync with `RELEASE_NOTES.md` whenever user-visible changes ship; the in-app "Version & Updates" modal loads it automatically for non-Chinese UI locales.
+
+## Android 1.2.0
+
+Android shares no longer have the old 40 MB per-file and 60 MB batch caps. Downloads verify each block and the total before opening the save picker. Connection controls use your palette and check for drafts and transfers before switching. Notification taps wait for the paired page. The connection panel offers optional Android-scheduled Dot notification checks for the current HTTPS connection. Huawei offline push remains specific to HarmonyOS.
+
+## Cantor 1.2.0 for HarmonyOS
+
+One Cantor app now handles PC pairing, chats, file sharing and Huawei push notifications. Tap a Dot reminder to open the conversation directly. On a cold start, Cantor waits for the selected PC's page to load.
+
+Install this update over the 1.1.1 push companion. If you used the older main app, check your saved PC connections and Dot pairing before removing it. The first switch between app IDs may require pairing again. Open the connection manager to check notification permissions and Huawei registration.
+
+## HarmonyOS push companion 1.1.1 and WeChat capture
+
+Paired Windows hosts can use Huawei Push Kit to deliver important Dot alerts. Tapping an alert opens the matching summary in the original Cantor app. Huawei's categories and rate limits apply. Notification Center delivery does not guarantee a banner. The approved work category is reserved for changes to schedules and meetings selected by the owner.
+
+Two optional WeChat controls can restore a minimized window behind other windows and return its background conversation list to the top after input stops. Both controls default to off and reset when you turn off WeChat capture.
+
+## HarmonyOS 1.0.7 and desktop notifications
+
+Dot and Codex alerts share a live notification handler. Cantor can retry a lost connection while the app is running in the background. HarmonyOS retries a failed notification once with the same identifier. Device logs distinguish live receipt, catch-up and system publication without recording chat text or contacts. Alerts may still wait until you reopen a suspended or closed app.
+
+## Live Dot alerts for pinned chats
+
+When a highlighted WeChat or QQ row obscures the end of the pinned list, Cantor keeps the verified pinned rows above it and skips the uncertain row. Reading a clipped WeChat ellipsis as two dots or three no longer triggers another review.
+
+While the phone is connected, the computer sends Dot alerts and due snoozed reminders to Cantor over the existing live connection. On reconnect, on return to the foreground and every 10 seconds, the app checks for missed alerts and skips duplicates. Notifications hide chat content and open the matching Dot summary. If the system suspends or closes Cantor, alerts may wait until you reopen it.
+
+## 2026-12-16 Desktop tools on Windows
+
+If the ChatGPT desktop app updates its connection configuration, Cantor asks the idle Codex instance to refresh tools before the next chat or message. Refreshing leaves approvals and running tasks unchanged and does not resend messages.
+
+## 2026-12-16 Dot conversations (Windows preview)
+
+Fixed a blank Dot view when a notification opens Cantor before the app returns to the foreground. Notification settings now include a local Dot test alert on the current phone. It sends no chat messages.
+
+Dot chat now uses a centered avatar, blue and grey bubbles, and a floating composer in light and dark modes. Tap + to look up a pinned WeChat or QQ preview locally. The lookup stays out of the Dot conversation. Use the top-right menu to check pairing or disconnect, and the down arrow to return to the latest reply.
+
+Choose to keep a phone paired for 24 hours. On a secure site with supported storage, reopening the mobile page can reconnect to the same computer tab. You can paste grouped digits and see attempts remaining or instructions for a fresh code.
+
+HarmonyOS 1.0.6 opens Dot from a pinned alert and displays the relevant summary. Cantor labels local queries for the latest recorded WeChat or QQ pinned preview by display name. A missing match never opens the messaging app. Reopen Cantor to catch up after the system stops it. Huawei cloud push is not enabled in this build.
+
+Select a signed-in ChatGPT Dot tab in Chrome, then open Dot on the Cantor home screen and enter the one-time code. Opening the paired mobile conversation automatically puts that Dot in the background. Use the extension to take control on the desktop or hand it back to the phone. Desktop drafts, attachments and dialogs pause sending. Status messages distinguish an interrupted draft from a missing send confirmation. Closing or reloading the tab ends the connection.
+
+Only conversations started from this mobile session are mirrored. The view hides when the phone app goes into the background. The original conversation stays in ChatGPT. No model API key is required.
+
+You can reserve the tab for 30 minutes from the extension panel or by pressing Ctrl + Shift + Y in the active Chrome Dot tab. Generate a pairing code later from the desktop extension. The code lasts three minutes. Cantor checks the Chrome window before entering text and again before sending it.
+
+## 2026-12-16 Pinned conversations (preview)
+
+On Windows you can opt in to reopening the ChatGPT desktop app when a pinned source is enabled and the app exits. A minimized app stays untouched. Pause recovery before intentionally quitting. Existing approval requirements stay in place.
+
+Fixed a grey highlight on the first QQ row hiding the pinned group. On Windows, Cantor can optionally restart missing local components when a source is enabled. The running mobile page checks for alerts about every ten seconds.
+
+Open Pinned conversations in the mobile notification center to enable WeChat and QQ preview capture separately on Windows. Check capture status, snooze an item, or mark it done. The first scan skips old messages. Previews may be cut short or missed. Dot needs access to the computer and must invoke the local skill. Alerts may be delayed when the mobile app is suspended.
+
+Visible windows are checked for changes about every four seconds. Dots with event subscriptions can connect to a separate Cantor endpoint. An event carries only an ID. Dot uses the authorized computer to read the matching preview. The page shows subscription status separately from the last decision. The phone only needs access to Cantor.
+
+For a dedicated OpenAI tunnel, the phone shows the last response and Dot’s subscription status. Supported clients also show whether the tunnel has received any requests since startup. Expand the Dot instructions to see the next step.
 
 ## 2026-12-16 Mobile alerts
 

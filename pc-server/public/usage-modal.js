@@ -29,7 +29,7 @@ function formatDwellSec(sec = 0) {
 export function buildUsageAgentPrompt({ days = 14 } = {}) {
   const windowDays = Math.max(1, Math.min(365, Math.round(Number(days) || 14)));
   return [
-    `请帮我分析最近 ${windowDays} 天我在 RemoDeck 的真实使用习惯，并给出可落地的精简与提效建议。`,
+    `请帮我分析最近 ${windowDays} 天我在 Cantor 的真实使用习惯，并给出可落地的精简与提效建议。`,
     `1. 先运行 \`remodeck usage summary --days ${windowDays} --json\` 读取结构化埋点摘要（如未全局安装可改用 \`node scripts/ac-usage.mjs summary --days ${windowDays} --json\`）。`,
     `2. 结合高频动作 Top 10、零点击/低频功能列表、3D 项目弹窗转化漏斗（打开→进会话 vs 空关）、视图停留占比与时段分布进行分析。`,
     `3. 如有需要可用 \`remodeck usage events --days ${windowDays} --limit 150\` 补充查看操作链路。`,

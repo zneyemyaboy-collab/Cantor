@@ -1,10 +1,10 @@
 <div align="center">
 
-<img src="docs/assets/looma-icon.png" width="112" height="112" alt="Cantor App Icon" />
+<img src="docs/assets/cantor-icon.png" width="112" height="112" alt="Cantor App Icon" />
 
 # Cantor
 
-**本地优先 · 极简精致的多引擎 AI 编程手机远程伴侣**
+**让电脑继续跑任务，在手机上看进度、改方向、收成果。**
 
 支持 **跨平台零安装 PWA（浏览器添加到主屏幕）** · **Android 8.0–15（原生 `.apk`）** · **HarmonyOS 7.0（纯血鸿蒙 `.hap`）**  
 随时随地在手机上查看进度、下发指令、审批权限、预览图片与视频产物：  
@@ -13,6 +13,14 @@
 </div>
 
 ---
+
+## Dot 对话（Windows 试用）
+
+从手机首页打开「Dot」，连接电脑 Chrome 中你指定的一个 ChatGPT Dot。只处理本次对话的文字。详见[配对、退出与隐私边界](docs/CANTOR_DOT.md)。
+
+## 置顶关注（Windows 试用）
+
+手机端打开「通知中心 → 置顶关注」，可分别开启微信和 QQ 的置顶列表预览采集。首次读取只建立基线。可让自己的 ChatGPT Dot 调用本地技能判断，或在支持事件订阅的账号中连接独立的 Cantor MCP 服务。手机只需连接 Cantor。详见[使用说明与验收步骤](docs/CANTOR_ATTENTION.md)。
 
 ## 选哪一种用法？（30 秒先看这里）
 
@@ -48,8 +56,8 @@
   2. 下载完成后**右键全部解压缩**到一个好记的目录（例如 `D:\Cantor`）。
 - **会用 Git 的用户**：
   ```bash
-  git clone https://github.com/zneyemyaboy-collab/Looma.git
-  cd Looma
+  git clone https://github.com/zneyemyaboy-collab/Cantor.git
+  cd Cantor
   ```
 
 ---
@@ -155,9 +163,11 @@
 
 ## Android 手机原生 App 安装
 
-原生 Android 客户端（`v1.0.2`）与纯血鸿蒙端功能同步，提供 **60fps 丝带指挥棒启动动画、本地离线 ZXing 扫码（不依赖 Google 服务，华为/小米/OPPO/vivo/三星通用）、微信/系统文件一键分享接收、同中继多电脑线路隔离、自动身份校验切换与断线恢复页**。
+原生 Android 客户端（`v1.2.0`）支持离线扫码、系统分享、配对电脑切换、通知跳转和分段保存。系统分享每批最多 10 个文件，实际容量取决于剩余存储空间和电脑端的上传配置。下载会先收齐并检查文件，再弹出系统保存位置选择器。
 
-> 注：如果 [GitHub Releases](https://github.com/zneyemyaboy-collab/Looma/releases) 页面当前尚未上传预编译好的 `Cantor-android-*.apk`，请直接选 **方式 A** 或 **方式 B**（不需要本地配 Android Studio！）：
+升级时请用原签名覆盖安装，保留应用 ID `com.looma.remote` 和本机配对数据。Android 通过运行中的客户端接收通知。可在「连接线路」中为当前已配对的 HTTPS 线路启用后台补收 Dot 提醒。此选项默认关闭，需先开启 Cantor 和系统通知。系统定期调度，检查间隔至少 15 分钟，省电或强制停止可能推迟或阻止送达。后台只查询该电脑提供的提醒索引，不访问聊天正文。华为 Push Kit 的离线唤醒仅适用于已配置推送的鸿蒙端。
+
+> 注：如果 [GitHub Releases](https://github.com/zneyemyaboy-collab/Cantor/releases) 页面当前尚未上传预编译好的 `Cantor-android-*.apk`，请直接选 **方式 A** 或 **方式 B**（不需要本地配 Android Studio！）：
 
 - **方式 A（最快）：让电脑 AI 自动帮你装，或先用浏览器 PWA**
   - 把仓库里的 [ANDROID_AI_DEPLOY_PROMPT.md](docs/ANDROID_AI_DEPLOY_PROMPT.md) 全选复制发给 Antigravity / Codex / Claude Code；
@@ -185,6 +195,8 @@
 
 ## HarmonyOS 7.0（纯血鸿蒙）原生 App 安装
 
+从 1.2.0 起，聊天、电脑线路、文件分享和可选的华为推送都在同一个 Cantor 应用内。已有推送版可直接覆盖升级。首次从旧主应用切换时，请先核对线路、Dot 配对和通知，再移除旧应用。详细步骤见[鸿蒙推送与升级](docs/CANTOR_HUAWEI_PUSH.md)。
+
 纯血鸿蒙系统要求安装包（`.hap`）必须绑定你这台真机的 UDID 并通过华为个人开发者账号签名，因此需在自己电脑上自动签名一次（个人实名账号免费）：
 
 1. 电脑安装官方 **[DevEco Studio](https://developer.huawei.com/consumer/cn/deveco-studio/)**（推荐 26.0+ / 6.0+ Release）。
@@ -198,7 +210,7 @@
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\harmony-app\build-and-install.ps1
    ```
-   完成后会在 `dist/Cantor-harmony7-signed.hap` 导出已签名包并自动安装到你的鸿蒙手机。
+   完成后会在 `dist/Cantor-harmony7-signed.hap` 导出已签名包并自动安装到你的鸿蒙手机。已配置华为推送时，脚本使用当前签名记录，另存一份带版本号和校验值的安装包。
 
 ---
 
@@ -236,7 +248,7 @@
 - **深度移动端优化**：
   - 后端专用 `GET /api/thread?compact=1` 瘦身（**保留 100% 用户/助手正文**，精简折叠日志与早期连续工具流，实测 DeepSeek 长会话体积 **15× 瘦身**、Antigravity **6.8× 瘦身**）。
   - 任务列表 `localStorage` 缓存 + 最近 24 条会话 LRU 内存秒开 + 手指按下即预取 + 流式分槽渲染（吐字时不重建 3D 魔方画布）。
-  - 基线计数乐观消息上屏 + 多图/多附件（单轮最多 10 个文件，最高 40MB/文件）、停止按钮 `0ms` 即时响应。
+  - 基线计数乐观消息上屏 + 多图/多附件（单轮最多 10 个文件，按可用空间分块传输）、停止按钮 `0ms` 即时响应。
 - **Codex 桌面端锁友好处理**：遇到 OpenAI Codex 桌面端单写者锁（`HTTP 409`）时不强杀桌面端，底部弹出极简操作卡，一键 **「分叉续写」** 或 **「交由桌面排队（`codex queue --resume`）」**。
 - **完整「外观与皮肤」工作室**：浅/深/跟随系统、6 套强调色 + 自定义取色、4 套纸面底色（暖纸米炭 / 纯净白黑 / 冷灰极客 / 护眼竹韵）、3 种顶栏与气泡样式、4 种无痕背景纹理 + **自定义相册壁纸上传**。
 - **内嵌多媒体预览与真机下载**：图片高清预览 + 全屏灯箱、视频 `HTTP 206` 拖动播放、鸿蒙 `DocumentViewPicker` / 安卓 `DownloadManager` 一键保存到手机本地；自动过滤手机无法打开的 PC 本地目录链接。
@@ -257,7 +269,7 @@
 ```text
 Cantor/
 ├── pc-server/                  # PC 端本地控制中枢（基于 guuguo/remodeck MIT 深度定制）
-├── android-app/                # Android 8.0–15 原生 Kotlin 客户端（v1.0.2：离线扫码、系统分享、中继多机隔离、60fps 启动页）
+├── android-app/                # Android 8.0–15 原生 Kotlin 客户端（v1.2.0：离线扫码、系统分享、中继多机隔离、60fps 启动页）
 ├── harmony-app/                # HarmonyOS 7.0 (Stage / ArkTS) 原生客户端
 ├── scripts/
 │   ├── print-pairing.mjs       # 终端局域网 + 公网双二维码打印脚本

@@ -15,7 +15,7 @@ function section(start, end) {
 function page(mobileApi = { hasOutstanding: () => false }) {
   const inputs = {};
   const scope = {
-    window: {}, mobileApi,
+    window: {}, mobileApi, dotPage: undefined,
     $: id => inputs[id] ??= { value: "", hidden: true, dataset: {} },
     state: {
       chatAttachments: [], newAttachments: [], wxAttachments: [], wxCapturedFiles: [],
@@ -32,6 +32,17 @@ function page(mobileApi = { hasOutstanding: () => false }) {
   ].join("\n"), scope);
   return { scope, canSwitch: scope.window.LoomaCanSwitchLine };
 }
+
+test("switching lines cannot replace an open Dot page, a held draft or an uncertain send", () => {
+  const { scope, canSwitch } = page();
+  assert.equal(canSwitch(true), true);
+  let protectedState = true;
+  scope.dotPage = { protected: () => protectedState };
+  assert.equal(canSwitch(), false);
+  assert.equal(canSwitch(true), false);
+  protectedState = false;
+  assert.equal(canSwitch(), true);
+});
 
 test("the native switch probe returns only a boolean and protects hidden drafts, even whitespace and files", () => {
   const { scope, canSwitch } = page();

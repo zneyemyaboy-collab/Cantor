@@ -39,7 +39,7 @@ export function renderOnboardingWelcomeHtml({ profiles = [], threads = [] } = {}
   if (!isFirstRunNeedsOnboarding({ profiles, threads })) return "";
   return `
     <section class="onboarding-welcome-card" aria-label="新手连接 AI 引擎引导">
-      <h3>欢迎使用 RemoDeck — 先连接一个 AI 引擎即可开始</h3>
+      <h3>欢迎使用 Cantor — 先连接一个 AI 引擎即可开始</h3>
       <p>无需手动配置终端或切换客户端。支持在应用内一键安装、登录或填写 API Key：<strong>Codex</strong>、<strong>Claude Code（支持 API）</strong>、<strong>Antigravity (agy)</strong>、Grok、Qoder 与 ZCode，所有凭据仍保存在官方原生目录中。</p>
       <div class="engine-card-actions">
         <button type="button" class="btn-primary btn-sm" data-open-engine-connect>立即安装并登录 AI 引擎</button>

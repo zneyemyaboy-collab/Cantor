@@ -1,4 +1,6 @@
-# RemoDeck（原 Agent Control · 简体中文文档入口）
+> [Cantor 安装与手机配对](../README.md) · 电脑端基于 [RemoDeck](https://github.com/guuguo/remodeck)。
+
+# Cantor · 简体中文文档入口
 
 > 简体中文文档现已设为本仓库默认首页，请前往 👉 **[README.md（简体中文完整文档）](README.md)**
 

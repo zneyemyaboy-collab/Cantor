@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { statSync } from "node:fs";
 import os from "node:os";
 import { resolve } from "node:path";
 import {
@@ -152,6 +153,8 @@ export class CodexAppServerClient extends EventEmitter {
   #lineChunks = [];
   #stderrTail = [];
   #closed = false;
+  #mcpConfigStamp = null;
+  #mcpReload = null;
 
   constructor({
     codexHome = "",
@@ -208,6 +211,7 @@ export class CodexAppServerClient extends EventEmitter {
       },
       { platform: this.#platform },
     );
+    this.#mcpConfigStamp = this.#configStamp();
     const proc = this.#spawnImpl(prepared.command, prepared.args, prepared.options);
     this.#process = proc;
     this.#lineChunks = [];
@@ -237,6 +241,34 @@ export class CodexAppServerClient extends EventEmitter {
       capabilities: { experimentalApi: true },
     });
     this.#writeLine({ method: "initialized", params: {} });
+  }
+
+  #configStamp() {
+    if (!this.#codexHome || this.#platform !== "win32") return null;
+    try {
+      const stat = statSync(resolve(this.#codexHome, "config.toml"), { bigint: true });
+      return stat.isFile() ? [stat.ino, stat.size, stat.mtimeNs].join(":") : null;
+    } catch (error) {
+      return error.code === "ENOENT" ? "missing" : null;
+    }
+  }
+
+  // The desktop can refresh its MCP configuration while the phone keeps a
+  // long-lived app-server open. Ask that same server to reload at a turn
+  // boundary. Never copy connection details, restart a writer, or replay input.
+  async refreshDesktopToolsIfChanged() {
+    if (this.#closed || !this.isConnected || !this.#ready) return false;
+    if (this.#mcpReload) return this.#mcpReload;
+    const stamp = this.#configStamp();
+    if (stamp === null || stamp === this.#mcpConfigStamp) return false;
+    const proc = this.#process;
+    this.#mcpReload = this.#ready.then(async () => {
+      if (this.#closed || this.#process !== proc) return false;
+      await this.#sendRequest("config/mcpServer/reload", {}, 4000);
+      if (this.#process === proc) this.#mcpConfigStamp = stamp;
+      return true;
+    }).catch(() => false).finally(() => { this.#mcpReload = null; });
+    return this.#mcpReload;
   }
 
   #onStdout(chunk) {

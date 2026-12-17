@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "Cantor · Dot",
+  "description": "将你选定的单个 ChatGPT Dot 对话连接到已配对的 Cantor。仅传送本次对话的文字。",
+  "version": "0.2.0",
+  "minimum_chrome_version": "116",
+  "incognito": "not_allowed",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA70lzb+dKUchvOrPLBrG6XnQTCMpX71Z4T9KF/neJFc5Rcg4GmQLx2+riMV26r9HUBMryPhGgnJPZDIby0wBTAywKb0F/jQvfvCAs/Xhkv237tmedLjeC5L45orr6TP8OQO+coKlJ0Uo6Ijjqg5SS6I//u2Sx9PNu1ColKSZNtKBPMBxtBV0Dfh6EZWV0SgmEJNvnnbu0tnkJooQu1y2mI3NRTc0r79KOyNWUdSS+XqyEgi4SotyDLSSmxL3zoN8oajmun2+40hGR7VARFJDXOvAoFq+aBrgYzqfACHgvbXHdFQ+/IgskA7p3fe0IysrEFftyzDRnl4fVJOVQnuNbNwIDAQAB",
+  "permissions": ["activeTab", "scripting", "nativeMessaging"],
+  "commands": {
+    "reserve-current-dot": {
+      "suggested_key": { "windows": "Ctrl+Shift+Y" },
+      "description": "在当前 ChatGPT Dot 标签页预留手机配对"
+    }
+  },
+  "background": { "service_worker": "worker.js", "type": "module" },
+  "action": { "default_popup": "panel.html", "default_title": "Cantor · 连接此 Dot" },
+  "content_security_policy": { "extension_pages": "script-src 'self'; object-src 'none'; connect-src 'none'; frame-src 'none'; base-uri 'none'" }
+}

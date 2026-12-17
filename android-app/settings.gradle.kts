@@ -20,5 +20,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "Looma"
+rootProject.name = "Cantor"
 include(":app")

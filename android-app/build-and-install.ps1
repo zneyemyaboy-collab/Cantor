@@ -10,7 +10,7 @@ if ($BuildOnly -and $InstallOnly) { throw '编译和安装模式不能同时指�
 $AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RootDir = Split-Path -Parent $AppDir
 $DistDir = Join-Path $RootDir 'dist'
-$OutApk = Join-Path $DistDir 'Cantor-android-v1.0.2.apk'
+$OutApk = Join-Path $DistDir 'Cantor-android-v1.2.0.apk'
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 # 自动探测 Android Studio 自带 JBR / SDK

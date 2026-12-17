@@ -159,7 +159,7 @@ test("normal updates still reload changed assets while preserving unsent drafts"
     c.elements.promptInput.value = draft;
     c.storage.set("agentControl.restartingForUpdate", JSON.stringify({ prevSha: "a" }));
     c.ready("new", { localSha: "b", uiVersion: "new-ui" });
-    assert.deepEqual(c.messages, [draft ? "RemoDeck 已更新完成" : "reload"]);
+    assert.deepEqual(c.messages, [draft ? "Cantor 已更新完成" : "reload"]);
     assert.equal(c.storage.size, 0);
   }
 });

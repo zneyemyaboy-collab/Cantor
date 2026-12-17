@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { bindMobileRealtime, isWeChatCaptureNetworkError, recoverWeChatCaptureResult } from "../public/mobile-realtime.js";
 
-function createHarness() {
+function createHarness(backgroundEnabled) {
   let time = 0;
   let nextTimer = 0;
   const timers = new Map();
@@ -20,6 +20,7 @@ function createHarness() {
   const control = bindMobileRealtime({
     document,
     window,
+    backgroundEnabled,
     now: () => time,
     setTimer: (fn, delay) => {
       const id = ++nextTimer;
@@ -100,6 +101,53 @@ test("a failed foreground probe cannot strand a stream lost while the phone was 
     assert.equal(t.states.at(-1), "online");
     assert.equal(t.notices.length, 0);
   }
+});
+
+test("native background notifications restore a broken stream with backoff and no foreground warnings", async () => {
+  let allowed=true;
+  const t=createHarness(()=>allowed);
+  t.created[0].emit("ready",{bootId:"one"});
+  t.document.visibilityState="hidden";
+  t.document.dispatchEvent(new Event("visibilitychange"));
+  t.created[0].emit("error");
+  t.window.dispatchEvent(new Event("online"));
+  await t.advance(4999);
+  assert.equal(t.created.length,1);
+  await t.advance(1);
+  assert.equal(t.created.length,2);
+  t.created[1].emit("error");
+  await t.advance(9999);
+  assert.equal(t.created.length,2);
+  await t.advance(1);
+  assert.equal(t.created.length,3);
+  t.created[2].emit("ready",{bootId:"one"});
+  assert.equal(t.states.at(-1),"online");
+  assert.equal(t.probes,0);
+  assert.deepEqual(t.notices,[]);
+  t.created[2].emit("error");
+  allowed=false;
+  await t.advance(60000);
+  assert.equal(t.created.length,3);
+});
+
+test("native background skips retries offline, reconnects on the online event, and drops stale events", async () => {
+  const t=createHarness(()=>true);
+  t.created[0].emit("ready",{bootId:"one"});
+  t.window.navigator={onLine:false};
+  t.document.visibilityState="hidden";
+  t.document.dispatchEvent(new Event("visibilitychange"));
+  t.window.dispatchEvent(new Event("offline"));
+  await t.advance(60000);
+  assert.equal(t.created.length,1);
+  t.window.navigator.onLine=true;
+  t.window.dispatchEvent(new Event("online"));
+  await t.advance(5001);
+  assert.equal(t.created.length,2);
+  t.created[0].emit("ready",{bootId:"old"});
+  assert.equal(t.states.at(-1),"reconnecting");
+  t.created[1].emit("ready",{bootId:"one"});
+  assert.equal(t.states.at(-1),"online");
+  assert.deepEqual(t.notices,[]);
 });
 
 test("one failed foreground HTTP check does not tear down a recently active stream", async () => {

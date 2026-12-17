@@ -9,11 +9,13 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { ConnectionProfile, ConnectionStore, matchesProfile, profileBase } from '../model/ConnectionStore';
 import { Downloads } from '../model/Downloads';
+import { CantorPush } from '../model/CantorPush';
 import { LinePalette, lineDescription, lineTitle } from '../model/LinePalette';
 import { findHealthyAlternate, lineKind, navigationUrl, probeLine } from '../model/LineHealth';
 
 const WEB_LOG_DOMAIN = 0x0000;
 const WEB_LOG_TAG = 'AgentRemoteWeb';
+const NOTICE_LOG_TAG = 'CantorNotice';
 
 interface LegacyDownload {
   name: string;
@@ -23,6 +25,7 @@ interface LegacyDownload {
 interface NativeNoticePayload {
   id?: string;
   kind?: string;
+  via?: string;
   severity?: string;
   title?: string;
   body?: string;
@@ -41,7 +44,7 @@ class HarmonyBridgeProxy {
   private onDownload: (url: string, fileName: string) => void;
   private onRequestNotifyPerm: () => void;
   private onGetNotifyPerm: () => string;
-  private onShowNotify: (payloadJson: string) => void;
+  private onShowNotify: (payloadJson: string) => boolean;
   private onConsumeShare: () => string;
   private onReadShareChunk: (token: string, offset: number, length: number) => string;
   private onReleaseShareFiles: (tokensJson: string) => void;
@@ -56,7 +59,7 @@ class HarmonyBridgeProxy {
     onDownload: (url: string, fileName: string) => void,
     onRequestNotifyPerm: () => void,
     onGetNotifyPerm: () => string,
-    onShowNotify: (payloadJson: string) => void,
+    onShowNotify: (payloadJson: string) => boolean,
     onConsumeShare: () => string,
     onReadShareChunk: (token: string, offset: number, length: number) => string,
     onReleaseShareFiles: (tokensJson: string) => void
@@ -116,8 +119,15 @@ class HarmonyBridgeProxy {
     return this.onGetNotifyPerm();
   }
 
-  showNotification(payloadJson: string): void {
-    this.onShowNotify(payloadJson);
+  showNotification(payloadJson: string): boolean {
+    return this.onShowNotify(payloadJson);
+  }
+
+  recordNoticeStage(stage: string): void {
+    // Never write message text, conversation identifiers or URLs to the log.
+    if (['ready0','ready1','ready2','online','down','rxDot','rxLegacy','rxTest','rxApproval','rxOther'].includes(stage)) {
+      hilog.info(WEB_LOG_DOMAIN, NOTICE_LOG_TAG, 'web %{public}s', stage);
+    }
   }
 
   consumePendingShare(): string {
@@ -144,6 +154,9 @@ struct Index {
   private base64Helper: util.Base64Helper = new util.Base64Helper();
 
   private store: ConnectionStore = new ConnectionStore();
+  private push: CantorPush = new CantorPush();
+  private checkingPush: boolean = false;
+  @State pushStatus: string = '';
   private webController: webview.WebviewController = new webview.WebviewController();
   private downloadDelegate: webview.WebDownloadDelegate = new webview.WebDownloadDelegate();
   private downloads: Downloads = new Downloads();
@@ -155,7 +168,9 @@ struct Index {
   private pickerPending: boolean = false;
   private downloadPickerQueue: Promise<void> = Promise.resolve();
   private pageGeneration: number = 0;
-  private nextNotificationId: number = 1000;
+  private noticeGeneration: number = 0;
+  private noticeRetry: number = -1;
+  private nextNotificationId: number = 1000 + (Date.now() % 1000000000);
   private webAttached: boolean = false;
   private linePageVisible: boolean = false;
   private lineCheckTimer: number = -1;
@@ -227,7 +242,7 @@ struct Index {
     (url: string, fileName: string) => { this.startMediaDownload(url, fileName); },
     () => { this.requestNotificationEnable(); },
     () => { return this.getNotificationPermissionState(); },
-    (payloadJson: string) => { this.publishNativeNotification(payloadJson); },
+    (payloadJson: string) => { return this.publishNativeNotification(payloadJson); },
     () => { return this.consumePendingSharePayload(); },
     (token: string, offset: number, length: number) => { return this.readStagedSharedFileChunk(token, offset, length); },
     (tokensJson: string) => { this.releaseStagedSharedFiles(tokensJson); }
@@ -369,17 +384,42 @@ struct Index {
     }
   }
 
-  private deliverPendingThreadToWeb(): void {
+  private deliverPendingThreadToWeb(attempt: number = 0): void {
+    if (this.noticeRetry !== -1) {
+      clearTimeout(this.noticeRetry);
+      this.noticeRetry = -1;
+    }
+    const nonce = ++this.noticeGeneration;
     const tid = this.pendingThreadId.trim();
-    if (tid.length === 0 || !this.webAttached || this.currentPageUrl === '' || this.currentPageUrl === 'about:blank') {
+    if (tid.length === 0 || !this.webAttached || !this.pageLoaded || !this.activeProfile ||
+        this.currentPageUrl.split(/[?#]/)[0] !== profileBase(this.activeProfile) + '/m') {
       return;
     }
-    this.pendingThreadId = '';
-    const script = `window.LoomaOpenThread && window.LoomaOpenThread(${JSON.stringify(tid)});`;
+    // A cold-start Want can arrive before the mobile module registers its
+    // handlers. Wait for the matching shell, without polling any chat data.
+    const generation = this.pageGeneration;
+    const retry = (): void => {
+      if (nonce !== this.noticeGeneration || generation !== this.pageGeneration ||
+          tid !== this.pendingThreadId || attempt >= 30) return;
+      this.noticeRetry = setTimeout(() => {
+        this.noticeRetry = -1;
+        this.deliverPendingThreadToWeb(attempt + 1);
+      }, 350);
+    };
+    const script = "typeof window.LoomaOpenThread === 'function' ? " +
+      "(window.LoomaOpenThread(" + JSON.stringify(tid) + ") === false ? 0 : 1) : 0";
     try {
-      this.webController.runJavaScript(script).catch(() => {});
+      this.webController.runJavaScript(script).then((result: string) => {
+        if (nonce !== this.noticeGeneration || generation !== this.pageGeneration || tid !== this.pendingThreadId) return;
+        if (result === '1') {
+          if (tid.startsWith('cantor-dot')) hilog.info(WEB_LOG_DOMAIN, NOTICE_LOG_TAG, 'Dot route delivered');
+          this.pendingThreadId = '';
+        } else {
+          retry();
+        }
+      }).catch(() => { retry(); });
     } catch {
-      // Ignore JS bridge errors if WebView is navigating.
+      retry();
     }
   }
 
@@ -403,15 +443,33 @@ struct Index {
     }
   }
 
+  private refreshPush(ask: boolean = false): void {
+    if (this.checkingPush) return;
+    const ctx = this.getAbilityContext();
+    if (!this.push.supported(ctx)) return;
+    this.checkingPush = true;
+    if (ask) this.pushStatus = '正在检查华为推送…';
+    this.push.start(ctx, ask).then((status: string) => {
+      this.pushStatus = status;
+      if (ask) this.notifyWebNotificationPermission(this.getNotificationPermissionState());
+    }).catch(() => {
+      this.pushStatus = '华为推送暂时不可用';
+    }).finally(() => {
+      this.checkingPush = false;
+    });
+  }
+
   private requestNotificationEnable(): void {
     try {
       const ctx = this.getAbilityContext();
       notificationManager.isNotificationEnabled().then((enabled: boolean) => {
         if (enabled) {
+          this.refreshPush();
           this.notifyWebNotificationPermission('granted');
           return;
         }
         notificationManager.requestEnableNotification(ctx).then(() => {
+          this.refreshPush();
           this.notifyWebNotificationPermission('granted');
         }).catch((err: BusinessError) => {
           hilog.warn(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'requestEnableNotification failed: %{public}d %{public}s', err.code, err.message);
@@ -427,32 +485,72 @@ struct Index {
     }
   }
 
-  private publishNativeNotification(payloadJson: string): void {
+  private async postNotice(req: notificationManager.NotificationRequest, kind: string, via: string): Promise<void> {
+    try {
+      await notificationManager.publish(req);
+    } catch (error) {
+      // Use the same ID after a transient failure, so a retry can only
+      // replace this notice. Never request permissions from the background.
+      const err = error as BusinessError;
+      hilog.warn(WEB_LOG_DOMAIN, NOTICE_LOG_TAG, 'retry %{public}s %{public}d', kind, err.code);
+      await new Promise<void>((resolve) => { setTimeout(resolve, 1200); });
+      try {
+        if (!notificationManager.isNotificationEnabledSync()) return;
+        await notificationManager.publish(req);
+      } catch (retryError) {
+        const detail = retryError as BusinessError;
+        hilog.warn(WEB_LOG_DOMAIN, NOTICE_LOG_TAG, 'failed %{public}s %{public}d', kind, detail.code);
+        return;
+      }
+    }
+    hilog.info(WEB_LOG_DOMAIN, NOTICE_LOG_TAG, 'published %{public}s %{public}s', kind, via);
+    try {
+      const active = await notificationManager.getActiveNotifications();
+      const present = active.some((n: notificationManager.NotificationRequest) => n.id === req.id);
+      hilog.info(WEB_LOG_DOMAIN, NOTICE_LOG_TAG, 'active %{public}s %{public}d', kind, present ? 1 : 0);
+    } catch {
+      hilog.warn(WEB_LOG_DOMAIN, NOTICE_LOG_TAG, 'active unknown');
+    }
+  }
+
+  private publishNativeNotification(payloadJson: string): boolean {
     let payload: NativeNoticePayload = {};
     try {
       payload = JSON.parse(payloadJson) as NativeNoticePayload;
     } catch {
-      return;
+      return false;
     }
+    const kind = payload.kind === 'attention' ? 'dot' : payload.kind === 'approval_required' ? 'approval' :
+      payload.kind === 'test' ? 'test' : 'other';
+    const via = payload.via === 'stream' ? 'stream' : payload.via === 'catchup' ? 'catchup' :
+      payload.via === 'legacy' ? 'legacy' : 'local';
+    hilog.info(WEB_LOG_DOMAIN, NOTICE_LOG_TAG, 'bridge %{public}s %{public}s', kind, via);
     try {
       if (!notificationManager.isNotificationEnabledSync()) {
-        return;
+        hilog.warn(WEB_LOG_DOMAIN, NOTICE_LOG_TAG, 'disabled');
+        return false;
       }
     } catch {
-      return;
+      hilog.warn(WEB_LOG_DOMAIN, NOTICE_LOG_TAG, 'permission unknown');
+      return false;
     }
 
-    const title = (payload.title && payload.title.trim().length > 0) ? payload.title.trim() : 'Cantor 通知';
-    const body = (payload.body && payload.body.trim().length > 0) ? payload.body.trim() : '请打开 Cantor 查看任务状态';
-    const threadId = payload.threadId ? payload.threadId.trim() : '';
-    const isUrgent = payload.severity === 'urgent' || payload.kind === 'approval_required' || payload.kind === 'model_issue';
+    const attention = payload.kind === 'attention';
+    const title = attention ? 'Cantor · Dot' :
+      (payload.title && payload.title.trim().length > 0) ? payload.title.trim() : 'Cantor 通知';
+    const body = attention ? '有一条重要消息，点此查看并与 Dot 对话。' :
+      (payload.body && payload.body.trim().length > 0) ? payload.body.trim() : '请打开 Cantor 查看任务状态';
+    const noticeId = payload.id || '';
+    const threadId = attention ? (/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}-[0-9]{1,10}$/.test(noticeId)
+      ? 'cantor-dot:' + noticeId : 'cantor-dot') : payload.threadId ? payload.threadId.trim() : '';
+    const isUrgent = attention || payload.severity === 'urgent' || payload.kind === 'approval_required' || payload.kind === 'model_issue';
     const slotType = isUrgent
       ? notificationManager.SlotType.SOCIAL_COMMUNICATION
       : notificationManager.SlotType.SERVICE_INFORMATION;
     const notifId = ++this.nextNotificationId;
 
     const ctx = this.getAbilityContext();
-    const bundleName = ctx.abilityInfo ? ctx.abilityInfo.bundleName : 'com.agentremote.harmony';
+    const bundleName = ctx.abilityInfo ? ctx.abilityInfo.bundleName : 'com.agentremote.cantor';
     const wantParams: Record<string, Object> = {};
     if (threadId.length > 0) {
       wantParams['openThreadId'] = threadId;
@@ -486,9 +584,7 @@ struct Index {
             }
           }
         };
-        notificationManager.publish(req).catch((err: BusinessError) => {
-          hilog.warn(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'publish notification failed: %{public}d %{public}s', err.code, err.message);
-        });
+        this.postNotice(req, kind, via);
       }).catch(() => {
         const fallbackReq: notificationManager.NotificationRequest = {
           id: notifId,
@@ -502,9 +598,10 @@ struct Index {
             }
           }
         };
-        notificationManager.publish(fallbackReq).catch(() => {});
+        this.postNotice(fallbackReq, kind, via);
       });
     });
+    return true;
   }
 
   private clearSplashTimers(): void {
@@ -668,6 +765,11 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.noticeGeneration++;
+    if (this.noticeRetry !== -1) {
+      clearTimeout(this.noticeRetry);
+      this.noticeRetry = -1;
+    }
     this.onPageHide();
     this.clearWebExport();
     this.clearSplashTimers();
@@ -683,12 +785,15 @@ struct Index {
   }
 
   onPageShow(): void {
+    hilog.info(WEB_LOG_DOMAIN, NOTICE_LOG_TAG, 'page visible');
+    this.refreshPush();
     this.linePageVisible = true;
     if (this.activeProfile !== null && !this.pageLoaded && !this.loadErrorMessage) this.watchNavigation();
     this.scheduleLineCheck(0);
   }
 
   onPageHide(): void {
+    hilog.info(WEB_LOG_DOMAIN, NOTICE_LOG_TAG, 'page hidden');
     this.linePageVisible = false;
     this.clearNavigationTimer();
     this.lineCheckEpoch++;
@@ -903,6 +1008,7 @@ struct Index {
 
   aboutToAppear(): void {
     const context = this.getAbilityContext();
+    this.refreshPush();
     this.store.init(context);
     this.profiles = this.store.loadProfiles();
     if (this.pendingPairUrl.trim().length > 0) {
@@ -1350,6 +1456,7 @@ struct Index {
                   'requestNotificationPermission',
                   'getNotificationPermission',
                   'showNotification',
+                  'recordNoticeStage',
                   'consumePendingShare',
                   'readSharedFileChunk',
                   'releaseSharedFiles'
@@ -1630,6 +1737,25 @@ struct Index {
   }
 
   @Builder
+  PushStatusRow() {
+    if (this.pushStatus) {
+      Row({ space: 8 }) {
+        Text(this.pushStatus)
+          .fontSize(13)
+          .fontColor(this.palette.muted)
+          .layoutWeight(1)
+        Button('检查通知')
+          .height(40)
+          .fontSize(14)
+          .fontColor(this.palette.accent)
+          .backgroundColor(Color.Transparent)
+          .onClick(() => { this.refreshPush(true); })
+      }
+      .width('100%')
+    }
+  }
+
+  @Builder
   WelcomeView() {
     Column({ space: 22 }) {
       Blank().layoutWeight(1)
@@ -1692,6 +1818,7 @@ struct Index {
       }
       .width('100%')
 
+      this.PushStatusRow()
       Blank().layoutWeight(1.2)
     }
     .width('100%')
@@ -1842,6 +1969,7 @@ struct Index {
           }
           .width('100%')
 
+          this.PushStatusRow()
           if (this.profiles.length > 0) {
             Column({ space: 8 }) {
               ForEach(this.profiles, (item: ConnectionProfile) => {

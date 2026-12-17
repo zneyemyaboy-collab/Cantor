@@ -73,6 +73,9 @@ class LoomaJsBridge(
     private val onReload: () -> Unit,
     private val onLabel: () -> String,
     private val onTheme: (Boolean) -> Unit,
+    private val onNoticesEnabled: (Boolean) -> Unit,
+    private val onPalette: (Boolean, String) -> Unit,
+    private val onBlock: (String, String, Double, String) -> Boolean,
     private val onDownload: (String, String) -> Unit,
     private val onRequestNotificationPermission: () -> Unit,
     private val onGetNotificationPermission: () -> String,
@@ -95,6 +98,16 @@ class LoomaJsBridge(
 
     @JavascriptInterface
     fun syncTheme(isDark: Boolean) = onTheme(isDark)
+
+    @JavascriptInterface
+    fun syncNoticesEnabled(enabled: Boolean) = onNoticesEnabled(enabled)
+
+    @JavascriptInterface
+    fun syncPalette(isDark: Boolean, colors: String) = onPalette(isDark, colors)
+
+    @JavascriptInterface
+    fun saveFileBlock(id: String, action: String, offset: Double, value: String): Boolean =
+        onBlock(id, action, offset, value)
 
     @JavascriptInterface
     fun downloadFile(url: String, fileName: String) = onDownload(url, fileName)
@@ -176,6 +189,143 @@ class MainActivity : AppCompatActivity() {
     private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
     private var pendingFileGeneration: Int = 0
 
+    private val activeExport = java.util.concurrent.atomic.AtomicReference<VerifiedExport?>()
+    private val exportWorker = Executors.newSingleThreadExecutor()
+    private var pickerOwner: VerifiedExport? = null
+    private val expireExport = Runnable { cancelExport() }
+
+    private fun pairedPage(): Boolean {
+        val profile = activeProfile ?: return false
+        return !isPageLoading && currentPageUrl.substringBefore('?').substringBefore('#') == profileBase(profile) + "/m"
+    }
+
+    private fun cancelExport() {
+        mainHandler.removeCallbacks(expireExport)
+        activeExport.getAndSet(null)?.discard()
+    }
+
+    private fun receipt(job: VerifiedExport, state: String, next: Long) {
+        mainHandler.post {
+            if (activeExport.get() !== job) return@post
+            mainHandler.removeCallbacks(expireExport)
+            if (state != "next") cancelExport() else mainHandler.postDelayed(expireExport, 60_000)
+            if (pageGeneration != job.generation || !pairedPage() || isDestroyed) return@post
+            webView.evaluateJavascript(
+                "window.LoomaFileSaveAck?.('${job.id}','$state',$next)", null
+            )
+        }
+    }
+
+    private val saveDocument = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        val job = pickerOwner ?: return@registerForActivityResult
+        pickerOwner = null
+        if (activeExport.get() !== job || pageGeneration != job.generation || !pairedPage()) {
+            if (activeExport.get() === job) cancelExport()
+            return@registerForActivityResult
+        }
+        if (uri == null || uri.scheme != "content") {
+            receipt(job, "cancelled", 0)
+            return@registerForActivityResult
+        }
+        exportWorker.execute {
+            val ok = runCatching {
+                check(activeExport.get() === job)
+                requireNotNull(contentResolver.openOutputStream(uri, "wt")).use { job.copyTo(it) }
+                // Cloud documents need not expose a length. Check it when supplied.
+                contentResolver.openAssetFileDescriptor(uri, "r")?.use {
+                    if (it.length >= 0L) check(it.length == job.total)
+                }
+            }.isSuccess
+            receipt(job, if (ok) "saved" else "failed", job.total)
+        }
+    }
+
+    // @JavascriptInterface runs off the UI thread. Only the picker and the
+    // acknowledgement run on main; transfer exactly one bounded block per ack.
+    private fun handleFileBlock(id: String, action: String, offset: Double, value: String): Boolean {
+        if (!pairedPage() || !offset.isFinite() || offset < 0 || offset > 9007199254740991.0 ||
+            offset.toLong().toDouble() != offset || isDestroyed) return false
+        val generation = pageGeneration
+        val pos = offset.toLong()
+        if (action == "start") {
+            if (activeExport.get() != null) return false
+            val job = runCatching { VerifiedExport.start(File(cacheDir, "exports"), id, generation, pos, value) }
+                .getOrNull() ?: return false
+            if (!activeExport.compareAndSet(null, job)) { job.discard(); return false }
+            if (generation != pageGeneration || !pairedPage()) { cancelExport(); return false }
+            mainHandler.postDelayed(expireExport, 60_000)
+            return true
+        }
+        val job = activeExport.get() ?: return false
+        if (job.id != id || job.generation != generation) return false
+        return try {
+            when (action) {
+                "part" -> receipt(job, "next", job.append(pos, value))
+                "cancel" -> cancelExport()
+                "save" -> {
+                    job.seal(pos)
+                    mainHandler.removeCallbacks(expireExport)
+                    mainHandler.post {
+                        if (activeExport.get() !== job) return@post
+                        if (pickerOwner != null || !pairedPage() || pageGeneration != generation || isDestroyed) {
+                            receipt(job, "failed", 0)
+                        } else {
+                            pickerOwner = job
+                            mainHandler.postDelayed(expireExport, 305_000)
+                            runCatching { saveDocument.launch(job.name) }.onFailure {
+                                pickerOwner = null
+                                receipt(job, "failed", 0)
+                            }
+                        }
+                    }
+                }
+                else -> return false
+            }
+            true
+        } catch (_: Exception) {
+            if (activeExport.compareAndSet(job, null)) job.discard()
+            false
+        }
+    }
+
+    private var noticesEnabled = false
+    private var palette: List<Int> = emptyList()
+
+    private fun mayNavigate(manual: Boolean, run: () -> Unit) {
+        if (activeProfile == null || currentPageUrl.isBlank()) { run(); return }
+        val generation = pageGeneration
+        val epoch = lineCheckEpoch
+        var settled = false
+        fun resolve(ok: Boolean) {
+            if (settled) return
+            settled = true
+            if (generation != pageGeneration || isDestroyed || (!manual && epoch != lineCheckEpoch)) return
+            if (ok && activeExport.get() == null && pendingFileCallback == null) run()
+            else if (manual) Toast.makeText(this, "请先处理草稿、待确认操作或文件传输", Toast.LENGTH_SHORT).show()
+            else scheduleLineCheck(5000L)
+        }
+        mainHandler.postDelayed({ resolve(false) }, 1250)
+        val js = "typeof window.LoomaCanSwitchLine==='function' ? window.LoomaCanSwitchLine($manual)===true : " +
+            "(!window.LoomaOpenThread && !Array.from(document.querySelectorAll('textarea')).some(e=>e.value))"
+        runCatching { webView.evaluateJavascript(js) { resolve(it == "true") } }.onFailure { resolve(false) }
+    }
+
+    private fun watchNavigation(generation: Int) {
+        mainHandler.postDelayed({
+            if (generation != pageGeneration || isDestroyed || !lineMonitoring || !isPageLoading) return@postDelayed
+            mayNavigate(false) {
+                if (generation == pageGeneration && isPageLoading) {
+                    webView.stopLoading()
+                    isPageLoading = false
+                    noteNavigationFailure()
+                    showOfflineOverlay("连接超时，正在重新检查线路")
+                }
+            }
+        }, 24_000)
+    }
+
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -223,7 +373,7 @@ class MainActivity : AppCompatActivity() {
         setupBackNavigation()
 
         profiles = store.loadProfiles()
-        val incomingThread = intent?.getStringExtra(EXTRA_THREAD_ID)?.trim().orEmpty()
+        val incomingThread = notificationTarget(intent)
         if (incomingThread.isNotEmpty()) {
             pendingThreadId = incomingThread
         }
@@ -247,7 +397,7 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        val incomingThread = intent.getStringExtra(EXTRA_THREAD_ID)?.trim().orEmpty()
+        val incomingThread = notificationTarget(intent)
         if (incomingThread.isNotEmpty()) {
             pendingThreadId = incomingThread
             deliverPendingThreadToWeb()
@@ -265,6 +415,8 @@ class MainActivity : AppCompatActivity() {
         super.onStart()
         lineMonitoring = true
         scheduleLineCheck(0)
+        if (isPageLoading) watchNavigation(pageGeneration)
+        deliverPendingThreadToWeb()
     }
 
     override fun onStop() {
@@ -280,12 +432,23 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         exitFullScreenCustomView()
+        cancelExport()
+        exportWorker.shutdownNow()
         lineProbeExecutor.shutdownNow()
         shareExecutor.shutdownNow()
         mainHandler.removeCallbacksAndMessages(null)
         releaseSplashPlayer()
         webView.destroy()
         super.onDestroy()
+    }
+
+    private fun notificationTarget(intent: Intent?): String {
+        val expected = intent?.getStringExtra("noticeProfile")
+        if (expected != null && store.getActiveProfileId() != expected) {
+            Toast.makeText(this, "请先切回收到通知的电脑线路", Toast.LENGTH_SHORT).show()
+            return ""
+        }
+        return intent?.getStringExtra(EXTRA_THREAD_ID)?.trim().orEmpty()
     }
 
     private fun extractPairUrl(intent: Intent?): String {
@@ -375,7 +538,6 @@ class MainActivity : AppCompatActivity() {
         val settings = wv.settings
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
-        settings.databaseEnabled = true
         settings.allowFileAccess = false
         settings.allowContentAccess = true
         settings.mediaPlaybackRequiresUserGesture = false
@@ -405,6 +567,26 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             },
+            onNoticesEnabled = { enabled ->
+                val generation = pageGeneration
+                mainHandler.post {
+                    val p = activeProfile
+                    if (p != null && generation == pageGeneration && matchesProfile(p, currentPageUrl)) {
+                        noticesEnabled = enabled
+                        DotAlerts.refresh(applicationContext, p.id, enabled)
+                    }
+                }
+            },
+            onPalette = { dark, spec ->
+                if (spec.matches(Regex("#[0-9a-fA-F]{6}(,#[0-9a-fA-F]{6}){5}"))) {
+                    mainHandler.post {
+                        palette = spec.split(',').map { Color.parseColor(it) }
+                        isDarkTheme = dark
+                        if (splashDismissed) applySystemBars(dark, false)
+                    }
+                }
+            },
+            onBlock = ::handleFileBlock,
             onDownload = { url, fileName -> mainHandler.post { startNativeDownload(url, fileName) } },
             onRequestNotificationPermission = { mainHandler.post { requestNativeNotificationPermission() } },
             onGetNotificationPermission = { getNativeNotificationPermission() },
@@ -446,7 +628,9 @@ class MainActivity : AppCompatActivity() {
                     return
                 }
                 pageGeneration += 1
+                cancelExport()
                 isPageLoading = true
+                watchNavigation(pageGeneration)
                 if (!url.isNullOrEmpty()) currentPageUrl = url
             }
 
@@ -705,9 +889,7 @@ class MainActivity : AppCompatActivity() {
             offlineAltBtn = pillButton("切换备用线路", primary = false) {
                 val alt = findAlternateProfile()
                 if (alt != null) {
-                    store.setActiveProfile(alt.id)
-                    profiles = store.loadProfiles()
-                    connectToProfile(alt, forcePairUrl = false)
+                    mayNavigate(true) { connectToProfile(alt, forcePairUrl = false) }
                 }
             }.apply {
                 visibility = View.GONE
@@ -973,7 +1155,7 @@ class MainActivity : AppCompatActivity() {
             dark -> "#141413"
             else -> "#FAF9F5"
         }
-        val color = Color.parseColor(bgHex)
+        val color = if (splashMode) Color.parseColor(bgHex) else palette.firstOrNull() ?: Color.parseColor(bgHex)
         @Suppress("DEPRECATION")
         window.statusBarColor = color
         @Suppress("DEPRECATION")
@@ -997,7 +1179,9 @@ class MainActivity : AppCompatActivity() {
         tryDismissSplash()
     }
 
-    private fun handleIncomingEndpoint(raw: String) {
+    private fun handleIncomingEndpoint(raw: String) = mayNavigate(true) { pairEndpoint(raw) }
+
+    private fun pairEndpoint(raw: String) {
         val profile = store.upsertFromUrl(raw)
         if (profile == null) {
             Toast.makeText(this, "未识别到有效的 http/https 配对链接", Toast.LENGTH_SHORT).show()
@@ -1075,6 +1259,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun connectToProfile(profile: ConnectionProfile, forcePairUrl: Boolean) {
         pageGeneration += 1
+        cancelExport()
+        if (activeProfile?.id != profile.id) {
+            noticesEnabled = false
+            if (activeProfile != null) pendingThreadId = ""
+        }
         activeProfile = profile
         lineLatencyMs = -1
         lineNavigationFailed = false
@@ -1127,10 +1316,12 @@ class MainActivity : AppCompatActivity() {
             lineLatencyMs = current.latencyMs
             if (current.lineId.isNotEmpty()) store.rememberLineId(profile.id, current.lineId)
             if (lineNavigationFailed && !isPageLoading) {
-                lineNavigationFailed = false
-                lineRecoveryDelayMs = minOf(lineRecoveryDelayMs * 2L, 15_000L)
-                reloadCurrentPage()
-                scheduleLineCheck(lineRecoveryDelayMs)
+                mayNavigate(false) {
+                    lineNavigationFailed = false
+                    lineRecoveryDelayMs = minOf(lineRecoveryDelayMs * 2L, 15_000L)
+                    reloadAllowedPage()
+                    scheduleLineCheck(lineRecoveryDelayMs)
+                }
                 return
             }
             if (!isPageLoading && !lineNavigationFailed) {
@@ -1163,7 +1354,7 @@ class MainActivity : AppCompatActivity() {
                 if (epoch != lineCheckEpoch) return@post
                 if (best == null) {
                     scheduleLineCheck(15_000L)
-                } else {
+                } else mayNavigate(false) {
                     val alternate = best.profile
                     store.rememberLineId(alternate.id, knownLineId)
                     store.setActiveProfile(alternate.id)
@@ -1188,7 +1379,9 @@ class MainActivity : AppCompatActivity() {
         webView.loadUrl(url, headers)
     }
 
-    private fun reloadCurrentPage() {
+    private fun reloadCurrentPage() = mayNavigate(true) { reloadAllowedPage() }
+
+    private fun reloadAllowedPage() {
         val profile = activeProfile ?: return
         val recover = offlineOverlay.visibility == View.VISIBLE
         offlineOverlay.visibility = View.GONE
@@ -1221,14 +1414,18 @@ class MainActivity : AppCompatActivity() {
         qrScanLauncher.launch(opts)
     }
 
+    private fun showToastNoticeSetup() {
+        Toast.makeText(this, "请先连接电脑，并开启 Cantor 通知和系统通知权限", Toast.LENGTH_LONG).show()
+    }
+
     private fun openLineManagerSheet() {
         val dialog = BottomSheetDialog(this)
         val dark = isDarkTheme
-        val sheetBg = Color.parseColor(if (dark) "#1C1B19" else "#FAF8F4")
-        val cardBg = Color.parseColor(if (dark) "#262421" else "#FFFFFF")
+        val sheetBg = palette.getOrNull(0) ?: Color.parseColor(if (dark) "#1C1B19" else "#FAF8F4")
+        val cardBg = palette.getOrNull(1) ?: Color.parseColor(if (dark) "#262421" else "#FFFFFF")
         val textMain = Color.parseColor(if (dark) "#ECEAE4" else "#1F1E1C")
         val textMuted = Color.parseColor(if (dark) "#9A948A" else "#7C766C")
-        val borderCol = Color.parseColor(if (dark) "#33302B" else "#E6DFD3")
+        val borderCol = palette.getOrNull(3) ?: Color.parseColor(if (dark) "#33302B" else "#E6DFD3")
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1260,6 +1457,23 @@ class MainActivity : AppCompatActivity() {
             ).apply { bottomMargin = dp(14) }
         })
 
+        activeProfile?.takeIf { it.origin.startsWith("https://") }?.let { profile ->
+            container.addView(android.widget.CheckBox(this).apply {
+                text = "此线路后台补收 Dot 提醒（系统定期检查）"
+                setTextColor(textMain)
+                isChecked = DotAlerts.enabled(context, profile.id)
+                setOnClickListener {
+                    if (isChecked && (!pairedPage() || !noticesEnabled ||
+                            getNativeNotificationPermission() != "granted" || store.getLineId(profile.id).isBlank())) {
+                        isChecked = false
+                        showToastNoticeSetup()
+                    } else {
+                        DotAlerts.select(applicationContext, if (isChecked) profile.id else null)
+                        isChecked = DotAlerts.enabled(context, profile.id)
+                    }
+                }
+            })
+        }
         container.addView(pillButton("扫码添加 / 更新线路", primary = true) {
             dialog.dismiss()
             launchQrScanner()
@@ -1323,7 +1537,7 @@ class MainActivity : AppCompatActivity() {
                     gravity = Gravity.CENTER_VERTICAL
                     background = GradientDrawable().apply {
                         setColor(cardBg)
-                        setStroke(dp(if (isCurrent) 2 else 1), if (isCurrent) Color.parseColor("#D97757") else borderCol)
+                        setStroke(dp(if (isCurrent) 2 else 1), if (isCurrent) (palette.getOrNull(4) ?: Color.parseColor("#D97757")) else borderCol)
                         cornerRadius = dp(14f)
                     }
                     setPadding(dp(14), dp(12), dp(10), dp(12))
@@ -1332,9 +1546,7 @@ class MainActivity : AppCompatActivity() {
                     ).apply { bottomMargin = dp(8) }
                     setOnClickListener {
                         dialog.dismiss()
-                        store.setActiveProfile(p.id)
-                        profiles = store.loadProfiles()
-                        connectToProfile(p, forcePairUrl = false)
+                        mayNavigate(true) { connectToProfile(p, forcePairUrl = false) }
                     }
                 }
                 val info = LinearLayout(this).apply {
@@ -1344,16 +1556,18 @@ class MainActivity : AppCompatActivity() {
                 val kindTag = lineKind(p)
                 info.addView(TextView(this).apply {
                     text = if (isCurrent) "● ${p.label}" else p.label
-                    setTextColor(if (isCurrent) Color.parseColor("#D97757") else textMain)
+                    setTextColor(if (isCurrent) (palette.getOrNull(4) ?: Color.parseColor("#D97757")) else textMain)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                     typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                     isSingleLine = true
+                    ellipsize = android.text.TextUtils.TruncateAt.END
                 })
                 info.addView(TextView(this).apply {
                     text = "$kindTag · " + (if (isCurrent && lineLatencyMs >= 0) "$lineLatencyMs ms · " else "") + profileBase(p)
                     setTextColor(textMuted)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                     isSingleLine = true
+                    ellipsize = android.text.TextUtils.TruncateAt.END
                 })
                 val del = TextView(this).apply {
                     text = "删除"
@@ -1361,6 +1575,10 @@ class MainActivity : AppCompatActivity() {
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     setPadding(dp(10), dp(6), dp(8), dp(6))
                     setOnClickListener {
+                        if (isCurrent) {
+                            Toast.makeText(this@MainActivity, "请先切换到其他线路", Toast.LENGTH_SHORT).show()
+                            return@setOnClickListener
+                        }
                         profiles = store.deleteProfile(p.id)
                         dialog.dismiss()
                         if (profiles.isEmpty()) showWelcomeState() else openLineManagerSheet()
@@ -1441,17 +1659,23 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun deliverPendingThreadToWeb() {
+    private var noticeGeneration = 0
+    private fun deliverPendingThreadToWeb(attempt: Int = 0) {
         val tid = pendingThreadId.trim()
-        if (tid.isEmpty() || !::webView.isInitialized) return
-        val current = webView.url.orEmpty()
-        if (current.isEmpty() || current == "about:blank") return
-        pendingThreadId = ""
+        if (tid.isEmpty() || !pairedPage() || isDestroyed) return
+        val generation = pageGeneration
+        val nonce = ++noticeGeneration
         val escaped = JSONObject.quote(tid)
-        webView.evaluateJavascript(
-            "window.LoomaOpenThread && window.LoomaOpenThread($escaped);",
-            null
-        )
+        val script = "typeof window.LoomaOpenThread==='function' && window.LoomaOpenThread($escaped)!==false"
+        webView.evaluateJavascript(script) { result ->
+            if (nonce != noticeGeneration || generation != pageGeneration || pendingThreadId != tid) return@evaluateJavascript
+            if (result == "true") pendingThreadId = ""
+            else if (attempt < 30) mainHandler.postDelayed({
+                if (nonce == noticeGeneration && generation == pageGeneration && pendingThreadId == tid) {
+                    deliverPendingThreadToWeb(attempt + 1)
+                }
+            }, 350L)
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -1463,13 +1687,20 @@ class MainActivity : AppCompatActivity() {
         val kind = obj.optString("kind", "task_completed")
         val severity = obj.optString("severity", "normal")
         val threadId = obj.optString("threadId", "").trim()
+        if (kind == "attention" && threadId.startsWith("cantor-dot:")) {
+            activeProfile?.let { runCatching { DotAlerts.post(this, it.id, threadId) } }
+            return
+        }
         val isUrgent = severity == "urgent" || kind == "approval_required" || kind == "model_issue"
         val channelId = if (isUrgent) CHANNEL_URGENT else CHANNEL_COMPLETED
         val notifId = ++nextNotificationId
 
         val tapIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            if (threadId.isNotEmpty()) putExtra(EXTRA_THREAD_ID, threadId)
+            if (threadId.isNotEmpty()) {
+                putExtra(EXTRA_THREAD_ID, threadId)
+                putExtra("noticeProfile", activeProfile?.id)
+            }
         }
         val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         val pendingIntent = PendingIntent.getActivity(this, notifId, tapIntent, piFlags)
@@ -1568,9 +1799,9 @@ class MainActivity : AppCompatActivity() {
             isAllCaps = false
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(Color.parseColor(if (primary) "#FFFFFF" else "#1F1E1C"))
+            setTextColor(if (primary) palette.getOrNull(5) ?: Color.WHITE else Color.parseColor("#1F1E1C"))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor(if (primary) "#D97757" else "#FFFFFF"))
+                setColor(if (primary) palette.getOrNull(4) ?: Color.parseColor("#D97757") else Color.WHITE)
                 if (!primary) setStroke(dp(1), Color.parseColor("#DFD8CB"))
                 cornerRadius = dp(14f)
             }
@@ -1583,7 +1814,7 @@ class MainActivity : AppCompatActivity() {
     private fun dp(v: Float): Float = v * resources.displayMetrics.density
 
     companion object {
-        private const val USER_AGENT = "Looma/1.0 (AgentRemote; Android; Mobile)"
+        private const val USER_AGENT = "Cantor/1.2.0 (AgentRemote; Android; Mobile)"
         private const val EXTRA_THREAD_ID = "openThreadId"
         private const val CHANNEL_URGENT = "looma_alerts_urgent"
         private const val CHANNEL_COMPLETED = "looma_alerts_completed"

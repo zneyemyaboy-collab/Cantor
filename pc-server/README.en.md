@@ -1,6 +1,8 @@
+> [Install Cantor and pair your phone](../README.md) · The desktop component builds on [RemoDeck](https://github.com/guuguo/remodeck). The reference below includes upstream demonstrations and installers. Use the root guide to install Cantor.
+
 [简体中文](README.md) · **English** · [日本語](README.ja.md) · [한국어](README.ko.md) · [繁體中文](README.zh-TW.md)
 
-<h1 align="center">RemoDeck</h1>
+<h1 align="center"><img src="../docs/assets/cantor-icon.png" alt="" width="64" /><br/>Cantor</h1>
 
 <p align="center">
   <strong>Replace multiple heavy AI clients with one ultra-lightweight desktop console</strong> <em>(formerly Agent Control)</em>.<br />
@@ -111,8 +113,8 @@ Linux supports a native GTK/WebKitGTK desktop window and a `systemd --user` serv
 
 **Prefer inspecting and running manually without curl-pipe?**
 ```bash
-git clone https://github.com/guuguo/remodeck.git
-cd remodeck
+git clone https://github.com/zneyemyaboy-collab/Cantor.git
+cd Cantor/pc-server
 npm install
 npm start
 ```

@@ -1,6 +1,8 @@
+> [Cantor 安裝與手機配對](../README.md) · 電腦端以 [RemoDeck](https://github.com/guuguo/remodeck) 為基礎。
+
 [简体中文](README.md) · [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [繁體中文](README.zh-TW.md)
 
-# RemoDeck
+# Cantor
 
 > *（原 Agent Control）* 在電腦與手機上統一檢視 **Codex**、**Claude Code**、**Antigravity**、**Grok**、**Qoder** 與 **ZCode** 的任務進度、隨時續跑對話與核准權限 —— 一行指令裝好即用，不改動原工具的任何設定與資料庫。
 

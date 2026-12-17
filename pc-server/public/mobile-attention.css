@@ -1,0 +1,34 @@
+#attentionPage { gap: 14px; padding: 12px var(--gutter) calc(28px + var(--safe-bottom)); color:var(--text); }
+#attentionPage [data-att] { color:var(--mint); background:var(--lift); border:1px solid var(--edge); border-radius:12px; min-height:40px; padding:0 13px; font:inherit; font-size:14px; }
+#attentionPage small,.att-hint,.att-info p,.att-meta { color:var(--text-secondary); font-size:13px; line-height:1.55; }
+#attentionPage small { display:block; margin-top:3px; }
+.att-top,.att-row,.att-meta,.att-tabs,.att-card footer,.att-pager { display:flex; align-items:center; gap:10px; }
+.att-top,.att-row { justify-content:space-between; }
+.att-top b { font-size:16px; }
+.att-top button,.att-row .switch-ctrl { flex:none; }
+.att-group,.att-card { border-radius:17px; background:var(--surface); border:1px solid var(--edge); padding:0 15px; }
+.att-row { padding:13px 0; }
+.att-row + .att-row { border-top:1px solid var(--edge); }
+.att-row strong { font-size:16px; font-weight:550; }
+.att-hint { padding:0 3px; }
+.att-tabs { gap:6px; }
+#attentionPage .att-tabs button { background:none; border:none; color:var(--text-secondary); }
+#attentionPage .att-tabs [aria-pressed="true"] { color:var(--mint); background:color-mix(in srgb,var(--mint) 10%,transparent); font-weight:600; }
+.att-card { padding:15px; overflow-wrap:anywhere; }
+.att-card h3 { margin:10px 0 5px; font-size:17px; font-weight:600; }
+.att-card p { margin:0; font-size:15px; line-height:1.55; }
+.att-meta b { color:var(--mint); }
+.att-meta time { margin-left:auto; }
+.att-card[data-state="notify"] .att-meta b { color:light-dark(#b13f19,#ffa785); }
+.att-card footer,.att-card details { margin-top:12px; }
+.att-watch { margin-top:12px; border-top:1px solid var(--edge); padding-top:6px; }
+.att-watch input { display:block; box-sizing:border-box; width:100%; padding:10px 11px; color:var(--text); background:var(--lift); border:1px solid var(--edge); font-size:16px; border-radius:10px; margin:10px 0 2px; }
+.att-watch button { margin-top:8px; }
+.att-card summary,.att-info summary { color:var(--text-secondary); cursor:pointer; font-size:14px; padding:6px 0; }
+.att-empty { padding:29px 8px; text-align:center; color:var(--text-secondary); font-size:15px; }
+.att-pager:empty { display:none; }
+.att-info { border-top:1px solid var(--edge); padding:10px 2px; }
+.att-connect { color:var(--text-secondary); font-size:14px; line-height:1.6; }
+.att-connect summary { cursor:pointer; color:var(--mint); }
+.att-connect p { user-select:text; -webkit-user-select:text; }
+#attentionPage .att-info button { color:light-dark(#ad382b,#ffa797); }
