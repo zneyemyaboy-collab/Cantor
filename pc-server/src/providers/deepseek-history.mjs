@@ -152,6 +152,7 @@ function formatToolResultText(content) {
 function parseDeepSeekSessionText(rawText, { fallbackId = "", fallbackUpdatedAt = 0 } = {}) {
   const lines = String(rawText || "").split(/\r?\n/);
   let rawId = fallbackId;
+  let delegated = false;
   let cwd = "";
   let title = "";
   let createdAt = fallbackUpdatedAt;
@@ -201,6 +202,9 @@ function parseDeepSeekSessionText(rawText, { fallbackId = "", fallbackUpdatedAt 
 
     if (type === "session") {
       if (rec.id) rawId = String(rec.id);
+      // A seeded conversation can be a normal user session or a fork.
+      delegated ||= rec.origin === "subagent" || rec.origin?.kind === "subagent" ||
+        Number(rec.delegationDepth ?? rec.delegation_depth) > 0;
       if (rec.cwd) cwd = String(rec.cwd);
       const cSec = toUnixSec(rec.createdAt, 0);
       if (cSec) {
@@ -354,6 +358,7 @@ function parseDeepSeekSessionText(rawText, { fallbackId = "", fallbackUpdatedAt 
     createdAt: createdAt || updatedAt || Math.floor(Date.now() / 1000),
     updatedAt: updatedAt || createdAt || Math.floor(Date.now() / 1000),
     nativeSource: "dsh",
+    threadSource: delegated ? "subagent" : "user",
     turns: nonEmptyTurns,
   };
 }
@@ -524,7 +529,7 @@ export async function listDeepSeekNativeSessions({
   for (const entry of entries) {
     if (out.length >= cap) break;
     const thread = await readParsedSessionFile(entry.filePath, entry.sessionDirName, entry.stat);
-    if (!thread) continue;
+    if (!thread || thread.threadSource === "subagent") continue;
     // Skip blank ephemeral probe sessions that have zero user/assistant turns.
     if (!thread.turns.length && !thread.firstUserText) continue;
     out.push(thread);

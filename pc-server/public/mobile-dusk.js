@@ -1,4 +1,16 @@
 // Shared controls for the Harmony web surface. No transport or account data here.
+// The palette and circular mask live in the page once. Keeping the mask
+// still prevents pixel shimmer around a 14 px badge as the band moves.
+const satinRing =
+  '<g clip-path="url(#cc-satin-window)" stroke="none">' +
+  '<g class="cc-spin">' +
+  '<circle cx="50" cy="50" r="48" fill="url(#cc-satin-depth)"/>' +
+  '<path fill="url(#cc-satin-light)" d="M2 45C7 66 21 76 40 82C11 63 19 27 46 17C65 10 82 17 95 33L95 0H2Z"/>' +
+  '<path fill="url(#cc-satin-turn)" d="M2 43C8 75 40 86 63 74C89 61 88 19 57 3L97 1L100 98H1Z"/>' +
+  '</g>' +
+  '<circle cx="50" cy="50" r="46" fill="url(#cc-satin-glaze)"/>' +
+  '</g>';
+
 const paths={
  lightning:'<path d="m13.4 2-10 11.1a1.2 1.2 0 0 0 .9 2H11l-1.1 6a.7.7 0 0 0 1.2.6L20.6 11a1.2 1.2 0 0 0-.9-2H13l1.6-6.3a.7.7 0 0 0-1.2-.7Z"/>',
  undo:'<path d="M3.2 4v5.1h5.2M3.7 9A8.7 8.7 0 1 1 3 14.2"/>',
@@ -22,9 +34,12 @@ const paths={
  back:'<path d="m14.7 5-7 7 7 7"/>',right:'<path d="m9 5.5 6.5 6.5L9 18.5"/>',down:'<path d="m5.5 9 6.5 6.5L18.5 9"/>',arrow:'<path d="M12 20V4m-7 7 7-7 7 7"/>',next:'<path d="M4 12h16m-7-7 7 7-7 7"/>',
  menu:'<path d="M3.5 7.5h17m-17 9H16"/>',more:'<circle cx="4.8" cy="12" r="1.58" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.58" fill="currentColor" stroke="none"/><circle cx="19.2" cy="12" r="1.58" fill="currentColor" stroke="none"/>',
  find:'<circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/>',plus:'<path d="M12 4.5v15m-7.5-7.5h15"/>',close:'<path d="m5.5 5.5 13 13m-13 0 13-13"/>',
- mic:'<rect x="8.5" y="2" width="7" height="13" rx="3.5"/><path d="M5 11a7 7 0 0 0 14 0m-7 7v4"/>',
  wait:'<path d="M18 17.5c2.2-.7 3.4-2.4 3.4-4.9v-4c0-3-2-5.2-5.3-5.2H8c-3.4 0-5.5 2-5.5 5.2v4c0 2.9 1.5 4.7 4.5 5.1l-.4 3.6 5-3.5h4.8z"/><path d="M8 10.8h.2m3.7 0h.2m3.7 0h.2" stroke-width="2.6"/>',
- running:'<path fill="currentColor" stroke="none" d="M18.72 5.42c.7.86-.31 1.87-1.14 1.19C12.6 2.51 5.29 5.44 5.29 12c0 6.34 7.07 9.56 12.1 5.6.98-.77 2.06.39 1.27 1.32a9.8 9.8 0 0 1-17.1-6.9 9.8 9.8 0 0 1 17.16-6.6Z"/><g class="cantor-orbit" stroke="none" fill="currentColor"><circle cx="15.25" cy="12" r="2.95"/></g>',
+ approval:'<path d="M6.7 3.3h10.6a4 4 0 0 1 4 4v6.5a4 4 0 0 1-4 4h-5.5l-5.4 3.4.4-3.4a4 4 0 0 1-4.1-4V7.3a4 4 0 0 1 4-4Z"/><path stroke-width="2.12" d="M12 7v4m0 3h.01"/>',
+ repair:'<path d="M20.9 6.8a6.2 6.2 0 0 1-7.8 7.8l-6 6a2.6 2.6 0 0 1-3.7-3.7l6-6a6.2 6.2 0 0 1 7.8-7.8L13 7.3l.7 3 3 .7z"/>',
+ halted:'<path d="M8.1 5.5v13m7.8-13v13" stroke-width="3.2"/>',
+ inQueue:'<path d="M5 3h14M5 21h14M6.4 3.4v2.5c0 3.2 3.1 4.4 5.6 6.1-2.5 1.7-5.6 2.9-5.6 6.1v2.5M17.6 3.4v2.5c0 3.2-3.1 4.4-5.6 6.1 2.5 1.7 5.6 2.9 5.6 6.1v2.5"/>',
+ question:'<circle cx="12" cy="12" r="9.4"/><path stroke-width="2" d="M9.3 9.1c.55-3.8 6.1-3.3 5.6.4-.24 1.7-2.9 1.9-2.9 4.2m0 3.2h.01"/>',
  run:'<path d="M3 11v3m4.5-7v11M12 4v16m4.5-12v8m4.5-6v4" stroke-width="2.15"/>',
  done:'<circle cx="12" cy="12" r="9.1"/><path d="m8 12.2 2.8 2.8 5.4-5.9"/>',check:'<path d="m4.3 12.4 5.2 5.2L20 6.7"/>',
  pin:'<path d="m14 3 7 7-2.5.7-4.1 4.8.3 3.6L5 9.3l3.7.3 4.7-4.1L14 3ZM4 20l5.5-5.5"/>',
@@ -32,6 +47,7 @@ const paths={
  grid:'<rect x="3.4" y="3.4" width="6.7" height="6.7" rx="1.3"/><rect x="13.9" y="3.4" width="6.7" height="6.7" rx="1.3"/><rect x="3.4" y="13.9" width="6.7" height="6.7" rx="1.3"/><rect x="13.9" y="13.9" width="6.7" height="6.7" rx="1.3"/>',
  settings:'<path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="2.7"/><circle cx="15" cy="17" r="2.7"/>',
  tools:'<path d="m4.2 5.8 6.2 6.2-6.2 6.2m8-.3h7.6"/>',
+ camera:'<path d="M5.4 6.8H8l1.5-2.6h5l1.5 2.6h2.6c1.8 0 3 1.2 3 3v7.4c0 1.8-1.2 2.9-3 2.9H5.4c-1.8 0-3-1.1-3-2.9V9.8c0-1.8 1.2-3 3-3Z"/><circle cx="12" cy="13.1" r="3.8"/><path stroke-width="2.3" d="M18.2 9.9h.01"/>',
  photo:'<rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="15.7" cy="8" r="1.6"/><path d="m3.3 15 4.2-4.2q1.2-1.2 2.5 0l4.4 4.4q1.1.9 2.2-.2l1-1q1.1-1.1 2.2 0l1.1 1.1"/>',
  expand:'<path d="M4 9V4h5M15 4h5v5m0 6v5h-5M9 20H4v-5"/>',
  stack:'<rect x="3" y="3" width="18" height="7.4" rx="1.8"/><rect x="3" y="13.7" width="18" height="7.4" rx="1.8"/>',
@@ -50,7 +66,9 @@ const paths={
  stop:'<rect x="6.6" y="6.6" width="10.8" height="10.8" rx="1.4" fill="currentColor" stroke="none"/>',
  layers:'<path d="M2 8 12 3 22 8 12 13ZM3 12l9 4.6 9-4.6m-18 4 9 5 9-5"/>',
 };
-export const icon=(name,size=20,cls='')=>'<svg class="ic '+cls+'" width="'+size+'" height="'+size+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.72" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">'+(paths[name] || '')+'</svg>';
+export const icon=(name,size=20,cls='')=> name === "executing" || name === "running"
+  ? `<svg class="ic cc-satin ${cls}" width="${size}" height="${size}" viewBox="0 0 100 100" aria-hidden="true" focusable="false">${satinRing}</svg>`
+  : '<svg class="ic '+cls+'" width="'+size+'" height="'+size+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.72" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">'+(paths[name] || '')+'</svg>';
 
 
 // Preserve provider order and opaque IDs, including one-level and no-level models.

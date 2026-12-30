@@ -1,0 +1,591 @@
+.micro-edge {
+  position: absolute;
+  display: block;
+  top: -13.6px;
+  right: 20%;
+  width: 61px;
+  height: 17px;
+  pointer-events: none;
+  z-index: 2;
+  touch-action: none;
+  transition:
+    opacity 0.16s,
+    transform 0.22s var(--ease);
+  transform-origin: bottom center;
+  overflow: visible;
+}
+.micro-edge svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.micro-edge.m1 {
+  width: 51px;
+  top: -13.3px;
+  right: 17%;
+}
+.micro-edge.m2 {
+  width: 67px;
+  right: 21%;
+  top: -13.2px;
+}
+.micro-edge.tiny {
+  width: 26px;
+  height: 9px;
+  top: -3.7px;
+  right: 2px;
+  opacity: 0.8;
+  transform: rotate(1deg);
+}
+:root[data-theme="light"] .micro-edge.tiny {
+  top: -2.5px;
+  right: 0;
+}
+.cantor-brand .micro-edge.tiny:not(.snow) {
+  width: 39px;
+  top: -3px;
+  right: -12px;
+  height: 10px;
+}
+.micro-edge i {
+  position: absolute;
+  height: 1.6px;
+  width: 1.6px;
+  border-radius: 50%;
+  background: #d2e9fa;
+  opacity: 0;
+  left: 16%;
+  top: 2px;
+  animation: frostDust 5.2s linear infinite;
+}
+:root[data-theme="light"] .micro-edge i {
+  background: #91aeca;
+}
+.micro-edge i:nth-of-type(2) {
+  left: 45%;
+  animation-delay: -1.65s;
+  width: 1px;
+  height: 1px;
+}
+.micro-edge i:nth-of-type(3) {
+  left: 68%;
+  animation-delay: -3.15s;
+}
+.micro-edge i:nth-of-type(4) {
+  left: 80%;
+  animation-delay: -4.18s;
+  width: 1px;
+  height: 1px;
+}
+@keyframes frostDust {
+  0%,
+  5% {
+    transform: translate(0, -2px);
+    opacity: 0;
+  }
+  17% {
+    opacity: 0.7;
+  }
+  28% {
+    transform: translate(-3px, 5px);
+    opacity: 0.65;
+  }
+  46% {
+    transform: translate(1px, 10px);
+    opacity: 0.15;
+  }
+  50%,
+  100% {
+    transform: translate(1px, 10px);
+    opacity: 0;
+  }
+}
+
+:root {
+  --accent-ink: var(--accent);
+  --cc-rule: color-mix(in srgb, var(--text) 11%, transparent);
+  --cc-wash: color-mix(in srgb, var(--text) 5%, transparent);
+  --cc-muted: var(--text-secondary, var(--text-muted));
+}
+.cantor-brand {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.cantor-brand .graphite-mark {
+  width: 25px;
+  height: 25px;
+  flex: none;
+  color: var(--accent-ink);
+}
+.cantor-brand .micro-edge.tiny {
+  width: 26px;
+  right: 1px;
+  top: 1px;
+}
+.cc-edge {
+  position: relative;
+}
+.cc-edge .micro-edge {
+  transition:
+    opacity 0.18s ease,
+    transform 0.21s ease;
+}
+.cc-edge:focus-within > .micro-edge,
+.cc-edge:has(textarea:not(:placeholder-shown)) > .micro-edge,
+.cc-edge:has(.attach-strip:not([hidden])) > .micro-edge,
+#chatView:has(#approvalBar:not([hidden])) .cc-edge .micro-edge,
+#chatView:has(.approval-card) .cc-edge .micro-edge,
+.cc-edge.is-hold-voice-mode .micro-edge {
+  opacity: 0;
+  transform: translateY(1px) scaleY(0.35);
+}
+.cc-edge .micro-edge i {
+  pointer-events: none;
+}
+#skinAccentGrid {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  align-items: center;
+  justify-items: center;
+  column-gap: 2px;
+  row-gap: 4px;
+  margin-block: 4px 9px;
+  min-width: 0;
+}
+#skinAccentGrid button.swatch-btn {
+  display: grid;
+  position: relative;
+  width: 100%;
+  height: 44px;
+  padding: 0;
+  place-items: center;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  border-radius: 12px;
+  box-shadow: none;
+  transform: none;
+}
+#skinAccentGrid button.swatch-btn .swatch-dot {
+  display: grid;
+  place-items: center;
+  position: relative;
+  box-sizing: border-box;
+  width: 31px;
+  height: 31px;
+  border: 0;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 0.65px rgb(0 0 0 / 0.1);
+  transition:
+    transform 0.21s cubic-bezier(0.2, 0.85, 0.2, 1.15),
+    box-shadow 0.2s;
+}
+#skinAccentGrid button.swatch-btn .swatch-dot svg {
+  opacity: 0;
+  transition:
+    opacity 0.15s,
+    transform 0.22s;
+  transform: scale(0.5);
+}
+#skinAccentGrid button.swatch-btn:active .swatch-dot {
+  transform: scale(0.86);
+}
+#skinAccentGrid button.swatch-btn.is-active .swatch-dot {
+  outline: 1.75px solid var(--accent-ink);
+  outline-offset: 3px;
+}
+#skinAccentGrid button.swatch-btn.is-active .swatch-dot svg {
+  opacity: 1;
+  transform: scale(1);
+}
+#skinAccentGrid button.swatch-btn span:not(.swatch-dot) {
+  position: absolute;
+  clip-path: inset(50%);
+  height: 1px;
+  width: 1px;
+  overflow: hidden;
+}
+#skinAccentName {
+  font-weight: 500;
+  color: var(--accent-ink);
+}
+.cc-custom,
+.cc-custom label,
+.cc-field,
+.cc-shape-settings summary,
+.cc-mini-preview {
+  display: flex;
+  align-items: center;
+}
+.cc-custom {
+  width: 100%;
+  justify-content: space-between;
+  gap: 6px;
+  border: 1px solid var(--cc-rule);
+  border-radius: 15px;
+  min-height: 46px;
+  padding: 0 8px 0 11px;
+  font-size: 13px;
+}
+.cc-custom.is-custom {
+  border-color: var(--accent-ring);
+}
+.cc-custom label {
+  gap: 7px;
+  color: var(--text);
+  cursor: pointer;
+  position: relative;
+  white-space: nowrap;
+}
+.cc-custom input[type="color"] {
+  padding: 0;
+  width: 24px;
+  min-width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 50%;
+  background: none;
+  overflow: hidden;
+  cursor: pointer;
+}
+.cc-custom input[type="color"]::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+.cc-custom input[type="color"]::-webkit-color-swatch {
+  border-radius: 50%;
+  border: 1px solid var(--cc-rule);
+}
+.cc-custom input[type="text"] {
+  color: var(--text);
+  font:
+    14px/1.5 ui-monospace,
+    Consolas,
+    monospace;
+  border: 0;
+  border-radius: 8px;
+  outline: 0;
+  min-width: 0;
+  width: 9ch;
+  background: none;
+  text-align: center;
+  min-height: 35px;
+  padding: 0;
+  box-shadow: none;
+}
+.cc-custom input[type="text"]:focus-visible {
+  box-shadow: 0 0 0 1.5px var(--accent-ring);
+}
+.cc-custom input[aria-invalid="true"] {
+  outline: 1.5px solid #d86655;
+}
+.cc-custom button,
+.cc-mini-preview button {
+  padding: 0 6px;
+  min-width: 42px;
+  min-height: 40px;
+  cursor: pointer;
+  font: inherit;
+  line-height: 1.5;
+  color: var(--accent-ink);
+  background: none;
+  border: none;
+  white-space: nowrap;
+}
+#cantorPersonal {
+  display: block;
+  flex: none;
+  color: var(--text);
+  font-size: 14px;
+}
+.cc-field,
+.cc-shape-settings summary {
+  width: 100%;
+  min-height: 50px;
+  justify-content: space-between;
+  gap: 14px;
+  font-size: 14px;
+  font-weight: 500;
+}
+.cc-shape-settings {
+  border-block: 1px solid var(--cc-rule);
+}
+.cc-shape-settings summary {
+  cursor: pointer;
+  list-style: none;
+  gap: 11px;
+}
+.cc-shape-settings summary::-webkit-details-marker {
+  display: none;
+}
+.cc-shape-settings summary small {
+  margin-left: auto;
+  font-size: 12px;
+  font-weight: 450;
+  color: var(--cc-muted);
+}
+.cc-shape-settings summary:after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  margin-right: 5px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+  transition: transform 0.2s;
+}
+.cc-shape-settings[open] summary:after {
+  transform: rotate(225deg);
+}
+.cc-shape-settings p,
+#cantorPersonal .cc-rim-sample {
+  font-weight: 400;
+  color: var(--cc-muted);
+  font-size: 12.5px;
+  margin: 1px 0 10px;
+  line-height: 1.65;
+}
+.cc-field select {
+  font: inherit;
+  font-size: 13px;
+  max-width: 65%;
+  min-height: 39px;
+  border: 0;
+  color: var(--accent-ink);
+  background-color: transparent;
+  text-align: right;
+  cursor: pointer;
+  padding: 3px 0;
+}
+.cc-field select option {
+  background: var(--surface, var(--bg-surface));
+  color: var(--text);
+}
+#cantorPersonal .cc-rim-sample {
+  margin: 13px 0 5px;
+  padding: 9px 13px;
+  border: 1px solid var(--cc-rule);
+  background: var(--cc-wash);
+  border-radius: 15px;
+}
+#ccReduce {
+  appearance: none;
+  cursor: pointer;
+  box-sizing: border-box;
+  width: 39px;
+  height: 23px;
+  padding: 3px;
+  background: color-mix(in srgb, var(--text) 30%, transparent);
+  border: 0;
+  border-radius: 24px;
+  margin: 0;
+  transition: background 0.2s;
+}
+#ccReduce:checked {
+  background: var(--accent);
+}
+#ccReduce:before {
+  display: block;
+  content: "";
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  background: var(--bg);
+  transition: transform 0.23s cubic-bezier(0.23, 0.81, 0.19, 1.13);
+}
+#ccReduce:checked:before {
+  transform: translateX(16px);
+  background: var(--accent-text);
+}
+#ccReduce:disabled {
+  opacity: 0.58;
+  cursor: default;
+}
+.cc-mini-preview {
+  gap: 8px;
+  font-size: 13px;
+  padding: 1px 4px;
+  border-bottom: 1px solid var(--cc-rule);
+}
+.cc-mini-preview canvas,
+.cc-glyphs canvas,
+.agent-cube-canvas,
+.cc-working canvas {
+  color: var(--accent-ink);
+}
+.cc-mini-preview canvas {
+  width: 24px;
+  height: 24px;
+}
+.cc-mini-preview button {
+  margin-left: auto;
+}
+.cc-glyphs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin: 12px 0;
+}
+.cc-glyphs > div {
+  position: relative;
+  min-width: 0;
+}
+.cc-glyphs button {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  cursor: pointer;
+  background: none;
+  border: none;
+  border-radius: 15px;
+  color: var(--cc-muted);
+  width: 100%;
+  min-height: 88px;
+  padding: 10px 0 6px;
+  gap: 7px;
+  font-size: 12px;
+}
+.cc-glyphs button[aria-pressed="true"] {
+  color: var(--text);
+  background: var(--cc-wash);
+}
+.cc-glyphs button canvas {
+  width: 38px;
+  height: 38px;
+  transition:
+    opacity 0.2s,
+    transform 0.23s cubic-bezier(0.21, 0.75, 0.21, 1.16);
+}
+.cc-glyphs button[aria-pressed="true"] canvas {
+  transform: scale(1.08);
+}
+.cc-glyphs label {
+  display: grid;
+  place-items: center;
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  width: 32px;
+  height: 32px;
+  cursor: pointer;
+}
+.cc-glyphs input {
+  margin: 0;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent-ink);
+  cursor: pointer;
+}
+.cc-glyphs > div:has(input:not(:checked)) button:not([aria-pressed="true"]) canvas {
+  opacity: 0.38;
+}
+.cc-pool-note {
+  min-height: 1.7em;
+}
+.cc-title-hint {
+  display: flex;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--cc-muted);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  padding: 0 6px 6px;
+}
+.cc-title-hint[hidden],
+.cc-working[hidden] {
+  display: none !important;
+}
+.cc-working {
+  gap: 8px;
+  display: flex;
+  align-items: center;
+  line-height: 1.5;
+  min-width: 0;
+  color: var(--text);
+  text-align: left;
+}
+.cc-working .cc-engine {
+  white-space: nowrap;
+  font-weight: 500;
+  flex: none;
+}
+.cc-working canvas {
+  width: 20px;
+  height: 20px;
+  flex: none;
+}
+.cc-working .cantor-phase-slot {
+  flex: 1;
+  min-width: 0;
+  position: relative;
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  height: 2.1em;
+  line-height: 2.1em;
+  color: var(--cc-muted);
+}
+.cc-working .cantor-phase-slot > span {
+  font: inherit;
+  line-height: inherit;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  position: absolute;
+  inset: 0;
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  text-align: left;
+}
+.cc-working .cantor-phase-slot > .cc-phase-value {
+  width: fit-content;
+  background: linear-gradient(104deg, var(--cc-muted) 31%, var(--text) 51%, var(--cc-muted) 70%) 100% 50% / 254%
+    100% no-repeat;
+  background-clip: text;
+  -webkit-background-clip: text;
+  color: transparent;
+  animation: cantor-sheen 3.1s linear infinite;
+}
+@keyframes cantor-sheen {
+  0%,
+  13% {
+    background-position: 100% 50%;
+  }
+  79%,
+  100% {
+    background-position: 0% 50%;
+  }
+}
+@media (forced-colors: active) {
+  .cc-working .cantor-phase-slot > .cc-phase-value {
+    animation: none;
+    background: none;
+    color: CanvasText;
+  }
+}
+:root[data-motion="reduce"] :is(.micro-edge i, .cc-phase-value, .cc-activity-bars i, .cantor-orbit) {
+  animation: none !important;
+}
+:root[data-motion="reduce"]
+  :is(.cc-edge, .cc-working, .cc-glyphs, .cc-shape-settings, #skinAccentGrid, .cc-field)
+  * {
+  transition: none !important;
+}
+:root[data-motion="reduce"] .cc-working .cantor-phase-slot > .cc-phase-value {
+  background: none;
+  color: var(--cc-muted);
+}
+@media (hover: hover) {
+  #skinAccentGrid button.swatch-btn:hover .swatch-dot {
+    transform: scale(1.09);
+  }
+}

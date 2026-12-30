@@ -328,10 +328,46 @@ test("mobile.js running-state, elapsed timer reset, thinking label unification, 
     [
       extractFn("ensureLiveStartedAt"),
       extractFn("formatLivePhaseLabel"),
+      extractFn("noteReceipt"),
+      extractFn("receiptLabel"),
       extractFn("isThreadRunning"),
     ].join("\n\n"),
     sandbox,
   );
+
+  const ack = { phase: "已收到指令", updatedAt: 100, turnId: "a" };
+  sandbox.noteReceipt("t", ack, 101000);
+  assert.equal(sandbox.receiptLabel("t", 101000), "已收到指令");
+  assert.equal(sandbox.receiptLabel("t", 111000), "已送达，等待首条进度");
+  assert.equal(sandbox.receiptLabel("t", 115000), "已送达，正在重新确认连接");
+  sandbox.noteReceipt("t", ack, 145000);
+  assert.equal(sandbox.receiptLabel("t", 145000), "电脑在线，等待首条进度");
+  // A 44s silent steer is distinct from the first input in the same turn.
+  const local = { isSteer: true, turnId: "a" };
+  sandbox.state.pendingUserMessages = new Map([["t", [local]]]);
+  assert.equal(sandbox.receiptLabel("t", 145000), "电脑在线，等待首条进度");
+  local.steerAcceptedAt = 101000;
+  assert.equal(sandbox.receiptLabel("t", 145000), "已追加，等待本轮更新");
+  assert.equal(sandbox.receiptLabel("t", 159000), "已追加，正在核对连接");
+  sandbox.noteReceipt("t", ack, 160500, true);
+  assert.equal(sandbox.receiptLabel("t", 160500), "已追加，正在核对连接");
+  sandbox.noteReceipt("t", ack, 163000);
+  assert.equal(sandbox.receiptLabel("t", 163000), "电脑在线，追加后暂无进度");
+  local.turnId = "other";
+  assert.equal(sandbox.receiptLabel("t", 163000), "电脑在线，暂无新进度");
+  sandbox.state.pendingUserMessages.clear();
+  const current = { status:"inProgress", id:"a", items:[{type:"userMessage"}, {type:"userMessage"}] };
+  sandbox.state.activeThread = { id:"t", turns:[current] };
+  assert.equal(sandbox.receiptLabel("t", 163000), "电脑在线，追加后暂无进度");
+  sandbox.noteReceipt("u", ack, 163000, true);
+  assert.equal(sandbox.receiptLabel("u", 163000), "已送达，正在重新确认连接");
+  sandbox.noteReceipt("t", ack, 241000);
+  current.id = "b";
+  assert.equal(sandbox.receiptLabel("t", 241000), "电脑在线，暂无新进度");
+  sandbox.noteReceipt("t", { ...ack, updatedAt: 240 }, 241000);
+  assert.equal(sandbox.receiptLabel("t", 241000), "已收到指令");
+  sandbox.noteReceipt("t", { phase: "生成回复" }, 242000);
+  assert.equal(sandbox.state.receipt, null);
 
   // 1. Explicit live: false must not be overridden by leftover turns[last].status === "inProgress"
   assert.equal(

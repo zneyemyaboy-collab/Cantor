@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { createHarnessActivity } from "../src/providers/deepseek-history.mjs";
+import { createHarnessActivity, listDeepSeekNativeSessions, readDeepSeekNativeSession } from "../src/providers/deepseek-history.mjs";
 import { GenericAcpProvider } from "../src/providers/generic-acp-provider.mjs";
 import { createSessionState } from "../public/session-state.js";
 
@@ -24,6 +24,25 @@ async function fixture(t) {
   };
   return { root, file };
 }
+
+test("delegated Harness sessions cannot consume a homepage slot, and remain readable from their parent", async t => {
+  const { root, file } = await fixture(t);
+  for (const [id, metadata, age] of [
+    ["main", {isSeeded:true, delegationDepth:0}, 25],
+    ["helper", {isSeeded:true, delegationDepth:2, parentSession:"main"}, 5],
+    ["second", {origin:"subagent"}, 1],
+  ]) {
+    const p = await file(id);
+    await writeFile(p,zstdCompressSync(Buffer.from(JSON.stringify({type:"session",id,cwd:root,...metadata}) + "\n")));
+    await appendFile(p,frame("turn/start",{turn:1}));
+    await appendFile(p,frame("user/message",{turn:1,content:[{type:"text",text:"Example"}]}));
+    const time = new Date(Date.now() - age*1000);
+    await utimes(p,time,time);
+  }
+  const rows = await listDeepSeekNativeSessions({homeDir:root, limit:1});
+  assert.deepEqual(rows.map(row=>row.rawId), ["main"]);
+  assert.equal((await readDeepSeekNativeSession("helper",{homeDir:root})).threadSource,"subagent");
+});
 
 test("native start, partial frames, fresh progress, completion and a second turn are distinct", async (t) => {
   const { root, file } = await fixture(t);

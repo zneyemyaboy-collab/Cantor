@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { retainQuota } from "../public/mobile-sync.js";
-import { balanceTime, createMobileBalance, readQuotaSnapshot } from "../public/mobile-balance.js";
+import { balanceDue, nextBalanceCheck, balanceTime, createMobileBalance, readQuotaSnapshot } from "../public/mobile-balance.js";
 
 const at = 1_700_000_000;
 const old = {
@@ -190,4 +190,24 @@ test("a native snapshot arriving during app discovery suppresses compatibility r
   gate.resolve({ apps: [{ id: "cantor-harness-balance", enabledInstanceIds: ["demo"] }] });
   await ready;
   assert.equal(calls, 0);
+});
+
+test("opening a stale balance skips the passive cooldown and retries only once", () => {
+  const at = 1800000000;
+  const ds = {provider:"deepseek",available:true,profileId:"default",canRefreshBalance:true,
+    accountLabel:"fixture",credits:{updatedAt:at,formatted:"¥6.00"}};
+  const now = at * 1000;
+  const old = {...ds,stale:true,credits:{updatedAt:at - 86400,formatted:"−¥0.01"}};
+  assert.ok(balanceDue(old,true,now));
+  assert.equal(balanceDue(old,false,now), false);
+  assert.equal(balanceDue({...old,available:false},true,now), false);
+  assert.equal(balanceDue({...old,canRefreshBalance:undefined},true,now), false);
+  assert.equal(nextBalanceCheck(old,true,false,now),3000);
+  assert.equal(nextBalanceCheck(old,true,true,now),0);
+  assert.equal(nextBalanceCheck(ds,true,false,now),301000);
+  assert.equal(nextBalanceCheck(ds,false,false,now),0);
+  assert.equal(retainQuota([ds], old).credits.formatted,"¥6.00");
+  assert.ok(retainQuota([ds], old).stale);
+  assert.equal(retainQuota([ds], {...old,accountLabel:"different"}).credits.formatted,"−¥0.01");
+  assert.equal(retainQuota([ds], {...old,workspaceId:"different"}).credits.formatted,"−¥0.01");
 });

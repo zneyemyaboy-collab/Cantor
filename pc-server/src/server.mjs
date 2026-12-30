@@ -45,6 +45,8 @@ import {
   resolveUserHome,
 } from "./platform.mjs";
 import { ProviderHub } from "./provider-hub.mjs";
+import { FocusReviews } from "./focus-reviews.mjs";
+import { TeamService } from "./team-service.mjs";
 import { listSlashCommands } from "./slash-commands.mjs";
 import {
   isDirectLoopbackRequest,
@@ -655,6 +657,29 @@ export async function createAgentControlServer({
     assistantOptions: { taskStore },
   });
   overviewService.voiceService = voiceService;
+  const teamService = new TeamService({
+    hub, dataDir,
+    notify(event) {
+      broadcastSse("focus_team", {id:event.id,state:event.state});
+      if (!["review","blocked","confirm"].includes(event.state)) return;
+      notificationService.emitExternalNotice({
+        kind:event.state==="review"?"task_completed":"model_issue", severity:"urgent", title:"Cantor 团队 · "+(event.state==="review"?"待验收":"等你决定"),
+        body:event.statusText, threadId:event.threadId, dedupeKey:"team:"+event.id+":"+event.state+":"+Date.now(), createdAtMs:Date.now(),
+      });
+    },
+  });
+  const focusReviews = new FocusReviews({
+    hub, llm: overviewService.assistant?.llm,
+    notify(review) {
+      broadcastSse("focus_review", { threadId: review.threadId, status: review.status });
+      if (review.status === "needs_owner" && !hub.pendingRequestsForThread?.(review.threadId)?.length) {
+        notificationService.emitExternalNotice({
+          kind: "model_issue", severity: "urgent", title: "专注模式 · 复核需要你",
+          body: review.message, threadId: review.threadId, dedupeKey: "focus:" + review.id, createdAtMs: Date.now(),
+        });
+      }
+    },
+  });
   // Main tasks resolve their project with the shared placement rule so the
   // same work lands under the same factory → project chain every time.
   if (taskStore && typeof taskStore.setTopicResolver === "function" && typeof overviewService.resolveTaskTopic === "function") {
@@ -675,6 +700,7 @@ export async function createAgentControlServer({
     "server_request_resolved",
   ]);
   const unsubscribeHub = hub.subscribe((eventName, payload) => {
+    focusReviews.event(eventName, payload);
     if (
       OVERVIEW_INVALIDATING_EVENTS.has(eventName)
       || (eventName === "provider_event" && (
@@ -741,6 +767,7 @@ export async function createAgentControlServer({
   let activeWrites = 0;
   let drainingForRestart = false;
   const hasLocalWork = () => drainingForRestart || activeWrites > 0 || weeklyCompactRunning
+    || focusReviews.busy || teamService.busy
     || hub.hasOngoingWork?.() !== false
     || terminalService.listSessions().some((session) => session.status === "running")
     || humanVerify.listPending().length > 0;
@@ -1423,6 +1450,16 @@ export async function createAgentControlServer({
 
       if (pathname === "/api/providers" && request.method === "GET") {
         const rescan = url.searchParams.get("rescan") === "1" || url.searchParams.get("rescan") === "true";
+        // The mobile composer only needs a current routing decision. Skip
+        // quota collection, CLI inspection and any unrelated account details.
+        if (!rescan && url.searchParams.get("view") === "routing") {
+          const routing = await hub.listRoutingProfiles({ forceRefresh: true });
+          const profiles = routing.map(({ provider, id, installed, online, health }) => ({
+            provider, id, installed, online, health: { disabled: Boolean(health?.disabled) },
+          }));
+          sendJson(response, 200, { profiles, instanceId: identity.instanceId }, { requestId });
+          return;
+        }
         const providerSummary = rescan
           ? await hub.rescanAutoProviders()
           : await hub.listProvidersAndProfiles();
@@ -1591,6 +1628,37 @@ export async function createAgentControlServer({
         const query = url.searchParams.get("q") || "";
         const items = await listSlashCommands({ provider, cwd, query });
         sendJson(response, 200, { ok: true, provider, items }, { requestId });
+        return;
+      }
+
+      if (pathname === "/api/focus/teams" && request.method === "GET") {
+        sendJson(response, 200, { version:1, jobs:teamService.list() }, { requestId });
+        return;
+      }
+      if (pathname === "/api/focus/teams" && request.method === "POST") {
+        if (!/^application\/json\b/i.test(request.headers["content-type"] || "")) {
+          sendJson(response,415,{error:{message:"需要 JSON 请求"}},{requestId});
+          return;
+        }
+        const body = await readJsonBody(request, 32 * 1024);
+        if (!body.clientRequestId) throw Object.assign(new Error("缺少交接回执编号"), {status:400});
+        const result = await receipts.run(pathname, body, () => teamService.command(body));
+        sendJson(response, 200, result, { requestId });
+        return;
+      }
+      if (pathname === "/api/focus/reviews" && request.method === "GET") {
+        sendJson(response, 200, { available: await focusReviews.available(), reviews: focusReviews.list() }, { requestId });
+        return;
+      }
+      if (pathname === "/api/focus/reviews" && request.method === "POST") {
+        const body = await readJsonBody(request, 16 * 1024);
+        context.threadId = body.threadId || "";
+        const result = await receipts.run(pathname, body, () => {
+          if (body.action === "stop") return focusReviews.stop(body);
+          if (body.action === "start") return focusReviews.start(body);
+          throw Object.assign(new Error("监督操作无效"), { status: 400 });
+        });
+        sendJson(response, 200, result, { requestId });
         return;
       }
 
@@ -3456,21 +3524,25 @@ export async function createAgentControlServer({
         const body = await readJsonBody(request);
         context.threadId = body.threadId || "";
         const text = String(body.text ?? body.prompt ?? "");
-        const result = await receipts.run(pathname, body, async () => hub.sendTurn({
-          threadId: body.threadId,
-          cwd: body.cwd || "",
-          text,
-          images: await requestImages(hub, body.threadId, body.images),
-          model: body.model || "",
-          effort: body.effort || "",
-          permissionMode: body.permissionMode || "",
-          steer: Boolean(body.steer),
-          allowInterruptOnSteerFallback: body.allowInterruptOnSteerFallback === true,
-          expectedTurnId: body.expectedTurnId || "",
-          runMode: body.runMode || "normal",
-          goalMode: Boolean(body.goalMode),
-          writerConflictPolicy: body.writerConflictPolicy || "reject",
-        }));
+        const result = await receipts.run(pathname, body, async () => {
+          // Looking up a replayed command must not stop a newer review.
+          const images = await requestImages(hub, body.threadId, body.images);
+          focusReviews.ownerChanged(body.threadId);
+          return hub.sendTurn({
+            threadId: body.threadId,
+            cwd: body.cwd || "",
+            text, images,
+            model: body.model || "",
+            effort: body.effort || "",
+            permissionMode: body.permissionMode || "",
+            steer: Boolean(body.steer),
+            allowInterruptOnSteerFallback: body.allowInterruptOnSteerFallback === true,
+            expectedTurnId: body.expectedTurnId || "",
+            runMode: body.runMode || "normal",
+            goalMode: Boolean(body.goalMode),
+            writerConflictPolicy: body.writerConflictPolicy || "reject",
+          });
+        });
         sendJson(response, 200, result, { requestId });
         return;
       }
@@ -3564,6 +3636,7 @@ export async function createAgentControlServer({
       if (pathname === "/api/interrupt" && request.method === "POST") {
         const body = await readJsonBody(request);
         context.threadId = body.threadId || "";
+        focusReviews.ownerChanged(body.threadId);
         const result = await hub.interrupt({
           threadId: body.threadId,
           turnId: body.turnId || "",
@@ -4451,6 +4524,8 @@ export async function createAgentControlServer({
 
   const closeResources = async () => {
     clearInterval(heartbeat);
+    teamService.close();
+    focusReviews.close();
     await attentionInit;
     receipts.close();
     if (weeklyMemoryStartupTimer) {

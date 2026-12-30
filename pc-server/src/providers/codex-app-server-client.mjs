@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { statSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import os from "node:os";
 import { resolve } from "node:path";
 import {
@@ -154,6 +154,7 @@ export class CodexAppServerClient extends EventEmitter {
   #stderrTail = [];
   #closed = false;
   #mcpConfigStamp = null;
+  #desktopPluginStamp = null;
   #mcpReload = null;
 
   constructor({
@@ -212,6 +213,7 @@ export class CodexAppServerClient extends EventEmitter {
       { platform: this.#platform },
     );
     this.#mcpConfigStamp = this.#configStamp();
+    this.#desktopPluginStamp = this.#readDesktopPluginStamp();
     const proc = this.#spawnImpl(prepared.command, prepared.args, prepared.options);
     this.#process = proc;
     this.#lineChunks = [];
@@ -251,6 +253,33 @@ export class CodexAppServerClient extends EventEmitter {
     } catch (error) {
       return error.code === "ENOENT" ? "missing" : null;
     }
+  }
+
+  // Codex 0.177.4 reloads config.toml but retains cached plugin MCP settings.
+  // Track versioned manifests separately without reading any pipe addresses.
+  #readDesktopPluginStamp() {
+    if (!this.#codexHome || this.#platform !== "win32") return null;
+    const root = resolve(this.#codexHome, "plugins/cache/openai-bundled/unified-computer-use");
+    try {
+      const entries = [];
+      for (const version of readdirSync(root).sort()) {
+        try {
+          const stat = statSync(resolve(root, version, ".mcp.json"), { bigint: true });
+          if (stat.isFile() && stat.size > 0n) entries.push([version, stat.ino, stat.size, stat.mtimeNs].join(":"));
+        } catch (error) {
+          if (error.code !== "ENOENT" && error.code !== "ENOTDIR") return null;
+        }
+      }
+      return entries.join("|");
+    } catch (error) {
+      return error.code === "ENOENT" ? "" : null;
+    }
+  }
+
+  needsDesktopPluginRestart() {
+    if (!this.isConnected || this.#pending.size || this.#desktopPluginStamp === null) return false;
+    const stamp = this.#readDesktopPluginStamp();
+    return Boolean(stamp && stamp !== this.#desktopPluginStamp);
   }
 
   // The desktop can refresh its MCP configuration while the phone keeps a

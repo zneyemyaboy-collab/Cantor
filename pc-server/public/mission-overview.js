@@ -1,3 +1,4 @@
+import { isFollowing } from "./thread-follow.js?v=e6d5a71fcc20";
 import { t } from "./i18n.js";
 import { iconSvg, providerIconSvg } from "./icons.js";
 import { escapeHtml } from "./markdown.js";
@@ -706,9 +707,9 @@ function renderOverviewThreadRowHtml(thread, {
   if (thread.pendingCount > 0) {
     statusChips.push(`<span class="mo-status-pill is-pending">待确认 ${thread.pendingCount}</span>`);
   }
-  if (thread.followUp) {
+  if (isFollowing(thread)) {
     const note = String(thread.followUpNote || "").trim();
-    statusChips.push(`<span class="mo-status-pill is-followup" title="${escapeHtml(note ? `待跟进：${note}` : "已标记待后续跟进")}">${iconSvg("flag", { size: 10 })}待跟进</span>`);
+    statusChips.push(`<span class="mo-status-pill is-followup" title="${escapeHtml(note ? `待跟进：${note}` : "已标记待后续跟进")}">${iconSvg("pin", { size: 10 })}待跟进</span>`);
   }
   if (thread.live) {
     statusChips.push(`<span class="mo-status-pill is-live"><i class="mo-live-pulse"></i>运行中</span>`);
@@ -737,7 +738,7 @@ function renderOverviewThreadRowHtml(thread, {
 
   const tooltipLines = [
     thread.title || "新会话",
-    thread.followUp ? (thread.followUpNote ? `待跟进：${thread.followUpNote}` : "状态：待后续跟进") : "",
+    isFollowing(thread) ? (thread.followUpNote ? `待跟进：${thread.followUpNote}` : "状态：待后续跟进") : "",
     stage ? `阶段：${stage}` : "",
     thread.driftedFrom ? `早期主题：${thread.driftedFrom}` : "",
     (thread.allFootprints || []).length ? `涉及模块：${thread.allFootprints.join(" / ")}` : "",
@@ -750,7 +751,7 @@ function renderOverviewThreadRowHtml(thread, {
     isSelected ? "is-selected" : "",
     thread.live ? "is-live" : "",
     thread.pendingCount > 0 ? "is-pending" : "",
-    thread.followUp ? "is-followup" : "",
+    isFollowing(thread) ? "is-followup" : "",
     isFailed ? "is-error" : "",
     isRecentDone ? "is-recent-done" : "",
     thread.isSlice ? "is-slice" : "",

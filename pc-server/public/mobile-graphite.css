@@ -1,0 +1,649 @@
+/* Cantor / Graphite — compact chrome, neutral surfaces, semantic state colors. */
+:root {
+  --text: #1c2127;
+  --text-secondary: #5b626d;
+  --text-muted: #656b73;
+  --mint: #20775e;
+  --cc-warning: #a04421;
+  --edge: color-mix(in srgb, var(--text) 9%, transparent);
+  --gutter: clamp(15px, 5vw, 22px);
+}
+:root[data-theme="dark"] {
+  --text: #f1f1ef;
+  --text-secondary: #b7bbbf;
+  --text-muted: #a3a6a9;
+  --mint: #86c8b3;
+  --cc-warning: #f4b68b;
+  --sheet-dim: rgb(0 0 0 / 43%);
+}
+#homeView .top-header {
+  min-height: calc(50px + var(--safe-top));
+  padding: calc(8px + var(--safe-top)) 10px 0 var(--gutter);
+  border: 0;
+  background: var(--header-bg);
+}
+#homeView:not(.archive-view) .header-title {
+  font: 600 clamp(21px, 5.85vw, 24px) / 1.15 var(--font-sans);
+  letter-spacing: -0.045em;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+#homeView:not(.archive-view):not(.focus-mode) .top-header {
+  padding-inline-start: var(--gutter);
+}
+#homeView .header-left {
+  gap: 5px;
+}
+#homeView .header-right {
+  gap: 2px;
+}
+#homeView .header-right .icon-btn {
+  width: 39px;
+  height: 40px;
+}
+#homeView .header-right .ic {
+  width: 21px;
+  height: 21px;
+}
+#listStart {
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  padding: 0;
+  margin: 0;
+  background: none;
+  border: none;
+  white-space: nowrap;
+}
+#listStart::before {
+  content: "";
+  position: absolute;
+  inset: -8px -3px;
+}
+#homeView:not(.archive-view) #connectBtn {
+  margin: 0 0 0 -5px;
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+#ccMark {
+  display: block;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  border-radius: 9px;
+  object-fit: cover;
+}
+#connectBtn #connDot {
+  position: absolute;
+  inset: auto 3px 4px auto;
+  width: 8px;
+  height: 8px;
+  box-shadow: 0 0 0 2px var(--header-bg);
+}
+.cc-preview-icon {
+  display: inline-flex;
+  color: var(--accent-ink);
+}
+.cc-preview-icon svg {
+  width: 22px;
+  height: 22px;
+}
+#homeView.archive-view :is(#connectBtn, .micro-edge),
+#homeView.focus-mode:not(.focus-all) #focusSwitch {
+  display: none;
+}
+#homeView.focus-mode .top-header {
+  padding-bottom: 6px;
+}
+#homeView #dotLaunch {
+  font-weight: 550;
+  font-size: 13px;
+  color: var(--text-secondary);
+  background: none;
+  border: 0;
+  padding-inline: 5px;
+}
+/* One vector palette for every status, independent of the page accent. */
+.cc-ink {
+  position: absolute;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+  --cc-top: #116854;
+  --cc-mid: #238b74;
+  --cc-base: #49ac96;
+  --cc-low: #75b6a7;
+  --cc-back: #a9d8cb;
+  --cc-edge: #15493f;
+}
+:root[data-theme="dark"] .cc-ink {
+  --cc-top: #d8fff0;
+  --cc-mid: #99e4ce;
+  --cc-base: #69bfab;
+  --cc-low: #3c8878;
+  --cc-back: #235348;
+  --cc-edge: #f1fff8;
+}
+.ic.cc-satin {
+  display: inline-block;
+  flex: none;
+  vertical-align: middle;
+  pointer-events: none;
+}
+.cc-satin .cc-spin {
+  transform-box: view-box;
+  transform-origin: center;
+  animation: cc-satin-turn 1.9s cubic-bezier(.34, .30, .66, .70) infinite;
+}
+@keyframes cc-satin-turn {
+  from { transform: rotate(0turn); }
+  to   { transform: rotate(1turn); }
+}
+:root[data-motion="reduce"] .cc-satin .cc-spin {
+  animation: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .cc-satin .cc-spin { animation: none; }
+}
+.cc-row-waiting .thread-sub,
+.cc-row-waiting .thread-snippet {
+  color: var(--cc-warning);
+}
+/* Equal columns keep the create action centered even when the inbox has a badge. */
+#homeBar {
+  flex: none;
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  align-items: center;
+  justify-items: center;
+  background: var(--bg);
+  border-top: 1px solid var(--cc-rule);
+  padding: 5px var(--gutter) calc(5px + var(--safe-bottom));
+}
+#homeBar > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  border: none;
+  margin: 0;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+#homeBar > button:not(.new-task) {
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  min-height: 46px;
+  padding: 2px 0;
+  background: none;
+  color: var(--text-secondary);
+  font: 500 11.5px/1.3 var(--font-sans);
+  border-radius: 12px;
+}
+#homeBar > #homeSessions[aria-current="page"] {
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+#homeBar [data-icon],
+#homeBar .import-symbol {
+  display: inline-flex;
+  position: relative;
+  align-items: center;
+  justify-content: center;
+}
+#homeBar #newTaskFab {
+  width: 45px;
+  height: 45px;
+  min-height: 45px;
+  border-radius: 50%;
+  padding: 0;
+  color: var(--bg);
+  background: var(--text);
+}
+#homeBar #newTaskFab .ic { stroke-width: 2; }
+#homeBar #wxInboxBadgeDot {
+  position: absolute;
+  top: -1px;
+  right: -3px;
+  box-shadow: 0 0 0 2px var(--bg);
+}
+#homeView .filter-bar {
+  padding-inline: 0;
+  margin-inline: var(--gutter);
+  min-height: 44px;
+  gap: 8px;
+}
+#homeView .filter-pill {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+  min-height: 44px;
+  padding-inline: 2px;
+}
+#homeView .filter-pill.is-active {
+  color: var(--text);
+  font-weight: 630;
+}
+#homeView :is(.filter-pill.is-active:after, #filterInk) {
+  height: 2px;
+  background: var(--accent-ink);
+  border-radius: 4px;
+}
+#homeView .list-scroll {
+  padding-top: 3px;
+  padding-bottom: 12px;
+  scroll-padding-bottom: 8px;
+}
+.workspace-group + .workspace-group {
+  border: 0;
+}
+.workspace-group .group-label button {
+  min-height: 43px;
+  gap: 8px;
+  color: var(--text-muted);
+}
+.workspace-group .group-label strong {
+  max-width: 75%;
+  font-size: 13.5px;
+  font-weight: 540;
+  letter-spacing: 0.01em;
+  color: var(--text-secondary);
+}
+.workspace-group .group-label button > .ic:first-child {
+  width: 17px;
+  height: 17px;
+  color: var(--text-secondary);
+}
+.workspace-group .group-label .folder-total {
+  font-size: 12px;
+}
+.workspace-group .group-label .folder-flags {
+  flex: 1;
+  min-width: max-content;
+  gap: 8px;
+}
+.workspace-group .folder-flags:before {
+  content: "";
+  height: 1px;
+  flex: 1;
+  background: var(--edge);
+  min-width: 4px;
+  margin-inline: 4px;
+}
+/* Align the guide under the folder icon. Indent only children, keeping
+   timestamps and the action targets on their original right edge. */
+#homeView .workspace-group .group-card {
+  margin: 0 0 7px 8px;
+  padding: 0 0 0 clamp(8px, 3.3vw, 15px);
+  border: 0;
+  border-left: 1px solid var(--cc-rule);
+  border-radius: 0;
+}
+#homeView .workspace-more { padding-left: 33px; }
+#homeView .thread-entry + .thread-entry:before {
+  display: block;
+  left: 33px;
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+}
+#homeView .thread-entry .thread-row {
+  grid-template-columns: 23px minmax(0, 1fr);
+  gap: 10px;
+  min-height: 46px;
+  align-items: center;
+  padding: 6px 0;
+  border-radius: 9px;
+}
+#homeView .thread-row .list-engine {
+  width: 22px;
+  height: 22px;
+  justify-self: center;
+  border-radius: 6px;
+  background-color: transparent;
+}
+#homeView .thread-row .list-engine.is-codex {
+  background-size: 94%;
+}
+#homeView .thread-body {
+  gap: 1px;
+}
+#homeView .thread-top {
+  display: flex;
+  gap: 6px;
+  padding-right: 33px;
+}
+#homeView .thread-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: 15px;
+  letter-spacing: 0.003em;
+  font-weight: 510;
+  line-height: 1.45;
+}
+#homeView .thread-pin {
+  flex: none;
+  margin-left: 1px;
+  color: var(--accent-ink);
+  order: 1;
+}
+#homeView .thread-time,
+#homeView .folder-state {
+  order: 2;
+  flex: none;
+  margin-left: auto;
+  min-width: auto;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+#homeView .folder-state,
+#homeView .thread-repair {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  line-height: 1;
+}
+#homeView .thread-repair {
+  flex: none;
+  color: var(--status-wait);
+  order: 1;
+}
+#homeView .folder-state .ic,
+#homeView .thread-repair .ic,
+#homeView .folder-count .ic {
+  color: inherit;
+}
+#homeView .folder-state.is-queued {
+  color: var(--text-secondary);
+}
+#homeView .folder-state.is-waiting,
+.folder-count.waiting {
+  color: var(--cc-warning);
+}
+#homeView .folder-state.is-running {
+  color: var(--mint);
+}
+#homeView .folder-state.is-paused {
+  color: var(--status-wait);
+}
+#homeView .folder-state.is-follow {
+  color: var(--status-wait);
+}
+#homeView .thread-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  line-height: 1.5;
+  font-size: 12.5px;
+  padding-right: 33px;
+  min-width: 0;
+  color: var(--text-muted);
+}
+#homeView .thread-snippet {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  min-width: 0;
+  display: block;
+}
+#homeView .thread-entry .thread-more {
+  top: 50%;
+  transform: translateY(-50%);
+  margin: 0;
+  color: var(--text-muted);
+}
+.workspace-group .thread-entry .thread-row:active {
+  background: var(--cc-wash);
+}
+#homeView.focus-mode .top-header :is(.header-title, #conversationHeading) {
+  font-family: var(--font-sans);
+  font-size: 22px;
+}
+#homeView.focus-mode .fd-card,
+#homeView.focus-mode .fd-compact {
+  box-shadow: none;
+  border-color: var(--cc-rule);
+}
+#homeView.focus-mode #focusBoard {
+  --fd-ink: var(--accent-ink);
+}
+#homeView.focus-mode #focusFilters [aria-pressed="true"] {
+  color: var(--accent-ink);
+  background: transparent;
+}
+.chat-header {
+  padding-top: calc(var(--safe-top) + 7px);
+  padding-bottom: 7px;
+  min-height: calc(65px + var(--safe-top));
+  background: var(--header-bg);
+}
+.chat-header .chat-title {
+  font-size: 16px;
+  font-weight: 560;
+}
+.chat-header .chat-byline {
+  font-size: 12px;
+}
+.chat-header .quota-ring {
+  color: var(--accent-ink);
+}
+#chatView .msg-agent-body {
+  font-size: 15.5px;
+  line-height: 1.8;
+}
+#chatStream .msg-user {
+  font-size: 15px;
+}
+#chatStream .msg-user-bubble {
+  border-radius: 20px 20px 6px 20px;
+}
+#liveTurnBox .cc-working {
+  width: 100%;
+  padding: 2px 0;
+  min-height: 33px;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  gap: 8px;
+  color: var(--text);
+  font: 450 13.25px/1.5 var(--font-sans);
+}
+#liveTurnBox .cc-working .cc-engine {
+  max-width: 33%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#liveTurnBox .live-phase-elapsed {
+  font-size: 12px;
+  letter-spacing: 0;
+  min-width: 5ch;
+  text-align: right;
+}
+#liveTurnBox .cc-working .cc-phase-value {
+  animation-name: cantor-sheen;
+}
+.composer-wrap {
+  padding-inline: 12px;
+}
+/* Fade the scroll viewport, including custom wallpaper. Keep the entire
+   transition inside the existing end padding when the chat is at rest. */
+#chatScroll {
+  --chat-tail: 22px;
+  padding-bottom: var(--chat-tail);
+  scroll-padding-bottom: var(--chat-tail);
+  --chat-mask: linear-gradient(to top,
+    transparent 1px, rgb(0 0 0 / 14%) 5px, rgb(0 0 0 / 86%) 17px, #000 var(--chat-tail));
+  -webkit-mask-image: var(--chat-mask);
+  mask-image: var(--chat-mask);
+}
+/* Keep the seasonal detail inside the card, above the first line of text. */
+#chatView .compose-card > .micro-edge {
+  top: 1px;
+  right: 18px;
+  width: 50px;
+  height: 11px;
+  overflow: hidden;
+}
+/* The snowbank needs a ledge. Inside the field, keep only the drifting flakes. */
+#chatView .compose-card > .micro-edge.snow > svg {
+  display: none;
+}
+:root .compose-card {
+  --input-ink: var(--text);
+  --chip-fill: var(--surface-pill);
+  --input-fill: var(--surface);
+  border-radius: 22px;
+  border: 1px solid var(--cc-rule);
+  color: var(--input-ink);
+  background: var(--input-fill);
+  padding: 12px 11px 10px;
+  box-shadow: 0 1px 5px #10142405;
+}
+:root[data-theme="dark"][data-surface="graphite"] .compose-card {
+  --input-fill: #282a2d;
+  --chip-fill: #383a3e;
+}
+:root .compose-card:focus-within {
+  border-color: var(--accent-ring);
+}
+#chatView:has(#approvalSheet:not([hidden]), #approvalReopen:not([hidden])) .micro-edge,
+#chatView:has(#lockConflictDock:not([hidden])) .micro-edge {
+  opacity: 0;
+}
+#skinSheetBackdrop .cc-preview-icon {
+  color: var(--accent-ink);
+}
+#skinSheetBackdrop .cc-preview-icon svg {
+  display: block;
+}
+#skinSheetBackdrop .skin-preview strong,
+.text-btn,
+.workspace-more,
+.chat-model-link,
+.inline-accent-btn {
+  color: var(--accent-ink);
+}
+#skinSheetBackdrop .swatch-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+#skinSheetBackdrop .sheet-panel {
+  overscroll-behavior: contain;
+}
+#skinSheetBackdrop .cc-field select {
+  margin-left: auto;
+}
+#skinSheetBackdrop .sheet-field {
+  min-width: 0;
+}
+#skinSheetBackdrop .cc-mini-preview button {
+  background: transparent;
+}
+#skinSheetBackdrop details[open] summary {
+  color: var(--text);
+}
+#skinSheetBackdrop .cc-glyphs label {
+  position: absolute;
+}
+#skinSheetBackdrop .cc-custom input[type="color"] {
+  display: block;
+  position: static;
+  opacity: 1;
+}
+#cantorPersonal .cc-mini-preview canvas {
+  margin-right: 2px;
+}
+:root[data-motion="reduce"] .mobius-dot-canvas {
+  animation: none !important;
+}
+:root[data-motion="reduce"]
+  #app
+  :is(.filter-pill, .icon-btn, .ic, .workspace-group, .compose-card, .thread-row, .sheet-panel) {
+  transition: none !important;
+}
+@media (max-width: 379px) {
+  #homeView .workspace-more { padding-left: 31px; }
+  #homeView .header-right {
+    gap: 0;
+  }
+  #homeView .header-right .icon-btn {
+    width: 36px;
+  }
+  #homeView .header-right #dotLaunch {
+    font-size: 12px;
+    padding: 0 4px;
+    min-width: 32px;
+  }
+  #homeView .filter-pill {
+    font-size: 13px;
+  }
+  #homeView .thread-entry .thread-row {
+    grid-template-columns: 22px minmax(0, 1fr);
+    gap: 9px;
+  }
+  .workspace-group .thread-title {
+    font-size: 15px;
+  }
+  #homeView .thread-entry + .thread-entry:before {
+    left: 31px;
+  }
+  #homeView .thread-sub {
+    font-size: 12.5px;
+  }
+  #liveTurnBox .cc-working {
+    font-size: 12.5px;
+    gap: 6px;
+  }
+  .compose-card .composer-box {
+    gap: 4px;
+  }
+}
+@media (max-width: 345px) {
+  #homeView .filter-pill {
+    font-size: 12px;
+    padding-inline: 0;
+  }
+  :root .compose-card {
+    padding-inline: 8px;
+  }
+  #ccMark { width: 30px; height: 30px; }
+  #homeView .workspace-group .group-card { padding-left: 8px; }
+}
+
+#homeView .thread-sub {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+}
+
+/* The live activity belongs to the transcript. The empty space below a
+   short reply must not get inserted between the message and its status. */
+#chatScroll .live-working-slot {
+  margin: 0;
+  min-width: 0;
+}
+#skinSheetBackdrop #skinAccentGrid .swatch-btn.is-active {
+  outline: 0;
+  box-shadow: none;
+  border: 0;
+  background: none;
+}
+#skinSheetBackdrop #skinAccentGrid .swatch-btn.is-active:focus-visible {
+  outline: 2px solid var(--accent-ink);
+}
+#skinSheetBackdrop .skin-preview > div {
+  font-family: var(--font-sans);
+  font-weight: 560;
+  letter-spacing: -0.025em;
+}
+#homeView .cantor-brand .micro-edge.tiny {
+  top: -1px;
+}

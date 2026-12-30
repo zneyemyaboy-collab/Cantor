@@ -1,3 +1,6 @@
+import { bindGraphiteDesktop } from "./graphite-desktop.js?v=f8ed29c00636";
+import { nameCreatedThread } from "./opening-title.js?v=3fc6a1fca765";
+import { isFollowing, saveFollow } from "./thread-follow.js?v=e6d5a71fcc20";
 import { createSessionState } from "./session-state.js";
 import { t } from "./i18n.js";
 import { apiGet, apiPost, apiRequest, apiUrl, isDemoMode } from "./api-client.js?v=20261203v";
@@ -141,7 +144,7 @@ import {
   renderSidebarThreadListHtml,
   resolveBatchDragRowId,
   resolveProjectGroupCollapsed,
-} from "./project-board.js?v=20261204b";
+} from "./project-board.js?v=0fa515870365";
 import {
   collectNewThreadCwdOptions,
   formatCwdParts,
@@ -149,7 +152,7 @@ import {
   normalizeDraftCwdInput,
   renderNewThreadCwdListHtml,
 } from "./new-thread-cwd.js?v=20261125cwd1";
-import { renderMissionOverviewHtml, renderTycoonHudHtml } from "./mission-overview.js?v=20261204b";
+import { renderMissionOverviewHtml, renderTycoonHudHtml } from "./mission-overview.js?v=141ed297b07b";
 import { createTycoon3DWorld } from "./tycoon-3d.js?v=20261207a";
 import {
   createInitialSpriteState,
@@ -3265,8 +3268,7 @@ function openThreadContextMenu(threadId, clientX = 0, clientY = 0) {
     <button type="button" class="thread-context-menu-item" data-menu-action="fork">${iconSvg("fork", { size: 14 })}<span>分叉会话</span></button>
     <button type="button" class="thread-context-menu-item" data-menu-action="continue-agent">${iconSvg("refresh", { size: 14 })}<span>换 Agent 继续</span></button>
     <button type="button" class="thread-context-menu-item" data-menu-action="rename">${iconSvg("edit", { size: 14 })}<span>重命名</span></button>
-    <button type="button" class="thread-context-menu-item" data-menu-action="pin">${iconSvg("pin", { size: 14 })}<span>${thread.pinned ? "取消项目内置顶" : "在当前项目置顶"}</span></button>
-    <button type="button" class="thread-context-menu-item" data-menu-action="followup">${iconSvg("flag", { size: 14 })}<span>${thread.followUp ? "取消待跟进" : "标记待跟进"}</span></button>
+    <button type="button" class="thread-context-menu-item" data-menu-action="followup">${iconSvg("pin", { size: 14 })}<span>${isFollowing(thread) ? "取消待跟进" : "标记待跟进"}</span></button>
     <button type="button" class="thread-context-menu-item" data-menu-action="archive">${iconSvg("archive", { size: 14 })}<span>${thread.archived ? "解除归档" : "归档会话"}</span></button>
   `;
   document.body.appendChild(menu);
@@ -3312,16 +3314,9 @@ function openThreadContextMenu(threadId, clientX = 0, clientY = 0) {
       } catch (error) {
         showToastBanner("重命名失败", { detail: formatActionError(error), error: true });
       }
-    } else if (action === "pin") {
-      try {
-        await apiPost("api/thread/pin", { threadId, pinned: !thread.pinned });
-        await refreshThreads();
-      } catch (error) {
-        showToastBanner("置顶设置失败", { detail: formatActionError(error), error: true });
-      }
     } else if (action === "followup") {
       try {
-        await apiPost("api/thread/followup", { threadId, followUp: !thread.followUp });
+        await saveFollow((route, body) => apiPost("api/thread/" + route, body), threadId, thread, { followUp: !isFollowing(thread) });
         await refreshThreads();
       } catch (error) {
         showToastBanner("待跟进设置失败", { detail: formatActionError(error), error: true });
@@ -3416,7 +3411,7 @@ function renderSidebarFollowUpBar() {
   const scopedThreads = state.scopedProjectCwd
     ? (state.threads || []).filter((t) => isSameProjectCwd(t.cwd, state.scopedProjectCwd))
     : (state.threads || []);
-  const count = scopedThreads.filter((t) => Boolean(t?.followUp)).length;
+  const count = scopedThreads.filter(isFollowing).length;
   if (count === 0) {
     state.followUpOnlyFilter = false;
   }
@@ -4146,7 +4141,7 @@ function syncFollowUpPopover() {
   const summarizeBtn = $("followUpAutoSummarizeBtn");
   if (!pop || !input) return;
   const thread = state.activeThread;
-  if (!thread || !thread.followUp) {
+  if (!thread || !isFollowing(thread)) {
     pop.hidden = true;
     state.followUpPopoverOpen = false;
     $("activeFollowUpBadge")?.setAttribute("aria-expanded", "false");
@@ -4181,7 +4176,7 @@ function positionFollowUpPopover() {
 }
 
 function setFollowUpPopoverOpen(open) {
-  const next = Boolean(open && state.activeThread?.followUp);
+  const next = Boolean(open && isFollowing(state.activeThread));
   state.followUpPopoverOpen = next;
   const pop = $("followUpPopover");
   const badge = $("activeFollowUpBadge");
@@ -4202,8 +4197,10 @@ function setFollowUpPopoverOpen(open) {
 
 async function updateThreadFollowUp(threadId, payload = {}) {
   if (!threadId) return null;
-  const res = await apiPost("api/thread/followup", { threadId, ...payload });
+  const thread = state.activeThread?.id === threadId ? state.activeThread : state.threads.find(t => t.id === threadId);
+  const res = await saveFollow((route, body) => apiPost("api/thread/" + route, body), threadId, thread, payload);
   const patch = {
+    ...(res.pinned === false ? { pinned: false } : {}),
     followUp: Boolean(res?.followUp),
     followUpNote: String(res?.followUpNote || ""),
     followUpUpdatedAt: Number(res?.followUpUpdatedAt) || 0,
@@ -4331,7 +4328,7 @@ function renderTopbarAndControls() {
 
   renderActiveHeading(thread.title || "新会话", thread.cwd || "", { editableCwd: false });
 
-  const isFollowUp = Boolean(thread.followUp);
+  const isFollowUp = isFollowing(thread);
   const followUpNote = String(thread.followUpNote || "").trim();
   const followUpSummarizing = Boolean(thread.followUpSummarizing);
   topbar?.classList.toggle("is-followup", isFollowUp);
@@ -4489,6 +4486,7 @@ function renderCodexCompatBanner() {
 }
 
 function renderLiveBanner() {
+  state.graphiteUI?.refresh();
   const banner = $("liveBanner");
   if (state.toastActive) {
     banner.classList.remove("is-ambient");
@@ -5298,6 +5296,7 @@ function renderStreamingTurn({ preserveAnchor = true } = {}) {
 }
 
 function renderActiveMessages() {
+  state.graphiteUI?.refresh();
   const thread = state.activeThread;
   const turnListEl = $("turnList");
   const loadOlderWrap = $("loadOlderWrap");
@@ -7175,6 +7174,7 @@ async function handleSend({ overrideText = null, clearDraft = true, forceGoal = 
           taskMode: draftTask.mode || "",
         } : {}),
       }, { timeoutMs: requestTimeoutMs });
+      if(created?.thread?.id) void nameCreatedThread(apiPost,created,text,cleanImages.length>0);
       state.newThreadTaskDraft = null;
       usageTracker.track({ type: "composer.turn_send", area: "composer", target: "composer.turn_send", label: "对话发送指令", meta: { mode: "new", provider } });
       saveNewThreadPrefs(provider, { model, effort });
@@ -7500,6 +7500,7 @@ async function relayThreadWithProfile(altProfile, context = {}) {
       permissionMode,
       goalMode,
     }, { timeoutMs: cleanImages.length ? 60_000 : 35_000 });
+    if(created?.thread?.id) void nameCreatedThread(apiPost,created,text,cleanImages.length>0);
     if ($("promptInput")) $("promptInput").value = "";
     state.images = [];
     state.attachedFiles = [];
@@ -12601,6 +12602,7 @@ function applyThemeMode(mode = loadThemeMode(), { persist = false } = {}) {
     btn.dataset.theme = resolved;
   }
   scheduleMermaidHydration(document, { forceThemeSync: true });
+  state.graphiteUI?.recolor();
   return { mode: safeMode, resolved };
 }
 
@@ -13250,7 +13252,7 @@ function bindEvents() {
   const handleToggleActiveFollowUp = async () => {
     const thread = state.activeThread;
     if (!thread?.id) return;
-    const nextFollowUp = !thread.followUp;
+    const nextFollowUp = !isFollowing(thread);
     try {
       await updateThreadFollowUp(thread.id, {
         followUp: nextFollowUp,
@@ -16326,8 +16328,10 @@ function bindEvents() {
         permissionMode,
         goalMode,
       });
+      if(created?.thread?.id) void nameCreatedThread(apiPost,created,text);
       saveNewThreadPrefs(provider, { model, effort });
       $("newPromptInput").value = "";
+      state.graphiteUI?.updateHint();
       $("newGoalCheckbox").checked = false;
       $("newThreadModal").close();
       const createdProvider = created?.thread?.provider || provider;
@@ -16619,6 +16623,7 @@ function bindEvents() {
     updateSettingsTabBadge();
     try {
       await apiPost("api/settings", { agentAutoTitle: enabled });
+      state.graphiteUI?.updateHint();
       showToastBanner(enabled ? "已开启 AI 会话主动同步标题" : "已关闭 AI 会话主动同步标题");
     } catch (error) {
       e.target.checked = !enabled;
@@ -17701,6 +17706,11 @@ async function init() {
   });
   hydrateDeclarativeIcons(document);
   applyThemeMode(loadThemeMode());
+  state.graphiteUI=bindGraphiteDesktop({
+    state,openFile:openFilePreviewModal,
+    providerName:provider=>providerVisualMeta(provider)?.short || provider || "AI",
+    isBoard:isBoardViewActive,running:isActiveThreadRunning,livePhase:currentInlineLivePhase,
+  });
   bindVisualViewport();
   syncProfileSelectors();
   syncModelAndEffortSelectors();
@@ -17723,6 +17733,10 @@ async function init() {
   const telemetryPromise = refreshTelemetry().catch(() => {});
   if (!isDemoMode()) {
     void apiGet("api/settings").then((res) => {
+      if (res?.settings && Object.hasOwn(res.settings, "agentAutoTitle")) {
+        $("agentAutoTitleToggle").checked=res.settings.agentAutoTitle!==false;
+        state.graphiteUI?.updateHint();
+      }
       if (res?.settings && Object.hasOwn(res.settings, "localUsageTracking")) {
         state.localUsageTracking = res.settings.localUsageTracking !== false;
       }

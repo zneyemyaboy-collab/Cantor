@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createAgentControlServer } from "../src/server.mjs";
+import { createMobileTransport } from "../public/mobile-transport.js";
 
 async function instance(t) {
   const root = await mkdtemp(join(tmpdir(), "receipt-server-"));
@@ -67,6 +68,35 @@ test("lost receipts, concurrent retransmission, same text with different IDs and
     await post(route, body);
   }
   assert.equal(calls.length, 4);
+});
+
+test("mobile opens a committed new thread when only its POST response gets stuck", { timeout: 12_000 }, async (t) => {
+  const { post, calls } = await instance(t);
+  const requests = [];
+  const mobile = createMobileTransport({
+    base: "", storage: () => null,
+    fetchImpl: async (path, options) => {
+      const body = JSON.parse(options.body);
+      requests.push([path, body.clientRequestId]);
+      const reply = await post(path, body);
+      if (path === "/api/thread/new") {
+        // The real HTTP handler committed to the isolated SQLite store. Drop
+        // the response downstream without preventing the read-only lookup.
+        return new Promise((_, reject) => {
+          options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true });
+        });
+      }
+      return Response.json(reply.json, { status: reply.status });
+    },
+  });
+  const result = await mobile.post("/api/thread/new", { text: "fixture" });
+  assert.equal(result.recovered, true);
+  assert.equal(result.threadId, "codex:default:created");
+  assert.equal(result.turn.id, "turn-1");
+  assert.deepEqual(calls, ["fixture"]);
+  assert.deepEqual(requests.map(([path]) => path), ["/api/thread/new", "/api/delivery/status"]);
+  assert.equal(new Set(requests.map(([, id]) => id)).size, 1);
+  assert.equal(mobile.hasOutstanding(), false);
 });
 
 test("uncertain execution is never automatically replayed, old clients remain compatible", async (t) => {

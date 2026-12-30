@@ -1,3 +1,4 @@
+import { isFollowing } from "../public/thread-follow.js";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
@@ -268,6 +269,7 @@ test("selectThread renders retry state instead of stuck loading on failure and i
 
   let fetchHandler = async () => ({ thread: null });
   const ctx = vm.createContext({
+    isFollowing,
     console,
     URL,
     Date,

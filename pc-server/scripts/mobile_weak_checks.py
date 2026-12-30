@@ -96,32 +96,39 @@ window.HarmonyBridge={
 
 def check_running_mark(page, prefix, screens):
     """The running indicator fits the existing header and has no JS frame loop."""
-    mark = page.locator('[data-collapse="running"] .cantor-orbit')
+    if not page.locator('[data-collapse="running"]').count():
+        page.locator("#homeMenuBtn").click()
+        page.locator('[data-group-mode="status"]').click()
+    mark = page.locator('[data-collapse="running"] > svg:first-child')
     mark.wait_for(state="visible")
-    # A decorative glyph must not change the name or move the count.
-    assert mark.evaluate("el=>el.closest('svg').getAttribute('aria-hidden')==='true'")
-    assert mark.evaluate("el=>el.closest('button').innerText.includes('运行中')")
-    info = mark.evaluate("""el=>{
-      const icon=el.closest('svg'), button=el.closest('button');
-      const r=icon.getBoundingClientRect(), n=button.querySelector('span').getBoundingClientRect();
-      const animations=icon.getAnimations({subtree:true});
-      const point=el.querySelector("circle");
-      const frames=[0,600,1200,1800,2400].map(ms=>{
-        for(const a of animations){a.pause();a.currentTime=2400+a.effect.getTiming().delay+ms+(a.animationName==='cantor-rise'?600:0);}
-        const p=point.getBoundingClientRect();
-        return [p.x+p.width/2-r.left,p.y+p.height/2-r.top,button.querySelector("span").getBoundingClientRect().x];
-      });
-      return {width:r.width,height:r.height,count:n.x,frames,names:animations.map(a=>a.animationName)};
+    assert mark.get_attribute("aria-hidden")=="true"
+    assert mark.evaluate("el=>el.closest('button').getAttribute('aria-label').startsWith('运行中 ')")
+    info = mark.evaluate("""async el=>{
+      const button=el.closest('button'), count=button.querySelector('span');
+      const r=el.getBoundingClientRect(), x=count.getBoundingClientRect().x;
+      const text=button.innerText.trim();
+      const frames=[];
+      for(let i=0;i<5;i++){
+        await new Promise(resolve=>requestAnimationFrame(resolve));
+        frames.push(count.getBoundingClientRect().x)
+      }
+      return {width:r.width,height:r.height,count:x,frames,text,
+        drawn:!!el.querySelector('g.cc-spin path') && !!document.getElementById('cc-satin-window'),
+        animations:el.getAnimations({subtree:true}).length};
     }""")
-    assert sorted(info["names"]) == ["cantor-across", "cantor-rise"], info
-    frames = info["frames"]
-    assert 16 <= info["width"] == info["height"] <= 18 and frames[0][0]-frames[2][0] > 4, info
-    assert frames[1][1]-frames[3][1] > 1 and abs(frames[0][0]-frames[-1][0]) < 0.05, info
-    assert all(0 < x < info["width"] and 0 < y < info["height"] and n == info["count"] for x,y,n in frames), info
+    assert 17 <= info["width"] == info["height"] <= 20 and info["drawn"], info
+    assert info["animations"]==1 and info["text"].isdigit(), info
+    assert all(abs(x-info["count"])<0.1 for x in info["frames"]), info
     if screens:
         page.screenshot(path=str(screens / ("浅色运行中.png" if prefix else "深色运行中.png")))
     page.emulate_media(reduced_motion="reduce")
-    assert mark.evaluate("el=>el.getAnimations({subtree:true}).length===0")
+    assert mark.evaluate("""async el => {
+      await new Promise(resolve=>requestAnimationFrame(resolve));
+      const frame=()=>[...el.querySelectorAll('.cc-spin')].map(e=>getComputedStyle(e).transform).join();
+      const before=frame();
+      await new Promise(resolve=>setTimeout(resolve,130));
+      return before===frame() && el.getAnimations({subtree:true}).every(a=>a.playState!=="running");
+    }""")
     assert mark.is_visible()
     page.emulate_media(reduced_motion="no-preference")
 
@@ -336,6 +343,7 @@ def check_order(page, prefix, errors, screens):
         }
         if(url.searchParams.get("id")===t.id){
           const activity={turnId:task.id,status:"running",plan:s.plan};
+          if(s.receiptAt) Object.assign(activity,{phase:"已收到指令",updatedAt:s.receiptAt});
           if(api==="/api/thread/activity")return Response.json({live:true,changed:false,activity,streaming:s.replay});
           if(api==="/api/thread"){
             s.reads++;
@@ -347,7 +355,8 @@ def check_order(page, prefix, errors, screens):
     }""")
     loc('[data-open-thread="codex:b:sample"]').first.click()
     wait("fixture.order.reads && fixture.order.rows().includes('正在复核第 16 页')")
-    assert loc("#chatStateBadge .cantor-orbit").is_visible()
+    assert loc("#chatStateBadge .cc-satin .cc-spin").is_visible()
+    assert not loc("#chatStateBadge .cantor-orbit").count()
     assert loc("#chatStateBadge").inner_text() == "运行中"
     # The live reply has no corresponding history item at the time of the tap.
     ev("""() => {
@@ -368,11 +377,19 @@ def check_order(page, prefix, errors, screens):
       const s=fixture.order;
       s.emit("item/agentMessage/delta",{itemId:s.old.id,delta:"，已核对封面。"});
       s.emit("item/completed",{item:s.old});
+      s.receiptAt=Date.now()-44000;
       s.ack();
     }""")
     wait("fixture.order.rows().includes('已核对封面。')")
     ordered("之前已经显示的进度", "已核对封面。", "顺便检查目录")
-    ev("fixture.order.start(fixture.order.next.id,fixture.order.next.text)")
+    wait("document.querySelector('#liveTurnBox .agent-working-text')?.innerText==='已追加，等待本轮更新'")
+    ev("""() => {
+      const s = fixture.order;
+      s.emit("item/started",{item:s.user});
+      s.receiptAt=0;
+      s.start(s.next.id,s.next.text);
+    }""")
+    wait("!document.querySelector('#liveTurnBox .agent-working-text')?.innerText.includes('已追加')")
     wait("fixture.order.rows().includes('收到，接着检查目录。')")
     ordered("之前已经显示的进度", "顺便检查目录", "收到，接着检查目录。")
     if screens:

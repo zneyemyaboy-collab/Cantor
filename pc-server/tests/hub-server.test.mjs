@@ -1119,3 +1119,47 @@ test("Codex speeds travel from HTTP through thread preferences to new turns only
     { method: "turn/start", effort: "high" },
   ]);
 });
+
+
+test("mobile routing profiles exclude quota and CLI work, preserve order and expose only routing fields", async (t) => {
+  const root = await mkdtemp(resolve(os.tmpdir(), "ac-routing-"));
+  const srv = await createAgentControlServer({
+    port: 0, disableRelay: true, disableTunnel: true, disableUpdateCheck: true,
+    dataDir: resolve(root, "data"),
+    env: {
+      ...process.env, AGENT_CONTROL_DISABLE_AUTOMATIONS: "1",
+      CODEX_BIN: MOCK_CODEX_BIN, CLAUDE_BIN: MOCK_CLAUDE_BIN, AGY_BIN: MOCK_AGY_BIN,
+      AGENT_CONTROL_CODEX_HOMES: JSON.stringify([{id:"a", home:resolve(root,"codex")}]),
+      AGENT_CONTROL_CLAUDE_CONFIG_DIRS: JSON.stringify([{id:"c", home:resolve(root,"claude")}]),
+      AGENT_CONTROL_AGY_APP_DATA_DIRS: JSON.stringify([{id:"cli", home:resolve(root,"agy"), profileType:"cli"}]),
+      AGENT_CONTROL_GROK_HOMES: JSON.stringify([{id:"g", home:resolve(root,"grok")}]),
+      AGENT_CONTROL_ZCODE_HOME: resolve(root, "zcode"),
+    },
+  });
+  t.after(async () => {
+    await srv.close();
+    await rm(root, { recursive:true, force:true, maxRetries:5, retryDelay:50 });
+  });
+  await srv.start();
+  let fullReads = 0;
+  const original = srv.hub.listProvidersAndProfiles.bind(srv.hub);
+  const routes = [
+    {provider:"codex",id:"a",installed:true,online:true,health:{disabled:true},home:"private",account:{label:"private"}},
+    {provider:"codex",id:"b",installed:true,online:false,health:{disabled:false}},
+    {provider:"deepseek",id:"d",installed:false,online:false,health:{disabled:false}},
+  ];
+  srv.hub.listRoutingProfiles = async () => routes;
+  srv.hub.listProvidersAndProfiles = async () => {
+    fullReads++;
+    return {profiles:routes,cliStatus:{},providers:[]};
+  };
+  const fast = await jsonReq(srv.url, "/api/providers?view=routing");
+  assert.equal(fast.status,200);
+  assert.equal(fullReads,0);
+  assert.deepEqual(fast.data.profiles,routes.map(({provider,id,installed,online,health})=>({provider,id,installed,online,health})));
+  assert.equal(fast.data.cliStatus,undefined);
+  const full = await jsonReq(srv.url, "/api/providers");
+  assert.equal(fullReads,1);
+  assert.ok(full.data.cliStatus);
+  srv.hub.listProvidersAndProfiles = original;
+});

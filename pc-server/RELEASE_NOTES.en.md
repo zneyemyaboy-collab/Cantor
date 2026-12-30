@@ -2,9 +2,239 @@
 
 > Plain-language English release notes for end users covering key additions, improvements, and fixes in each version. Keep this file in sync with `RELEASE_NOTES.md` whenever user-visible changes ship; the in-app "Version & Updates" modal loads it automatically for non-Chinese UI locales.
 
+## Mobile chat composer
+
+- Removed the strip of snow above the input field. Messages and photos now fade out just above the composer when you scroll back. The last line stays fully visible at the bottom.
+
+## Loading conversations on mobile
+
+- The morphing particle animation is back while a new conversation starts or earlier chats load. Reduce Motion shows a still dot pattern.
+- Cached messages still appear immediately. Running indicators and thinking animations are unchanged.
+
+## WeChat import
+
+- Fixed imports that stopped when a short title on a nested chat card was misread. Cantor can now follow up to three nested cards in sequence and checks each against its preview. Manual capture can also bring WeChat forward on an idle desktop when another app covers it.
+- Fixed missing attachments and failed imports when Cantor mistook a WPS file in a forwarded chat history for a photo. Cantor also checks the name and size of files with uncommon extensions.
+- Fixed a stall at 26% after desktop WeChat had been idle. Progress now distinguishes switching conversations from checking the title. If the window stops responding, Cantor ends the capture and keeps your draft.
+- Cantor checks whether attachments are already available to copy before starting a download. It also rechecks small text and message times in the same nested history window when a preview is unclear.
+
+## Mobile notifications
+
+- Removed the gray in-app notification banner. Your phone controls system banners. Notifications and unread indicators remain in the Cantor inbox.
+
+## Starting conversations with images
+
+- Send opens the editable conversation before attachment processing. For image-only attachments totaling up to 2 MiB after preparation, the first request carries both text and images. Larger files retain chunked uploads.
+- The mobile app checks for a newer interface on returning to an idle home screen. Drafts, uploads, outstanding requests and open conversations keep the current page in place.
+
+## Chat history on mobile
+
+- “Show earlier messages” now sits between two fine wavy lines. Tap the text or either line to load earlier messages.
+
+## Starting a conversation on mobile
+
+- The first message appears in the conversation immediately. You can draft the next message while waiting for confirmation. Nothing else is sent automatically.
+- Return to the list and reopen a pending conversation. Failed starts preserve both drafts, and reconnecting checks the existing receipt.
+- The composer can load account routing information independently of quota and CLI checks.
+
+## Mobile activity indicator
+
+- A single satin ring marks running conversations in lists, folders, Focus, the creation screen and the chat header. The highlight stays in motion across list updates and navigation.
+- Light and dark themes use separate palettes. Reduce Motion keeps the ring still. The thinking animation below the reply retains its own settings.
+
+## New conversations on mobile
+
+- Fixed a long wait after the computer had already created a conversation. If the original response is slow, the phone checks the same request and opens the confirmed conversation. If you return to the list first, you stay on your current screen.
+- If the connection drops before confirmation, your draft stays available. Sending the same draft again checks the original request first to help prevent duplicates.
+
+## Camera and new conversations
+
+- In mobile app 1.2.1, tap + in either composer and choose Camera. A confirmed photo goes into the current draft and can be removed before sending. Gallery and Files remain available.
+- Type as soon as the new conversation opens. The first message appears while attachments upload and the computer confirms the request. Your draft stays available if creation fails.
+
+## Mobile conversations
+
+- The bottom bar now has Conversations, +, and Import. Return to all conversations, start a new one, or import from WeChat.
+- Tap the Cantor app icon at the top left to check the connection. Running and pending counters no longer occupy a header row.
+- Expanded folders indent their conversations beside a subtle guide. A simple rotating ring marks active tasks and stays still with Reduce Motion.
+
+## Simpler mobile home
+
+- Removed the bottom bars and the Workbench and Results shortcuts in the conversation list and Focus mode. Tap + next to WeChat import to start a conversation or the top-left title to scroll to the top. Files and conversations are unchanged.
+- A small double helix of particles marks active tasks. Reduce Motion keeps it still without stopping count updates.
+
+## Home conversation icons
+
+- Small status icons replace labels in rows, folders and counters. A pin means follow-up, a wrench flags a repair or failure, and an hourglass shows a queued task. Open the row menu for the full status.
+- Tag-only follow-up notes no longer add a second line. The original note remains searchable and editable.
+
+## File cards on mobile
+
+- Files in replies now show a folded page in a familiar color. PDFs are red, Word documents blue, PowerPoint slides orange, and Excel sheets green. Tap the page or filename to preview, or the button on the right to download.
+
+## Compact conversations and inline activity
+
+- The phone list uses a single 46 px row for most conversations. Follow-up notes keep a second line and previews remain searchable.
+- The current action and timer stay beside the latest content and scroll with the conversation, including short replies.
+- A single text layer prevents overlapping labels when the action changes.
+
+## Graphite and shorter conversation titles
+
+- Choose from 24 accent colors, including the original six, or use a color picker or hex value. Open Appearance on your phone or use the palette button in the desktop sidebar.
+- Slide across the running count on the phone to switch tasks. The bottom bar opens the workbench and results without changing your notification preferences. Weixin import is next to the connection status. The phone no longer offers AI team scheduling. Existing conversations and files are preserved.
+- Select which of the six thinking animations rotate between turns. Activity labels transition in place. Reduce motion and optional seasonal accents are available in Appearance.
+- New conversations get a short local title from the opening prompt. Manual titles take precedence. You can turn off automatic naming in the desktop update settings.
+
+## Verifying forwarded Weixin chats
+
+- Fixed a false window-switch error when an emoji in a nickname was missing from the card text. When titles render differently, Cantor checks the preview against the opened conversation before continuing.
+- Plain text is copied from the individual messages where available. Attachments follow conversation order, including nested records. Missing or unfinished originals leave the draft intact.
+- Mobile and desktop now share the same transcript parser. Symbol-only names, video durations and overlapping sender labels are handled more consistently.
+
+## Faster Weixin imports
+
+- Manual imports prepare text recognition while locating the Weixin window. PCs with the optional local OpenVINO runtime can run the same models faster, with automatic fallback to the original engine.
+- Image copies wait for the file offer to settle, avoiding repeated reads of invalid paths. Scrolling checks overlapping pixels first and uses full matching when the view changes.
+- Forwarded chats get a targeted second look at timestamps with missing sender labels, so adjacent messages are less likely to merge.
+
+## Importing files after Weixin goes to the system tray
+
+- Manual imports check that the desktop window is updating. If Weixin is on Discover or Contacts, Cantor returns to Chats and verifies the File Transfer Assistant heading.
+- Pinned previews pause when Weixin is closed to the tray so a frozen view of past messages is never forced back onto the desktop. Minimize the window to keep previews active.
+- Fixed selection when search results move while loading and duplicate image markers when a photo spans multiple screens in a forwarded chat.
+- Mobile can load every original from a batch index even when a running older host lists only ten attachments. New imports need no archive. An incomplete index leaves the current draft untouched.
+
+## Repeated forwards and Chinese text
+
+- WeChat imports can recognize shortened filenames in record folders and duplicate copies of the same video. A shortened filename is accepted only when the original with the full name matches byte for byte.
+- Non-interactive Codex helpers started in Antigravity scratch folders stay off the mobile home screen. Renamed chats, follow-ups and conversations continued by the user stay visible.
+- If an affected helper chat received question marks, Cantor can show a matching local prompt with a source note. It never rewrites model history or resends the task.
+
+## Videos and window changes in WeChat imports
+
+- Fixed video durations being read as message timestamps and video previews being treated as photos. Cantor checks the duration, cover and completed file before importing a video.
+- Brief overlays now allow a short wait for the same window and target to be verified again. Persistent obstructions or changed content stop the action and preserve the draft.
+- Failed imports no longer leave a red 96% indicator.
+- Returning to the chat list releases the media player immediately while keeping the exit animation.
+
+## WeChat import startup and video matching
+
+- The phone shows reported progress and elapsed wait time. It checks the original request for a result without triggering another capture.
+- Cantor checks WeChat windows first and loads control and attachment readers on demand. Separate deadlines cover startup, window discovery and local storage.
+- When WeChat keeps both an original video and a compressed copy, Cantor compares the cover, duration and multiple frames before choosing the original.
+
+## WeChat albums and record windows
+
+- Fixed false window-change warnings for short titles and nested photo albums. Cantor checks the content of reused windows and verifies the target again after pointer movement.
+- Import more than ten originals from a forwarded chat. With an older host, files from the tenth onward are bundled for compatibility. The mobile page expands the originals in order and keeps the ZIP available if the index cannot load.
+
+## WeChat attachments and task progress
+
+- Cantor checks short forwarded chats for visible content. When text recognition misses spaces in an English filename, Cantor uses the size and source to verify the original and avoids guessing between matching local files.
+- When WeChat reports that a file was received before it finishes writing, Cantor waits and checks again.
+- Running chats distinguish the initial request from a confirmed follow-up. The timer still covers the whole turn. Cached receipts alone no longer indicate that the computer is online.
+
+## WeChat forwarded chat history
+
+When the first tap fails to open a forwarded chat or a nested record, Cantor verifies the original card before retrying. Fixed two issues that could interrupt an import when the last page had a blank margin or text recognition missed spaces between letters and numbers in a filename.
+
+## Navigation and gestures
+
+Chats slide in and out in opposite directions. Notifications, usage, search and engine tabs now transition smoothly. Drag a bottom sheet down by its handle or title to dismiss it, or release a short drag to let it spring back. With reduced motion enabled, pages switch immediately.
+
+## Follow-ups and balance refresh
+
+A single pin marks conversations for follow-up. Existing marks and notes are preserved. Follow-ups stay out of the automatic archive, and the timer restarts when the mark is cleared. Opening the quota panel checks stale DeepSeek balances and retries a failed check once. Balance and list timestamps are shown separately.
+
+## Permissions in the composer
+
+Tap the shield in a chat or new task to choose execution permissions. The duplicate shortcut in the attachment menu and built-in microphone input are gone. Audio file uploads and playback remain available.
+
+## Automatic conversation archive
+
+After 72 hours of inactivity, user conversations across all workspaces move to Cantor’s archive, except for conversations marked for follow-up. Active, queued and pending conversations and drafts stay visible. Restoring a conversation restarts its timer. Archiving does not delete files or messages.
+
+## Large videos and filenames with spaces
+
+Local Markdown links now resolve encoded spaces consistently for images, videos and documents. Large video exports support range playback and downloads within the existing file access scope.
+
+## Conversations by workspace
+
+The home screen groups conversations by workspace. Tap a folder to expand or collapse it. Active and pending counts stay visible. Search includes older conversations, and the home menu can switch back to grouping by status.
+
+After 72 hours of inactivity, a conversation moves to the mobile archive without changing its original history. Running, queued and pending conversations stay on the home screen. Restoring a conversation starts a new 72-hour window.
+
+## Image previews and command receipts
+
+Fixed thumbnail generation for non-ASCII paths on Windows. Image slots now survive connection errors, retry at a smaller size and resume when the network returns. Downloads still use the originals. Command receipts now distinguish waiting for a model response from an unconfirmed connection.
+
+## Math and diagrams on mobile
+
+Equations display fractions, subscripts and exponents. Zoom Mermaid diagrams or view and copy the source. Both renderers are bundled with Cantor and load only when needed.
+
+## Forwarded WeChat records
+
+Cantor now rechecks the same page when images arrive late or the window briefly goes blank. Text recognition no longer consumes the page loading timeout. Existing drafts stay intact when an original cannot be verified.
+
+## Mobile conversation attachments
+
+Fixed raw Codex file references and names cut off at spaces. Standalone document references now appear as download cards in place. Copied replies retain the file names.
+
+## WeChat import
+
+Fixed false missing-file warnings in forwarded chat records. Capture now handles spaces between numbers and Chinese text, counts hard links to one original only once, and verifies the contents of repeated downloads.
+
+Capture the latest message by default. Other ranges and screenshots are under More options. Captured files appear above the conversation and history, with removable references in your draft and no duplicate uploads.
+
+## WeChat imports
+
+Attachments share a directory scan per poll. Pinned previews reuse unchanged, verified text. Cantor waits for delayed images on the same page of a forwarded conversation. If originals remain unverified, it asks you to retry and keeps the draft.
+
+## Mobile inbox
+
+Internal child sessions from Codex, Antigravity and DeepSeek Harness no longer appear as separate conversations on the home screen. Parent conversations and their files remain available.
+
+## A simpler Cantor 2.0 mobile workspace
+
+The bottom bar now has four controls. The Dot shortcut has been removed from the 2.0 workspace. Classic and existing pairings stay intact. Send follow-ups from the task card and open supervision under More.
+
+Start with a goal and optionally add acceptance criteria. Team settings keeps accounts, models, modes and budgets together. You still review the scope before submitting. A pixel crab highlights the active stage, pauses at decisions and respects reduced motion.
+
+## Cantor 2.0 team workspace
+
+The original Cantor 1.0 conversation list remains available. Choose Focus mode in the home menu for 2.0 and return from the top bar. A team can use Auto, Solo, Arena, Swarm or Hybrid. Review the goal, acceptance criteria, accounts and dispatch budget. Pin models and reasoning levels by role if needed.
+
+The updated host can coordinate while the phone is away, work on isolated copies and flag conflicts, missing evidence or approval requests. Older hosts support text-only coordination while the phone page stays in the foreground.
+
+Closing a batch early no longer puts an acknowledged item back into the draft. Single-task reviews keep the initial goal and require a specific issue before requesting a repair.
+
+## Optional mobile Focus mode
+
+Choose Focus mode in the home menu to see pending decisions, running steps and recent results together. Send a follow-up, queue it, save an idea or review multiple destinations before sending. The briefing tracks changes since you left. Routine completion alerts go to the local inbox by default.
+
+Request a self-check or authorize a separate review of a single task on the updated host. You can cap the time and number of repair rounds. The reviewer checks evidence in the reply. You decide whether to accept the result.
+
+Return to Classic restores your conversation list and alert preferences. It preserves drafts and permissions. If supervision is active, you can stop it separately. Switching views cannot undo submitted commands.
+
+A new follow-up question now stays visible even if it arrives before the previous send is acknowledged.
+
+## Mobile conversation list
+
+Action needed now contains only requests for confirmation or a reply. Manually flagged conversations have their own collapsible Follow up group. Each occupies one line plus an optional note. Images load inside the conversation instead of on the home screen.
+
+## Windows desktop checks
+
+Cantor now skips Antigravity's automatic updater during background quota checks to prevent its console window from flashing. Quota reporting and update preferences for interactive use are unchanged.
+
+When desktop recovery is enabled, Cantor still checks ChatGPT every 30 seconds. While the app stays open, Cantor normally starts a hidden PowerShell process only once every 10 minutes to verify its identity. If the process exits or the check fails, Cantor verifies it again immediately.
+
 ## Android 1.2.0
 
 Android shares no longer have the old 40 MB per-file and 60 MB batch caps. Downloads verify each block and the total before opening the save picker. Connection controls use your palette and check for drafts and transfers before switching. Notification taps wait for the paired page. The connection panel offers optional Android-scheduled Dot notification checks for the current HTTPS connection. Huawei offline push remains specific to HarmonyOS.
+
+## Persistent Dot pairing
+
+Pair once with the updated Chrome extension and a personal phone that supports secure storage. Trusted phones no longer need a daily code. After restarting the PC or closing the tab, reopen the same Dot and select “Connect only this tab”. Revoke trust from either device when switching phones.
 
 ## Cantor 1.2.0 for HarmonyOS
 

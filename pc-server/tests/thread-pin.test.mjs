@@ -1,3 +1,4 @@
+import { isFollowing, saveFollow } from "../public/thread-follow.js";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, rm } from "node:fs/promises";
 import os from "node:os";
@@ -45,14 +46,15 @@ test("只在项目内优先排序，旧置顶会话保持可见，项目整体�
   const options = { nowMs: now * 1000, autoFoldProjects: false, maxVisiblePerGroup: 1 };
   const html = renderSidebarThreadListHtml(groups, options);
   assert.match(html, /data-thread-id="old-pin"/);
-  assert.match(html, /thread-pin-marker[^>]*title="已在当前项目置顶"/);
+  assert.match(html, /thread-followup-pill/);
+  assert.doesNotMatch(html, /thread-pin-marker/);
   threads[0].pinned = false;
   const unpinned = buildProjectGroups(threads);
   assert.deepEqual(unpinned[1].threads.map((item) => item.id), ["new-a", "second-a", "old-pin"]);
   assert.doesNotMatch(renderSidebarThreadListHtml(unpinned, options), /data-thread-id="old-pin"/);
 });
 
-test("三个点菜单支持置顶和取消置顶，不打开或中断会话", async () => {
+test("三个点菜单只保留待跟进，可解除旧图钉且不切换会话", async () => {
   const source = await readFile(new URL("../public/app.js", import.meta.url), "utf8");
   const start = source.indexOf("function openThreadContextMenu(");
   const fn = source.slice(start, source.indexOf("\n}", start) + 2);
@@ -64,21 +66,21 @@ test("三个点菜单支持置顶和取消置顶，不打开或中断会话", as
     window: { innerWidth: 800, innerHeight: 700, addEventListener() {}, removeEventListener() {} },
     document: { createElement: () => (menu = { style: {}, setAttribute() {}, getBoundingClientRect: () => ({ width: 200, height: 240 }), addEventListener: (_name, cb) => { handler = cb; } }),
       body: { appendChild() {} }, addEventListener() {}, removeEventListener() {} },
-    closeThreadContextMenu() {}, iconSvg: () => "", activeThreadContextMenu: null,
-    apiPost: async (path, body) => { requests.push({ path, ...JSON.parse(JSON.stringify(body)) }); },
+    isFollowing, saveFollow, closeThreadContextMenu() {}, iconSvg: () => "", activeThreadContextMenu: null,
+    apiPost: async (path, body) => { requests.push({ path, ...JSON.parse(JSON.stringify(body)) }); return { ok:true, ...body }; },
     refreshThreads: async () => { refreshed++; },
   });
   vm.runInContext(fn, ctx);
   ctx.openThreadContextMenu(thread.id, 10, 20);
-  assert.match(menu.innerHTML, /data-menu-action="pin"[^>]*>[\s\S]*?在当前项目置顶/);
-  const click = () => handler({ target: { closest: () => ({ dataset: { menuAction: "pin" } }) } });
+  assert.doesNotMatch(menu.innerHTML, /data-menu-action="pin"|置顶/);
+  const click = () => handler({ target: { closest: () => ({ dataset: { menuAction: "followup" } }) } });
   await click();
   thread.pinned = true;
   ctx.openThreadContextMenu(thread.id, 10, 20);
-  assert.match(menu.innerHTML, /取消项目内置顶/);
+  assert.match(menu.innerHTML, /取消待跟进/);
   await click();
   assert.deepEqual(requests, [
-    { path: "api/thread/pin", threadId: thread.id, pinned: true },
+    { path: "api/thread/followup", threadId: thread.id, followUp: true },
     { path: "api/thread/pin", threadId: thread.id, pinned: false },
   ]);
   assert.equal(refreshed, 2);

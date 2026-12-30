@@ -798,6 +798,7 @@ test("QuotaService reads official agy usage --json in strict official ACP mode w
   await writeFile(mockAgy, [
     "#!/usr/bin/env node",
     'if (process.argv[2] !== "usage" || process.argv[3] !== "--json") process.exit(2);',
+    'if (process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== (process.platform === "win32" ? "true" : "false")) process.exit(3);',
     `process.stdout.write(JSON.stringify(${JSON.stringify({
       status: "SUCCESS",
       usage: { total_tokens: 0 },
@@ -826,11 +827,12 @@ test("QuotaService reads official agy usage --json in strict official ACP mode w
   ].join("\n"), "utf8");
   await chmod(mockAgy, 0o755);
 
+  const env = { ...process.env, AGY_BIN: mockAgy, AGENT_CONTROL_STRICT_OFFICIAL_ACP: "1", AGY_CLI_DISABLE_AUTO_UPDATE: "false" };
   const svc = new QuotaService({
     homeDir: root,
     cockpitDir: join(root, "no-cockpit"),
     nowFn: () => nowSec * 1000,
-    env: { ...process.env, AGY_BIN: mockAgy, AGENT_CONTROL_STRICT_OFFICIAL_ACP: "1" },
+    env,
   });
 
   const res = await svc.collectAll([
@@ -838,6 +840,7 @@ test("QuotaService reads official agy usage --json in strict official ACP mode w
   ], { refresh: true });
 
   const q = res.byKey["antigravity:desktop"];
+  assert.equal(env.AGY_CLI_DISABLE_AUTO_UPDATE, "false", "quota checks must not change the caller's update policy");
   assert.equal(q.source, "agy-cli");
   assert.equal(q.summaryText, "余 36%");
   assert.equal(q.windows.fiveHour.remainingPercent, 36);
@@ -1145,4 +1148,96 @@ test("QuotaService parses creator_account_id from >8KB truncated session_meta an
   assert.equal(q.windows.fiveHour.remainingPercent, 100);
   assert.equal(q.windows.weekly.remainingPercent, 100);
   assert.deepEqual(rpcCalls, [false, true]);
+});
+
+test("QuotaService refreshes Codex quota via live RPC when local rollout-jsonl is stale (>10m) and falls back cleanly on RPC failure", async (t) => {
+  const root = await mkdtemp(join(os.tmpdir(), "ac-quota-codex-stale-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+
+  const codexHome = join(root, ".codex");
+  const sessionsDir = join(codexHome, "sessions", "2026", "12", "19");
+  await mkdir(sessionsDir, { recursive: true });
+
+  const nowSec = 1797738000;
+  const staleSec = nowSec - 15 * 3600; // 15 hours ago (overnight)
+  await writeFile(join(sessionsDir, "rollout-overnight.jsonl"), [
+    JSON.stringify({
+      timestamp: new Date(staleSec * 1000).toISOString(),
+      type: "session_meta",
+      payload: {
+        account_scoped: true,
+        creator_account_id: "ws-pro-001",
+        id: "s-overnight",
+      },
+    }),
+    JSON.stringify({
+      timestamp: new Date(staleSec * 1000).toISOString(),
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        rate_limits: {
+          limit_id: "codex",
+          plan_type: "pro",
+          primary: { used_percent: 93, window_minutes: 10080, resets_at: nowSec + 170000 },
+        },
+      },
+    }),
+  ].join("\n") + "\n", "utf8");
+
+  const profile = {
+    id: "default",
+    provider: "codex",
+    installed: true,
+    home: codexHome,
+    account: {
+      signedIn: true,
+      email: "pro@example.com",
+      accountId: "ws-pro-001",
+      planType: "pro",
+      authFingerprint: "fp-pro-1",
+    },
+  };
+
+  // 1) Cold client + stale overnight rollout -> must query live RPC with refresh=true and replace stale 7% with live 100%.
+  const liveRpcCalls = [];
+  const svcLive = new QuotaService({
+    homeDir: root,
+    cockpitDir: join(root, "no-cockpit"),
+    ttlMs: 30_000,
+    nowFn: () => nowSec * 1000,
+    codexQuotaReader: async (_p, { refresh }) => {
+      liveRpcCalls.push(Boolean(refresh));
+      if (!refresh) return null;
+      return {
+        ordinaryUsageAllowed: true,
+        accountId: "ws-pro-001",
+        rateLimits: {
+          limitId: "codex",
+          planType: "pro",
+          primary: { usedPercent: 0, windowDurationMins: 10080, resetsAt: nowSec + 590000 },
+        },
+        updatedAt: nowSec,
+        source: "rpc",
+      };
+    },
+  });
+  const liveRes = await svcLive.collectAll([profile], { refresh: false });
+  const liveQ = liveRes.byKey["codex:default"];
+  assert.equal(liveQ.source, "rpc");
+  assert.equal(liveQ.summaryText, "余 100%");
+  assert.equal(liveQ.windows.weekly.remainingPercent, 100);
+  assert.deepEqual(liveRpcCalls, [false, true]);
+
+  // 2) If live RPC is unavailable (returns null), stale rollout fallback must still be preserved rather than blanking out.
+  const svcOffline = new QuotaService({
+    homeDir: root,
+    cockpitDir: join(root, "no-cockpit"),
+    ttlMs: 30_000,
+    nowFn: () => nowSec * 1000,
+    codexQuotaReader: async () => null,
+  });
+  const offlineRes = await svcOffline.collectAll([profile], { refresh: false });
+  const offlineQ = offlineRes.byKey["codex:default"];
+  assert.equal(offlineQ.source, "rollout-jsonl");
+  assert.equal(offlineQ.summaryText, "余 7%");
 });

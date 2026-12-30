@@ -1,3 +1,4 @@
+import { isFollowing, saveFollow } from "../public/thread-follow.js";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, rm } from "node:fs/promises";
 import os from "node:os";
@@ -138,6 +139,8 @@ test("待跟进元数据持久保存，取消后清理备注并保留置顶/名�
   assert.equal(thread.followUp, true);
   assert.equal(thread.followUpNote, "等待对方接口发布后联调");
   assert.ok(thread.followUpUpdatedAt > 0);
+  const edited = await reloaded.setFollowUp(id, { note: "edited" });
+  assert.equal(edited.followUpUpdatedAt, thread.followUpUpdatedAt);
   assert.equal(thread.pinned, true);
   assert.equal(thread.customName, "保留自定义标题");
   assert.equal(thread.reasoningEffort, "high");
@@ -216,7 +219,7 @@ test("纯逻辑提取与 AssistantLLM.summarizeFollowUp 覆盖解析、兜底与
   assert.equal(calls, 1);
 });
 
-test("侧边栏、项目面板与任务条突出显示待跟进，按置顶>待跟进>时间排序并支持筛选与搜索", () => {
+test("侧边栏、项目面板与任务条突出显示待跟进，旧图钉并入待跟进后按时间排序并支持筛选与搜索", () => {
   const now = Math.floor(Date.now() / 1000);
   const threads = [
     {
@@ -259,7 +262,7 @@ test("侧边栏、项目面板与任务条突出显示待跟进，按置顶>待�
   const groups = buildProjectGroups(threads);
   assert.deepEqual(groups.map((g) => g.cwd), ["/project-b", "/project-a"]);
   assert.deepEqual(groups[1].threads.map((item) => item.id), ["pinned-a", "old-followup", "new-a"]);
-  assert.equal(groups[1].followUpCount, 1);
+  assert.equal(groups[1].followUpCount, 2);
 
   const sidebarHtml = renderSidebarThreadListHtml(groups, {
     nowMs: now * 1000,
@@ -278,8 +281,8 @@ test("侧边栏、项目面板与任务条突出显示待跟进，按置顶>待�
     activeThreadId: "old-followup",
   });
   assert.match(boardHtml, /board-attention-banner is-followup/);
-  assert.match(boardHtml, /有 1 个会话待后续跟进/);
-  assert.match(boardHtml, /board-status-pill is-followup[^>]*>待跟进 1</);
+  assert.match(boardHtml, /有 2 个会话待后续跟进/);
+  assert.match(boardHtml, /board-status-pill is-followup[^>]*>待跟进 2</);
   assert.match(boardHtml, /board-task-row[^"]*is-followup/);
   assert.match(boardHtml, /board-task-preview is-followup">等待灰度发布验证结果</);
 
@@ -292,7 +295,7 @@ test("侧边栏、项目面板与任务条突出显示待跟进，按置顶>待�
 
   const onlyFollowUp = buildProjectGroups(threads, { followUpOnly: true });
   assert.equal(onlyFollowUp.length, 1);
-  assert.deepEqual(onlyFollowUp[0].threads.map((item) => item.id), ["old-followup"]);
+  assert.deepEqual(onlyFollowUp[0].threads.map((item) => item.id), ["pinned-a", "old-followup"]);
 
   const noteSearch = buildProjectGroups(threads, { searchText: "灰度发布" });
   assert.equal(noteSearch.length, 1);
@@ -322,10 +325,10 @@ test("三个点菜单支持标记和取消待跟进，不打开或切换当前�
       addEventListener() {},
       removeEventListener() {},
     },
-    closeThreadContextMenu() {},
+    isFollowing, saveFollow, closeThreadContextMenu() {},
     iconSvg: () => "",
     activeThreadContextMenu: null,
-    apiPost: async (path, body) => { requests.push({ path, ...JSON.parse(JSON.stringify(body)) }); },
+    apiPost: async (path, body) => { requests.push({ path, ...JSON.parse(JSON.stringify(body)) }); return { ok:true, ...body }; },
     refreshThreads: async () => { refreshed += 1; },
   });
   vm.runInContext(fn, ctx);
@@ -443,6 +446,9 @@ test("HTTP + SSE 标记待跟进自动触发轻量总结、支持手动备注与
   assert.equal(manualSummarizeCalled, 0);
 
   // 3. Race guard: if a slow summary resolves after user cancels or edits manually, it must NOT overwrite.
+  // Starting the async summary follows a separate passive thread read.
+  // Wait for the listener itself, not merely the earlier HTTP receipt.
+  const summaryStarted = Promise.withResolvers();
   let releaseSlowSummary;
   let slowSignalAborted = false;
   nextCustomSummary = ({ signal }) => new Promise((resolveSlow) => {
@@ -450,6 +456,7 @@ test("HTTP + SSE 标记待跟进自动触发轻量总结、支持手动备注与
       slowSignalAborted = true;
     }, { once: true });
     releaseSlowSummary = () => resolveSlow("过时的慢总结结果");
+    summaryStarted.resolve();
   });
   const slowRes = await fetch(`${server.url}/api/thread/followup`, {
     method: "POST",
@@ -459,6 +466,7 @@ test("HTTP + SSE 标记待跟进自动触发轻量总结、支持手动备注与
   assert.equal(slowRes.status, 200);
   assert.equal((await slowRes.json()).followUpSummarizing, true);
 
+  await summaryStarted.promise;
   // User cancels follow-up before slow summary resolves.
   const clearRes = await fetch(`${server.url}/api/thread/followup`, {
     method: "POST",
@@ -479,15 +487,18 @@ test("HTTP + SSE 标记待跟进自动触发轻量总结、支持手动备注与
   assert.equal(afterCancelDetail.thread.followUpNote, "");
 
   // Also test slow summary superseded by manual edit while followUp remains true.
+  const secondStarted = Promise.withResolvers();
   let releaseSlow2;
   nextCustomSummary = () => new Promise((resolveSlow) => {
     releaseSlow2 = () => resolveSlow("旧的异步摘要");
+    secondStarted.resolve();
   });
   await fetch(`${server.url}/api/thread/followup`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ threadId: id, followUp: true }),
   });
+  await secondStarted.promise;
   await fetch(`${server.url}/api/thread/followup`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },

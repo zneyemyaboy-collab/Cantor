@@ -1,0 +1,695 @@
+/* Graphite follows the existing desktop theme mode. All dimensions stay fluid. */
+:root[data-theme="dark"] {
+  --bg: #18191b;
+  --bg-elevated: #1b1d20;
+  --bg-surface: #27292c;
+  --border: #ffffff15;
+  --border-strong: #ffffff24;
+  --border-subtle: #ffffff10;
+  --bg-hover: #ffffff0b;
+  --text: #f1f1ef;
+  --text-primary: #f1f1ef;
+  --text-muted: #acb0b6;
+  --text-dim: #969ba4;
+  --green: #86c8b3;
+  --amber: #f2ba88;
+  --surface: #242629;
+  --surface-2: #2c2f32;
+  --text-secondary: #b7bbbf;
+  --accent: #f5ab7c;
+  --accent-strong: var(--accent);
+  --accent-text: #18191b;
+  --accent-ink: #f5ab7c;
+  --accent-soft: #f5ab7c1c;
+}
+:root[data-theme="light"] {
+  --bg: #f8f9fa;
+  --bg-elevated: #fff;
+  --bg-surface: #f1f2f3;
+  --bg-hover: #18191b09;
+  --border: #22252d18;
+  --border-strong: #22252d2e;
+  --border-subtle: #22252d12;
+  --text: #1c2127;
+  --text-primary: #1c2127;
+  --text-muted: #5b626d;
+  --text-dim: #656b73;
+  --surface: #fff;
+  --surface-2: #edeef0;
+  --text-secondary: #5b626d;
+  --accent: #a84b1f;
+  --accent-strong: var(--accent);
+  --accent-text: #fff;
+  --accent-ink: #a84b1f;
+  --accent-soft: #a84b1f15;
+}
+#appShell #sidebar,
+#appShell #mainArea,
+#appShell .sidebar-header,
+#appShell #topbar,
+#appShell #composerArea,
+#appShell #sidebarFooterBar {
+  background: var(--bg);
+  box-shadow: none;
+}
+#appShell .brand-row {
+  min-height: 39px;
+  gap: 6px;
+}
+#appShell .brand-row-meta {
+  gap: 5px;
+}
+#appShell .brand-row .brand-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+#ccDesktopMark {
+  display: inline-flex;
+}
+#themeToggleBtn .cantor-brand strong {
+  font-size: 22px;
+  letter-spacing: -0.055em;
+  line-height: 1.24;
+  font-weight: 600;
+  color: var(--text);
+}
+#themeToggleBtn #sseStatusDot {
+  order: 2;
+  width: 6px;
+  height: 6px;
+}
+#themeToggleBtn .brand-theme-icon {
+  order: 3;
+}
+#appearanceBtn,
+#appShell #sidebarAutomationsBtn,
+#ccInspector button,
+#cantorStyleDialog .cc-detail-heading button {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: 9px;
+  transition:
+    background 0.16s,
+    transform 0.18s;
+}
+#appearanceBtn,
+#appShell #sidebarAutomationsBtn {
+  height: 30px;
+  width: 30px;
+  padding: 0;
+  flex: none;
+  border: 1px solid var(--border);
+}
+#appShell #appearanceBtn {
+  color: var(--accent-ink);
+}
+#appearanceBtn:hover,
+#appShell #sidebarAutomationsBtn:hover,
+#ccInspector button:hover,
+#cantorStyleDialog .cc-detail-heading button:hover {
+  background: var(--cc-wash);
+}
+#appShell .provider-tab {
+  border-radius: 7px;
+  font-size: 12.5px;
+  box-shadow: none;
+}
+#appShell .provider-tab.is-active,
+#appShell .sidebar-followup-filter-btn[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  border-color: transparent;
+}
+#appShell .sidebar-search-input {
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: none;
+  min-height: 36px;
+}
+#appShell .sidebar-search-input:focus-visible {
+  border-color: var(--accent-ring);
+}
+#appShell .thread-item {
+  border-radius: 12px;
+  padding-block: 9px;
+}
+#appShell .thread-item:is(.is-live, .is-pending, .is-followup):not(.is-selected, .is-batch-checked, .is-error) {
+  background: none;
+  border-color: transparent;
+}
+#appShell .thread-item:hover:not(.is-selected, .is-batch-checked) {
+  background: var(--cc-wash);
+}
+#appShell .thread-item.is-selected:not(.is-batch-checked) {
+  background: var(--surface-2);
+  border-color: transparent;
+  box-shadow: none;
+}
+#appShell .thread-item.is-selected .thread-item-title {
+  color: var(--text);
+}
+#appShell .thread-item-title {
+  font-weight: 530;
+  line-height: 1.45;
+}
+#appShell .messages-viewport {
+  background: none;
+}
+#appShell .turn-list,
+#appShell .streaming-turn {
+  max-width: 830px;
+}
+#appShell .turn-block {
+  gap: 13px;
+}
+#appShell .user-bubble {
+  background: var(--surface-2);
+  border: 0;
+  box-shadow: none;
+  border-radius: 18px 18px 5px 18px;
+  padding: 12px 16px;
+  color: var(--text);
+  line-height: 1.75;
+}
+#appShell .markdown-body :is(a, .text-link),
+#appShell .msg-row a {
+  color: var(--accent-ink);
+}
+#appShell .active-title {
+  font-size: 16px;
+  font-weight: 560;
+  color: var(--text);
+}
+#appShell .btn-primary,
+#cantorStyleDialog .btn-primary {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--accent-text);
+  box-shadow: none;
+}
+#appShell #newThreadBtn {
+  border-radius: 11px;
+  font-weight: 580;
+}
+#appShell #composerArea {
+  border-top-color: transparent;
+  padding-top: 3px;
+}
+#composerArea .composer-box:not(.is-dragover) {
+  border-radius: 20px;
+  max-width: 850px;
+  width: 100%;
+  margin-inline: auto;
+  border: 1px solid var(--border-strong);
+  padding: 12px 13px 10px;
+  background: var(--surface);
+  box-shadow: 0 2px 9px rgb(0 0 0 / 0.03);
+}
+#composerArea .composer-box:not(.is-dragover):focus-within {
+  border-color: var(--accent-ring);
+  box-shadow: 0 4px 18px rgb(0 0 0 / 0.04);
+}
+#composerArea .prompt-input {
+  font-size: 15px;
+  line-height: 1.65;
+  color: var(--text);
+}
+#composerArea .composer-toolbar {
+  gap: 6px;
+}
+#composerArea .composer-toolbar :is(.ctrl-select, .composer-icon-btn, .btn-toggle:not(.is-active)) {
+  border-radius: 10px;
+}
+#composerArea #sendBtn {
+  border-radius: 14px;
+  font-weight: 580;
+  min-width: 52px;
+  min-height: 33px;
+}
+#composerArea #sendBtn:not([disabled]):active,
+#appearanceBtn:active {
+  transform: scale(0.94);
+}
+#messagesViewport > #ccDesktopActivity {
+  flex: none;
+  align-self: center;
+  font-size: 13px;
+  border: 0;
+  cursor: pointer;
+  border-radius: 9px;
+  min-height: 31px;
+  background: none;
+  padding: 0;
+  width: 100%;
+  margin-inline: auto;
+  max-width: 830px;
+}
+#ccDesktopActivity:hover {
+  background: var(--cc-wash);
+}
+#ccDesktopClock {
+  font-size: 12px;
+  font-family: ui-monospace, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+#ccDraftTitle {
+  width: min(100%, 840px);
+  margin: auto;
+}
+#mainArea:has(#pendingRequestsDock:not([hidden])) .cc-edge > .micro-edge {
+  opacity: 0;
+}
+#ccInspector {
+  width: clamp(231px, 19.5vw, 320px);
+  min-width: 0;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--cc-rule);
+  background: var(--bg);
+  overflow: hidden;
+  color: var(--text);
+}
+.cc-detail-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--cc-rule);
+  padding: 13px 18px;
+  min-height: 61px;
+  gap: 12px;
+  flex: none;
+}
+.cc-detail-heading strong {
+  font-size: 15px;
+  font-weight: 570;
+}
+#ccInspector .cc-detail-heading button {
+  font-size: 20px;
+  min-width: 30px;
+  min-height: 30px;
+  line-height: 1;
+}
+.cc-detail-body {
+  overflow: auto;
+  min-height: 0;
+  padding: 0 19px 22px;
+}
+.cc-detail-body h3 {
+  margin: 24px 0 10px;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 580;
+}
+.cc-detail-body p {
+  margin: 6px 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.cc-detail-body .cc-progress.live {
+  color: var(--green);
+}
+.cc-detail-body .cc-progress:before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  background: currentColor;
+  border-radius: 50%;
+  margin-right: 6px;
+  vertical-align: middle;
+}
+.cc-fact {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--cc-rule);
+  font-size: 12.5px;
+}
+.cc-fact span {
+  flex: none;
+  color: var(--text-muted);
+}
+.cc-fact strong {
+  overflow-wrap: anywhere;
+  font-weight: 480;
+  text-align: right;
+}
+.cc-real-plan {
+  list-style: none;
+  margin: 14px 0;
+  padding: 0;
+}
+.cc-real-plan li {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+  padding: 7px 0;
+  line-height: 1.6;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+}
+.cc-real-plan li:before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1px solid var(--text-muted);
+  display: block;
+  flex: none;
+}
+.cc-real-plan .checked:before {
+  background: var(--green);
+  border-color: var(--green);
+}
+.cc-real-plan .current {
+  color: var(--accent-ink);
+}
+.cc-real-plan .current:before {
+  background: var(--accent-ink);
+  border-color: var(--accent-ink);
+}
+#ccInspector .cc-detail-body button {
+  display: flex;
+  justify-content: flex-start;
+  padding: 10px 6px;
+  gap: 10px;
+  width: 100%;
+  font-size: 13px;
+  text-align: left;
+  color: var(--text-secondary);
+}
+#ccInspector .cc-detail-body .cc-file {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--accent-ink);
+}
+.cc-tint {
+  border-radius: 50%;
+  width: 14px;
+  height: 14px;
+  background: var(--accent);
+  box-shadow: 0 0 0 1px var(--border);
+}
+#cantorStyleDialog {
+  padding: 0;
+  background: none;
+  box-shadow: 0 20px 65px #0003;
+  border: 1px solid var(--border-strong);
+  border-radius: 24px;
+  max-width: calc(100vw - 24px);
+  width: 440px;
+  overflow: hidden;
+  max-height: calc(100dvh - 32px);
+  color: var(--text);
+}
+#cantorStyleDialog::backdrop {
+  background: #0c111864;
+  backdrop-filter: blur(5px);
+}
+.cc-settings {
+  background: var(--bg-elevated);
+  padding: 0 24px 17px;
+  overflow: auto;
+  max-height: calc(100dvh - 34px);
+  overscroll-behavior: contain;
+}
+.cc-settings .cc-detail-heading {
+  padding-inline: 0;
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: var(--bg-elevated);
+}
+.cc-settings h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+#cantorStyleDialog .cc-detail-heading button {
+  min-height: 34px;
+  padding-inline: 10px;
+  color: var(--accent-ink);
+}
+.cc-palette-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 14px;
+  margin: 20px 0 8px;
+}
+.cc-palette-title small {
+  font-size: 13px;
+}
+.cc-settings .cc-custom {
+  margin-bottom: 16px;
+}
+.cc-storage {
+  color: var(--amber);
+  font-size: 13px;
+}
+#cantorStyleDialog[open] {
+  animation: cc-enter 0.21s cubic-bezier(0.2, 0.78, 0.2, 1);
+}
+@keyframes cc-enter {
+  from {
+    opacity: 0.25;
+    transform: translateY(8px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@media (max-width: 1249px) {
+  #ccInspector,
+  #ccInspectorToggle {
+    display: none !important;
+  }
+}
+@media (max-width: 760px) {
+  #composerArea .composer-box:not(.is-dragover) {
+    padding: 9px;
+    border-radius: 18px;
+  }
+  #composerArea #sendBtn {
+    min-width: 35px;
+  }
+  #appShell .active-title {
+    font-size: 15px;
+  }
+  .cc-settings {
+    padding-inline: 15px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #cantorStyleDialog[open] {
+    animation: none;
+  }
+}
+:root[data-motion="reduce"] #cantorStyleDialog[open] {
+  animation: none;
+}
+
+#appShell .topbar.is-running:after {
+  height: 1px;
+  opacity: 0.65;
+  background: linear-gradient(90deg, transparent 0, var(--accent-ink), transparent 92%);
+  animation: none;
+}
+#ccMetrics:not(:has(#topbarTelemetrySlot:not([hidden]))),
+#ccCompactMetrics:not(:has(#topbarTelemetrySlot:not([hidden]))) {
+  display: none;
+}
+#ccMetrics .topbar-telemetry-slot,
+#ccCompactMetrics .topbar-telemetry-slot {
+  display: block;
+  max-width: none;
+  width: 100%;
+  white-space: normal;
+}
+#ccMetrics .telemetry-compact-items,
+#ccCompactMetrics .telemetry-compact-items {
+  display: flex;
+  flex-flow: row wrap;
+  gap: 6px;
+  min-width: 0;
+  overflow: visible;
+  max-width: 100%;
+}
+#ccCompactMetrics .telemetry-compact-items {
+  flex-wrap: nowrap;
+  overflow: auto;
+  scrollbar-width: none;
+}
+#ccCompactMetrics {
+  padding: 5px 15px 7px;
+  border-bottom: 1px solid var(--border);
+}
+#ccMetrics .telemetry-compact-pill,
+#ccCompactMetrics .telemetry-compact-pill,
+#ccInspector #ccMetrics button.telemetry-compact-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  font-size: 12px;
+  height: 28px;
+  padding: 0 8px;
+  max-width: 100%;
+  min-width: 0;
+  background: var(--surface);
+  box-shadow: none;
+  color: var(--text-secondary);
+}
+#ccInspector #ccMetrics .telemetry-compact-items {
+  flex-direction: column;
+  align-items: stretch;
+}
+#ccInspector #ccMetrics :is(.telemetry-compact-pill, .telemetry-action-btn) {
+  width: auto;
+  max-width: 100%;
+  min-width: 0;
+}
+#ccMetrics .telemetry-compact-row {
+  align-items: flex-start;
+  gap: 5px;
+}
+#ccInspector .cc-detail-body #ccMetrics button:not(.telemetry-compact-pill) {
+  width: auto;
+  padding: 3px;
+  font-size: 12px;
+}
+#ccMetrics .telemetry-compact-pill .telemetry-compact-value {
+  margin-left: auto;
+}
+#mainArea:has(#ccDesktopActivity:not([hidden])) #turnList .live-frontier-status:only-child {
+  display: none;
+}
+#appShell #topbar .active-title {
+  font-size: 16px;
+  letter-spacing: 0.003em;
+  line-height: 1.45;
+}
+#appShell #topbar .active-title-row {
+  max-width: 100%;
+}
+#appShell .topbar-left {
+  min-width: 0;
+  flex: 1;
+}
+#appShell .active-head {
+  min-width: 0;
+}
+#appShell .thread-item .thread-item-title {
+  font-size: 14px;
+}
+#appShell .thread-list .project-heading,
+#appShell .thread-list .project-group-header {
+  background: transparent;
+  border-color: transparent;
+}
+#appShell .user-bubble,
+#appShell .msg-agent .markdown-body {
+  font-size: 14.5px;
+  line-height: 1.75;
+}
+#appShell .process-card:not([open]) {
+  background: var(--cc-wash);
+  border-color: var(--cc-rule);
+  box-shadow: none;
+}
+#appShell #sidebar {
+  container-type: inline-size;
+  container-name: sidebar-cc;
+}
+@container sidebar-cc (max-width:315px) {
+  #appShell .brand-row .host-pill {
+    max-width: 70px;
+  }
+  #themeToggleBtn .cantor-brand strong {
+    font-size: 20px;
+  }
+}
+@container sidebar-cc (max-width:285px) {
+  #appShell .brand-row .host-pill {
+    max-width: 55px;
+  }
+  #ccDesktopMark {
+    display: none;
+  }
+}
+@container sidebar-cc (max-width:248px) {
+  #appShell .brand-row .host-pill {
+    display: none;
+  }
+}
+@media (min-width: 901px) and (max-width: 1249px) {
+  #appShell .topbar-actions {
+    gap: 4px;
+  }
+  #appShell .topbar-actions button {
+    max-width: 104px;
+  }
+}
+
+/* A telemetric popover can now originate below the header. Preserve room for
+   all actions even in a shallow or zoomed desktop viewport. */
+@media (min-width: 961px) {
+  #agentTelemetryBar:is(.is-expanded, .is-mobile-open) {
+    top: clamp(12px, var(--telemetry-popover-top, 58px), max(12px, 100dvh - min(76dvh, 720px) - 16px));
+    max-height: min(76dvh, 720px);
+    overflow-y: auto;
+    background: var(--bg-elevated);
+    border-color: var(--border-strong);
+  }
+}
+#mainArea:has(#ccDesktopActivity:not([hidden]))
+  #turnList
+  .process-card.is-live:has(> .live-progress-feed:only-child > .live-frontier-status:only-child) {
+  display: none;
+}
+#ccInspector .cc-detail-body .topbar-telemetry-slot .telemetry-compact-items {
+  min-width: 0;
+  width: 100%;
+  gap: 5px;
+}
+#ccInspector .cc-detail-body .topbar-telemetry-slot .telemetry-compact-items .telemetry-compact-pill {
+  width: 100%;
+  justify-content: flex-start;
+  max-width: 100%;
+  padding-inline: 8px;
+  border-radius: 8px;
+}
+#ccInspector #ccMetrics .telemetry-compact-items .telemetry-compact-pill [class*="quota"] {
+  margin-left: auto;
+}
+
+#cantorStyleDialog .modal-card.cc-settings {
+  display:block; width:100%; min-width:0; max-width:100%;
+  padding:0 22px 16px; background:var(--bg-elevated); box-shadow:none;
+  max-height:calc(100dvh - 34px); border:none; overflow:auto;
+}
+#cantorStyleDialog .cc-settings h2 {
+  font-size:18px; font-weight:600; line-height:1.4
+}

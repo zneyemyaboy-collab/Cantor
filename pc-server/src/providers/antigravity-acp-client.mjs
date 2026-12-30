@@ -716,6 +716,7 @@ export class AntigravityAcpClient extends EventEmitter {
     model = "",
     effort = "",
     permissionMode = "full",
+    strict = false,
   } = {}) {
     const cached = this.#sessionConfigCache.get(sessionId) || { modeId: "", model: "", effort: "" };
     const modeId = antigravityModeId(permissionMode);
@@ -782,6 +783,8 @@ export class AntigravityAcpClient extends EventEmitter {
       if (effortOk) cached.effort = effort;
     }
     this.#sessionConfigCache.set(sessionId, cached);
+    if (strict && ((model && cached.model !== model) || (effort && cached.effort !== effort) ||
+        (modeId && cached.modeId !== modeId))) throw new Error("Antigravity 未确认模型、思考强度或执行权限");
   }
 
   async sendPrompt(sessionId, promptBlocks, options = {}) {

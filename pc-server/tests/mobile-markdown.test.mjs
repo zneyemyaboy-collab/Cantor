@@ -1,4 +1,5 @@
 import test from "node:test";
+import { markdownFileTarget } from "../public/markdown-file-target.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
@@ -18,10 +19,10 @@ function loadMobileMarkdownHelpers(connectionBase = "") {
     headerSlice,
     "const state = { fileProbeCache: new Map(), fileProbeInFlight: new Set(), filePreview: null };",
     src.slice(start, end),
-    "globalThis.__exports = { renderMarkdown, renderInlineMarkdown, formatBreakableCodeHtml, hasLongUnbrokenToken, splitMdTableCells, parseMdTableAlignments, extractMediaFromText, buildPromotedMediaPathSet, renderMediaCardsHtml, renderUserMediaGridHtml, extractUserMessageParts, getFileTypeMeta, parseDelimitedTableRows };",
+    "globalThis.__exports = { renderAgentReply, rewriteCodexFiles, shortenLocalPathLabel, renderMarkdown, renderInlineMarkdown, formatBreakableCodeHtml, hasLongUnbrokenToken, splitMdTableCells, parseMdTableAlignments, extractMediaFromText, buildPromotedMediaPathSet, renderMediaCardsHtml, renderUserMediaGridHtml, extractUserMessageParts, getFileTypeMeta, parseDelimitedTableRows };",
   ].join("\n");
 
-  const sandbox = { globalThis: {}, connectionBase, icon };
+  const sandbox = { globalThis: {}, connectionBase, icon, markdownFileTarget };
   sandbox.globalThis = sandbox;
   vm.runInNewContext(snippet, sandbox);
   return sandbox.__exports;
@@ -138,7 +139,7 @@ test("mobile extracts and renders all-format attachments (PPTX, PDF, DOCX, ZIP, 
   const html = renderMediaCardsHtml(items);
   assert.ok(html.includes('<audio class="media-audio"'), "renders inline audio player");
   assert.ok(html.includes('class="file-card"'), "renders all-format attachment cards");
-  assert.ok(html.includes('<span class="doc-glyph">' + icon("file", 22)), "renders the Dusk attachment icon");
+  assert.equal((html.match(/class="doc-glyph /g) || []).length, 4, "one sheet for each file, excluding the audio player");
   assert.ok(html.includes("PPTX") && html.includes("PDF") && html.includes("ZIP") && html.includes("HTML"), "renders format badges");
   assert.ok(html.includes("data-file-preview-path=") && html.includes("data-dl-url="), "provides both preview and download actions");
 
@@ -157,6 +158,28 @@ test("mobile extracts and renders all-format attachments (PPTX, PDF, DOCX, ZIP, 
   const csvRows = parseDelimitedTableRows('名称,价格,说明\n"A,1",12,"带""引号"""\nB,25,普通');
   assert.equal(csvRows.length, 3);
   assert.deepEqual(Array.from(csvRows[1]), ["A,1", "12", '带"引号"']);
+});
+
+test("mobile file cards distinguish formats by both color and artwork, including in-place replies", () => {
+  const { extractMediaFromText, renderMediaCardsHtml, renderAgentReply } = loadMobileMarkdownHelpers();
+  const formats = [
+    ["docx", "blue"], ["PDF", "red"], ["pptx", "orange"], ["xls", "green"],
+    ["csv", "green"], ["zip", "amber"], ["html", "orange"], ["xyz", "slate"],
+  ];
+  const marks = new Set();
+  for (const [ext, tone] of formats) {
+    const path = "C:/workspace/示例文件." + ext;
+    const text = ':codex-file-citation{path="' + path + '" purpose="output"}';
+    const items = extractMediaFromText(text, "codex:test:files");
+    const html = renderMediaCardsHtml(items);
+    const glyph = html.match(/<span class="doc-glyph tone-(\w+)" aria-hidden="true">\s*(<svg[\s\S]*?<\/svg>)/);
+    assert.equal(glyph?.[1], tone, ext);
+    marks.add(glyph[2]);
+    assert.ok(renderAgentReply(text, items).md.includes(glyph[0]), "in-place " + ext);
+    assert.ok(html.includes('data-file-preview-path="' + path + '"'));
+    assert.ok(html.includes('data-dl-name="示例文件.' + ext + '"'));
+  }
+  assert.equal(marks.size, formats.length, "each file family has a distinct mark even when colors match");
 });
 
 test("mobile handles unencoded spaces, CJK punctuation, underscores, parentheses, and folder links in Markdown file URLs", () => {
@@ -291,4 +314,121 @@ test("mobile skips incidental binary names, ambiguous previews and fenced exampl
   ].join("\n");
   const files = Array.from(extractMediaFromText(input, tid), f => f.name);
   assert.deepEqual(files, ["trial.apk", "preview.png", "guide.pdf"]);
+});
+
+test("Codex output directives preserve complete paths in direct and relay downloads", () => {
+  for (const prefix of ["", "/i/example"]) {
+    const { extractMediaFromText } = loadMobileMarkdownHelpers(prefix);
+    const names = ["9.3 示例（第1课时）_讲义.docx", "9.3 示例（第1课时）_讲义.pdf"];
+    const paths = names.map(name => "C:/workspace/中文 (test)/" + name);
+    const text = paths.map(path => ':codex-file-citation{path="' + path + '" purpose="output"}').join("\n\n");
+    const files = extractMediaFromText(text, "codex:demo:session");
+    assert.deepEqual(Array.from(files, f => f.name), names);
+    files.forEach((file, i) => {
+      const url = new URL(file.downloadUrl, "https://example.org");
+      assert.equal(url.pathname, prefix + "/api/thread/file");
+      assert.equal(url.searchParams.get("path"), paths[i]);
+      assert.equal(url.searchParams.get("threadId"), "codex:demo:session");
+      assert.equal(url.searchParams.get("download"), "1");
+    });
+  }
+});
+
+test("standalone outputs stay under the heading, survive streaming and copy as names", () => {
+  const { extractMediaFromText, renderAgentReply, rewriteCodexFiles, shortenLocalPathLabel } = loadMobileMarkdownHelpers();
+  const file = "9.3 示例（第1课时）_练习";
+  const a = ':codex-file-citation{path="C:/sample/' + file + '.docx" purpose="output"}';
+  const b = ':codex-file-citation{purpose="output" path="C:/sample/' + file + '.pdf"}';
+  const body = ["### 精修成品", a, b, a, "### 本次精修内容", "[下载](<C:/sample/" + file + ".docx>)"].join("\n\n");
+  for (const live of [true, false]) {
+    const media = extractMediaFromText(body, "t");
+    const { md, rest } = renderAgentReply(body, media, live);
+    assert.equal(rest.length, 0);
+    assert.equal((md.match(/class="file-card"/g) || []).length, 2);
+    assert.ok(md.indexOf("精修成品") < md.indexOf(file + ".docx") && md.indexOf(file + ".pdf") < md.indexOf("本次精修内容"));
+    assert.doesNotMatch(md, /:codex-file|purpose=|md-file-chip/);
+  }
+  const copied = rewriteCodexFiles(body.split("### 本次")[0], shortenLocalPathLabel);
+  assert.doesNotMatch(copied, /codex-file|purpose=|C:\//);
+  assert.ok(copied.includes(file + ".docx") && copied.includes(file + ".pdf"));
+  for (let i = 2; i < a.length; i++) {
+    const partial = "进度\n" + a.slice(0, i);
+    const media = extractMediaFromText(partial, "t");
+    assert.equal(media.length, 0);
+    assert.doesNotMatch(renderAgentReply(partial, media, true).md, /:co|path=|sample|file-card/);
+  }
+});
+
+test("file citations allow inline references and preserve literal code without creating cards", () => {
+  const { extractMediaFromText, renderAgentReply, renderMarkdown } = loadMobileMarkdownHelpers();
+  const ref = ':codex-file-citation{path="C:\\dir\\示例 1.pdf" purpose="source"}';
+  assert.equal(extractMediaFromText(ref, "t").length, 0);
+  assert.ok(renderMarkdown("参见 " + ref + "。").includes('data-file-preview-path="C:\\dir\\示例 1.pdf"'));
+  const out = ref.replace("source", "output");
+  for (const code of ["`" + out + "`", "```txt\n" + out + "\n```", "~~~\n" + out + "\n~~~"]) {
+    assert.equal(extractMediaFromText(code, "t").length, 0);
+    assert.match(renderMarkdown(code).replaceAll("<wbr>", ""), /codex-file-citation/);
+  }
+  for (const path of ["https://example.org/x.png", "javascript:one.pdf", "C:/secret/auth.json", "C:/dir/.env", "C:/dir/a<img>.pdf"]) {
+    const body = ':codex-file-citation{path="' + path + '" purpose="output"}';
+    const media = extractMediaFromText(body, "t");
+    assert.equal(media.length, 0);
+    assert.doesNotMatch(renderAgentReply(body, media).md, /file-card|codex-file-citation|data-file-preview-path|<img/);
+  }
+});
+
+test("mobile parses bracket and dollar math before markdown, preserving prices and literal code", () => {
+  const { renderMarkdown } = loadMobileMarkdownHelpers();
+  const input = [
+    "### 轨迹", "公式如下", "\\[", "z(t)=z_0+v_zt-\\frac{1}{2}gt^2", "\\]",
+    "\\[x(t)=x_0+v_xt\\]", "$$y(t)=y_0+v_yt$$", "$$", "a < b", "$$",
+    "比较 \\(a_i+b_i\\) 和 $x^2$，价格 $10 或 $20。", "`\\(x\\)`",
+    "```tex", "\\[example\\]", "```",
+  ].join("\n");
+  const html = renderMarkdown(input);
+  assert.equal((html.match(/data-math="block"/g) || []).length, 4);
+  assert.equal((html.match(/data-math="inline"/g) || []).length, 2);
+  assert.ok(html.includes("a &lt; b") && html.includes("$10 或 $20"));
+  assert.ok(html.replaceAll("<wbr>", "").includes("<code>\\(x\\)</code>") && html.replaceAll("<wbr>", "").includes("\\[example\\]"));
+  assert.ok(!html.includes("<em>i") && !html.includes("<p>\\[</p>"));
+  assert.match(renderMarkdown("\\[\nx_0+", {isStreaming:true}), /data-math-pending/);
+  assert.ok(renderMarkdown("\\[\nx_0+\n\n### 下文").includes("<h3>下文</h3>"));
+});
+
+test("mobile only turns complete Mermaid fences into diagrams and leaves code copyable", () => {
+  const { renderMarkdown } = loadMobileMarkdownHelpers();
+  const raw = "```mermaid\nflowchart TD\n  A[开始] -->|继续| B[完成]\n```";
+  for (const isStreaming of [true, false]) {
+    const html = renderMarkdown(raw, {isStreaming});
+    assert.match(html,/data-mermaid-block/);
+    assert.match(html,/data-copy-code/);
+    assert.match(html,/data-mermaid-stage/);
+    assert.match(html,/A\[开始\] --&gt;\|继续\| B\[完成\]/);
+  }
+  assert.doesNotMatch(renderMarkdown(raw.slice(0,-4), {isStreaming:true}), /data-mermaid-block|A\[开始\]/);
+  assert.doesNotMatch(renderMarkdown("```js\nconst x=1;\n```"),/data-mermaid-block/);
+  assert.doesNotMatch(renderMarkdown("```mermaid\nA[<img src=x>]\n```"),/<img/);
+});
+
+test("encoded local video and file links keep one canonical path from preview to download", () => {
+  const { extractMediaFromText, buildPromotedMediaPathSet, renderMarkdown } = loadMobileMarkdownHelpers("/i/example");
+  const names = ["4K 版本.mp4","手机竖屏.mp4","原版.html","源文件.zip","预览图片.jpg"];
+  const text = names.map((name, i) => (i === 4 ? "!" : "") + "[交付](C:/样本/演示%20·%20" + encodeURIComponent(name) + ")").join("\n");
+  const items = extractMediaFromText(text, "codex:demo:out");
+  assert.equal(items.length,5);
+  for (const [i, item] of items.entries()) {
+    const path = "C:/样本/演示 · " + names[i];
+    assert.equal(item.filePath, path);
+    for (const link of [item.previewUrl, item.downloadUrl]) {
+      const url = new URL(link, "https://example.test");
+      assert.ok(url.pathname.startsWith("/i/example/api/thread/"));
+      assert.equal(url.searchParams.get("path"),path);
+    }
+  }
+  assert.doesNotMatch(renderMarkdown(text,{promotedPaths:buildPromotedMediaPathSet(items)}),/md-file-chip/);
+  assert.equal(markdownFileTarget("./a%2520b.pdf"),"./a%20b.pdf");
+  assert.equal(markdownFileTarget("C:/100% 完成%20A.zip"),"C:/100% 完成 A.zip");
+  assert.equal(markdownFileTarget("https://example.test/p%20a?q=1"),"https://example.test/p%20a?q=1");
+  assert.equal(markdownFileTarget("./test%2Fone.txt"),"./test%2Fone.txt");
+  assert.equal(markdownFileTarget("./%2e%2e/one.txt"),"./%2e%2e/one.txt");
 });

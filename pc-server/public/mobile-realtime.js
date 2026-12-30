@@ -332,3 +332,83 @@ export async function recoverWeChatCaptureResult({
     if (waitMs > 0) await sleep(waitMs);
   }
 }
+
+// A capture POST can stay open even after a startup or disk failure. Make
+// exactly one attempt and allow only the matching receipt to complete it.
+export function watchWeChatCapture({
+  captureRequestId, send, fetchInbox, onProgress, onWaiting,
+  currentPercent = () => 0, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout,
+}) {
+  return new Promise((resolve, reject) => {
+    let timer, ended = false, reading = false, disconnected = false;
+    let launched = false, lastLive = now();
+    let navigation = null, readingMessages = false;
+    const start = lastLive;
+    const finish = (value, error) => {
+      if (ended) return;
+      ended = true;
+      clearTimer(timer);
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const schedule = delay => {
+      clearTimer(timer);
+      if (!ended) timer = setTimer(check, delay);
+    };
+    async function check() {
+      if (ended || reading) return;
+      reading = true;
+      try {
+        const reply = await recoverWeChatCaptureResult({ captureRequestId, fetchInbox, maxWaitMs: 0, now });
+        if (ended) return;
+        if (reply.recovered) return finish(reply);
+        const inbox = reply.lastInbox;
+        const current = inbox?.activeProgress;
+        const live = current?.active && current.captureRequestId === captureRequestId;
+        const pending = inbox?.captureResult?.captureRequestId === captureRequestId && inbox.captureResult.pending;
+        const elapsed = now() - start;
+        if (live) {
+          onProgress?.(current);
+          lastLive = now();
+          const pct = Number(current.pct);
+          if (pct >= 34 || current.stage === "ready" || current.stage === "downloading" ||
+              current.stage === "downloaded" || current.filePct != null) readingMessages = true;
+          if (!readingMessages && pct >= 12 && pct < 34) {
+            // An old host can keep returning the same pending 26% snapshot
+            // after its worker has exited. Polling is not forward progress.
+            if (navigation?.pct !== pct) navigation = {pct, since: now()};
+            else if (now() - navigation.since >= 30_000) {
+              return finish(null, Object.assign(
+                new Error("电脑定位微信超过 30 秒，已停止等待，原草稿已保留。请先查看抓取记录，避免重复操作。"),
+                { isRecoveredTimeout: true },
+              ));
+            }
+          }
+        }
+        if ((live && Number(current.pct) >= 12) || currentPercent() >= 12) launched = true;
+        // 12% is the first window lookup. A real file download may take minutes.
+        const stalled = !launched && elapsed >= 30_000;
+        const missing = !live && now() - lastLive >= 45_000;
+        if (stalled || missing || elapsed >= 610_000) {
+          const message = stalled && live ? "电脑采集程序启动超时，请检查电脑和存储设备。"
+            : pending ? "电脑尚未完成这批记录，已停止等待。稍后可在抓取记录里查看。"
+            : "暂时无法确认电脑端的结果。请先查看抓取记录，避免重复操作。";
+          return finish(null, Object.assign(new Error(message), { isRecoveredTimeout: true }));
+        }
+        if (!live || !launched) onWaiting?.({ elapsed, live, pending, launched });
+      } catch (error) {
+        return finish(null, error);
+      } finally {
+        reading = false;
+      }
+      schedule(disconnected ? 2_000 : launched ? 8_000 : 3_000);
+    }
+    schedule(5_000);
+    Promise.resolve().then(send).then(res => finish({ res, recovered: false }), err => {
+      if (ended) return;
+      if (!isWeChatCaptureNetworkError(err)) return finish(null, err);
+      disconnected = true;
+      if (!reading) schedule(0);
+    });
+  });
+}

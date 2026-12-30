@@ -1,3 +1,4 @@
+import { compareFollowOrder, isFollowing } from "./thread-follow.js?v=e6d5a71fcc20";
 import { iconSvg, providerIconSvg } from "./icons.js";
 import { compactThreadSourceChip, providerVisualMeta } from "./instance-switcher.js";
 import { escapeHtml } from "./markdown.js";
@@ -392,7 +393,7 @@ export function buildProjectGroups(threads = [], {
 
     if (providerFilter !== "all" && rawThread.provider !== providerFilter) continue;
     if (profileFilter !== "all" && `${rawThread.provider}:${rawThread.profileId}` !== profileFilter) continue;
-    if (followUpOnly && !rawThread.followUp) continue;
+    if (followUpOnly && !isFollowing(rawThread)) continue;
     if (lowerTerms.length > 0) {
       const hay = [
         rawThread.title,
@@ -448,7 +449,7 @@ export function buildProjectGroups(threads = [], {
     group.threads.push(thread);
     if (thread.live) group.liveCount += 1;
     if (pendingCount > 0) group.pendingCount += pendingCount;
-    if (thread.followUp) group.followUpCount += 1;
+    if (isFollowing(thread)) group.followUpCount += 1;
     if (isThreadFailed(thread, recentCompletedByThread)) group.errorCount += 1;
     if (thread.goalState?.active) group.goalCount += 1;
     if ((thread.updatedAt || 0) > group.latestUpdatedAt) {
@@ -459,9 +460,7 @@ export function buildProjectGroups(threads = [], {
   const result = [...grouped.values()];
   for (const group of result) {
     group.threads.sort((a, b) => {
-      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
-      if (Boolean(a.followUp) !== Boolean(b.followUp)) return a.followUp ? -1 : 1;
-      const timeDiff = (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0);
+      const timeDiff = compareFollowOrder(a, b);
       if (timeDiff !== 0) return timeDiff;
       return String(a.id || "").localeCompare(String(b.id || ""));
     });
@@ -677,7 +676,7 @@ function renderTaskSlotHtml(thread, activeThreadId, { selectionMode = false, sel
   const blockingPending = thread.blockingPendingCount ?? pendingCount;
   const nonBlockingPending = pendingCount > 0 && blockingPending === 0 && Boolean(thread.live);
   const queuedCount = thread.queuedCount || 0;
-  const isFollowUp = Boolean(thread.followUp);
+  const isFollowUp = isFollowing(thread);
   const followUpNote = String(thread.followUpNote || "").trim();
   const isError = isThreadFailed(thread, recentCompletedByThread);
   const isDone = !thread.live && pendingCount === 0 && !isError;
@@ -692,7 +691,7 @@ function renderTaskSlotHtml(thread, activeThreadId, { selectionMode = false, sel
     const tip = followUpNote
       ? `待跟进：${followUpNote}`
       : (thread.followUpSummarizing ? "正在轻量总结待跟进事项…" : "已标记待后续跟进");
-    statusBadges.push(`<span class="board-status-pill is-followup${thread.followUpSummarizing ? " is-summarizing" : ""}" title="${escapeHtml(tip)}">${iconSvg("flag", { size: 10 })}<span>${thread.followUpSummarizing ? "总结中…" : "待跟进"}</span></span>`);
+    statusBadges.push(`<span class="board-status-pill is-followup${thread.followUpSummarizing ? " is-summarizing" : ""}" title="${escapeHtml(tip)}">${iconSvg("pin", { size: 10 })}<span>${thread.followUpSummarizing ? "总结中…" : "待跟进"}</span></span>`);
   }
   if (pendingCount > 0) {
     statusBadges.push(
@@ -801,8 +800,7 @@ function renderSidebarProjectGroupHtml(group, {
 
   const mustKeep = (t) => (
     t.id === activeThreadId
-    || Boolean(t.pinned)
-    || Boolean(t.followUp)
+    || isFollowing(t)
     || Boolean(t.live)
     || (t.pendingCount || 0) > 0
     || (t.queuedCount || 0) > 0
@@ -873,7 +871,7 @@ function renderSidebarProjectGroupHtml(group, {
         const blockingPending = t.blockingPendingCount ?? pendingCount;
         const nonBlockingPending = pendingCount > 0 && blockingPending === 0 && Boolean(t.live);
         const queuedCount = t.queuedCount || 0;
-        const isFollowUp = Boolean(t.followUp);
+        const isFollowUp = isFollowing(t);
         const followUpNote = String(t.followUpNote || "").trim();
         const isError = isThreadFailed(t, recentCompletedByThread);
         const isDone = !t.live && pendingCount === 0 && !isError;
@@ -923,7 +921,7 @@ function renderSidebarProjectGroupHtml(group, {
         const hitCount = searchMatch ? Number(searchMatch.matchCount) || 0 : 0;
         const tagsHtml = [
           isFollowUp
-            ? `<span class="thread-followup-pill${t.followUpSummarizing ? " is-summarizing" : ""}" title="${escapeHtml(followUpNote ? `待跟进：${followUpNote}` : (t.followUpSummarizing ? "正在轻量总结待跟进事项…" : "已标记待后续跟进"))}">${iconSvg("flag", { size: 10 })}<span>${t.followUpSummarizing ? "总结中" : "待跟进"}</span></span>`
+            ? `<span class="thread-followup-pill${t.followUpSummarizing ? " is-summarizing" : ""}" title="${escapeHtml(followUpNote ? `待跟进：${followUpNote}` : (t.followUpSummarizing ? "正在轻量总结待跟进事项…" : "已标记待后续跟进"))}">${iconSvg("pin", { size: 10 })}<span>${t.followUpSummarizing ? "总结中" : "待跟进"}</span></span>`
             : "",
           pendingCount
             ? `<span class="thread-pending-pill${nonBlockingPending ? " is-nonblocking" : ""}" title="${nonBlockingPending ? `待回答 ${pendingCount} 项（不阻塞 AI 输出）` : `待确认 ${pendingCount} 项`}">${pendingCount}</span>`
@@ -950,7 +948,6 @@ function renderSidebarProjectGroupHtml(group, {
               ${selectionMode ? renderBatchCheckHtml({ checked: isBatchChecked }) : ""}
               ${markerHtml}
               <span class="thread-item-title">${titleHtml}</span>
-              ${t.pinned ? `<span class="thread-pin-marker" title="已在当前项目置顶" aria-label="已在当前项目置顶">${iconSvg("pin", { size: 11 })}</span>` : ""}
               ${!subText && (tagsHtml || timeHtml) ? `<span class="thread-item-right">${tagsHtml}${timeHtml}</span>` : timeHtml}
             </span>
             ${subText ? `
@@ -1003,7 +1000,7 @@ function renderSidebarProjectGroupHtml(group, {
         </span>
         <span class="project-group-right">
           ${group.errorCount > 0 ? `<span class="group-stat-pill is-error" title="${group.errorCount} 个任务报错中断">报错 ${group.errorCount}</span>` : ""}
-          ${group.followUpCount > 0 ? `<span class="group-stat-pill is-followup" title="${group.followUpCount} 个会话待跟进">${iconSvg("flag", { size: 10 })}${group.followUpCount}</span>` : ""}
+          ${group.followUpCount > 0 ? `<span class="group-stat-pill is-followup" title="${group.followUpCount} 个会话待跟进">${iconSvg("pin", { size: 10 })}${group.followUpCount}</span>` : ""}
           ${group.pendingCount > 0 ? `<span class="group-stat-pill is-pending" title="待确认 ${group.pendingCount}">${group.pendingCount}</span>` : ""}
           ${group.liveCount > 0 ? `<span class="group-stat-pill is-live" title="${group.liveCount} 个运行中"><span class="group-live-dot" aria-hidden="true"></span>${group.liveCount}</span>` : ""}
           ${!selectionMode && allowOpenProjectWindow ? `<button type="button" class="project-group-open" data-open-project-window="${escapeHtml(cwd)}" title="在独立新窗口打开此项目" aria-label="在独立新窗口打开此项目">${iconSvg("external-link", { size: 11 })}</button>` : ""}
@@ -1283,7 +1280,7 @@ export function renderProjectBoardHtml({
         seenFailedIds.add(t.id);
         failedThreads.push({ ...t, projectName: g.name });
       }
-      if (!seenFollowUpIds.has(t.id) && t.followUp) {
+      if (!seenFollowUpIds.has(t.id) && isFollowing(t)) {
         seenFollowUpIds.add(t.id);
         followUpThreads.push({ ...t, projectName: g.name });
       }
@@ -1322,7 +1319,7 @@ export function renderProjectBoardHtml({
     return `
       <div class="board-attention-banner is-followup">
         <div class="board-attention-text">
-          <strong>${iconSvg("flag", { size: 13 })} 有 ${followUpThreads.length} 个会话待后续跟进</strong>
+          <strong>${iconSvg("pin", { size: 13 })} 有 ${followUpThreads.length} 个会话待后续跟进</strong>
           <span>${escapeHtml(summaryText)}</span>
         </div>
         <button type="button" class="btn-primary btn-xs is-followup" data-board-open-thread="${escapeHtml(first.id)}">
@@ -1472,7 +1469,7 @@ export function renderProjectTaskStripHtml({ projectGroup, activeThreadId = "", 
       ${shown.map((t) => {
         const isCurrent = t.id === activeThreadId;
         const label = t.title || "新会话";
-        const isFollowUp = Boolean(t.followUp);
+        const isFollowUp = isFollowing(t);
         const followUpNote = String(t.followUpNote || "").trim();
         const isError = isThreadFailed(t, recentCompletedByThread);
         const isDone = !t.live && !(t.pendingCount > 0) && !isError;
@@ -1493,7 +1490,7 @@ export function renderProjectTaskStripHtml({ projectGroup, activeThreadId = "", 
             <span class="strip-status-dot is-${escapeHtml(t.provider)}${t.live ? " is-live" : ""}${t.pendingCount > 0 ? " is-pending" : ""}${isFollowUp ? " is-followup" : ""}${isError ? " is-error" : ""}${isDone ? " is-done" : ""}" aria-hidden="true"></span>
             <span class="strip-provider-tag is-${escapeHtml(t.provider)}" aria-hidden="true">${escapeHtml(visual.glyph)}</span>
             <span class="strip-task-label">${escapeHtml(label)}</span>
-            ${isFollowUp ? `<span class="thread-followup-pill is-strip" title="${escapeHtml(followUpNote ? `待跟进：${followUpNote}` : "待后续跟进")}">${iconSvg("flag", { size: 10 })}</span>` : ""}
+            ${isFollowUp ? `<span class="thread-followup-pill is-strip" title="${escapeHtml(followUpNote ? `待跟进：${followUpNote}` : "待后续跟进")}">${iconSvg("pin", { size: 10 })}</span>` : ""}
             ${t.pendingCount > 0 ? `<span class="thread-pending-pill">${t.pendingCount}</span>` : ""}
             ${isError ? `<span class="thread-error-pill" title="${escapeHtml(fullErr)}">报错</span>` : ""}
             ${t.queuedCount > 0 ? `<span class="thread-queued-pill" title="排队中 ${t.queuedCount} 条">排队 ${t.queuedCount}</span>` : ""}

@@ -176,7 +176,19 @@ test("POST /api/thread/reveal and GET /api/thread/file support workspace and exp
   await writeFile(resolve(externalSharedDir, ".env"), "SECRET=123\n", "utf8");
   await writeFile(resolve(externalNestedDir, "guide.txt"), "nested guide\n", "utf8");
   await writeFile(resolve(root, "outside.txt"), "outside secret\n", "utf8");
-  await symlink(resolve(root, "outside.txt"), resolve(externalSharedDir, "escape.txt"));
+  let escapePath = resolve(externalSharedDir, "escape.txt");
+  try {
+    await symlink(resolve(root, "outside.txt"), escapePath);
+  } catch (err) {
+    // Windows without Developer Mode can create directory junctions but
+    // not file symlinks. Exercise the same out-of-scope file through one.
+    if (process.platform !== "win32" || err.code !== "EPERM") throw err;
+    const outsideDir = resolve(root, "outside");
+    await mkdir(outsideDir);
+    await writeFile(resolve(outsideDir, "escape.txt"), "outside secret\n", "utf8");
+    await symlink(outsideDir, resolve(externalSharedDir, "linked"), "junction");
+    escapePath = resolve(externalSharedDir, "linked", "escape.txt");
+  }
 
   const rolloutPath = resolve(home, "rollout.jsonl");
   const assistantMsg = [
@@ -282,7 +294,7 @@ test("POST /api/thread/reveal and GET /api/thread/file support workspace and exp
   assert.equal(nestedMeta.content, "nested guide\n");
 
   // 6. Symlink escaping outside explicitly referenced external directory is blocked
-  const escapeRes = await fetch(`${server.url}/api/thread/file?${new URLSearchParams({ threadId, path: resolve(externalSharedDir, "escape.txt") })}`);
+  const escapeRes = await fetch(`${server.url}/api/thread/file?${new URLSearchParams({ threadId, path: escapePath })}`);
   assert.equal(escapeRes.status, 403);
 
   // 7. GET /api/thread/file?mode=raw on a directory returns 400 rather than 404

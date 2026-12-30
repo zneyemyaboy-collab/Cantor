@@ -15,7 +15,7 @@ function section(start, end) {
 function page(mobileApi = { hasOutstanding: () => false }) {
   const inputs = {};
   const scope = {
-    window: {}, mobileApi, dotPage: undefined,
+    window: {}, mobileApi, dotPage: undefined, focusDesk: undefined,
     $: id => inputs[id] ??= { value: "", hidden: true, dataset: {} },
     state: {
       chatAttachments: [], newAttachments: [], wxAttachments: [], wxCapturedFiles: [],
@@ -23,7 +23,7 @@ function page(mobileApi = { hasOutstanding: () => false }) {
     },
     chatDrafts: new Map(), heldDrafts: new Map(), chatSends: new Set(),
     approvalsInFlight: new Map(), approvalCards: new Map(), queueActions: new Map(),
-    preferenceSaves: new Set(), dictation: null, wxCaptureRequestId: "", wxReviewSnapshot: null,
+    preferenceSaves: new Set(), wxCaptureRequestId: "", wxReviewSnapshot: null,
     apiPost() {}, readFileAsDataUrl() {}, compressImageIfNeeded() {}, compressImageToBlob() {},
   };
   vm.runInNewContext([
@@ -42,6 +42,16 @@ test("switching lines cannot replace an open Dot page, a held draft or an uncert
   assert.equal(canSwitch(true), false);
   protectedState = false;
   assert.equal(canSwitch(), true);
+});
+
+test("the focus desk protects unsubmitted drafts on both sides of a home switch", () => {
+  const { scope, canSwitch } = page();
+  let drafts = 1;
+  scope.focusDesk = { protected: () => drafts > 0 };
+  assert.equal(canSwitch(true), false);
+  assert.equal(canSwitch(false), false);
+  drafts = 0;
+  assert.equal(canSwitch(true), true);
 });
 
 test("the native switch probe returns only a boolean and protects hidden drafts, even whitespace and files", () => {
@@ -103,7 +113,7 @@ test("unresolved writes, recording, capture, and local submissions block automat
     entries.clear();
     assert.equal(canSwitch(), true);
   }
-  for (const key of ["dictation", "wxCaptureRequestId", "wxReviewSnapshot"]) {
+  for (const key of ["wxCaptureRequestId", "wxReviewSnapshot"]) {
     scope[key] = "active";
     assert.equal(canSwitch(), false, key);
     scope[key] = null;

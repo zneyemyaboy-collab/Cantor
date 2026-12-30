@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <meta name="ac-ui-version" content="20261217a" />
+  <meta name="ac-ui-version" content="bfe7da17934b" />
   <title>Cantor · 多智能体远程控制台</title>
   <link rel="icon" href="./favicon.ico" sizes="any" />
   <link rel="icon" type="image/svg+xml" href="./icon.svg" />
@@ -23,13 +23,15 @@
       } catch {}
     })();
   </script>
-  <link rel="stylesheet" href="./app.css?v=20261217a" />
-  <link rel="stylesheet" href="./project-workspace.css?v=20261217a" />
+  <link rel="stylesheet" href="./app.css?v=bfe7da17934b" />
+  <link rel="stylesheet" href="./project-workspace.css?v=bfe7da17934b" />
   <link rel="stylesheet" href="./tycoon-assistant.css?v=20261204a" />
   <link rel="stylesheet" href="./sprite-assistant.css?v=20261204a" />
   <link rel="stylesheet" href="./vendor/xterm.css?v=20261204a" />
   <link rel="stylesheet" href="./terminal-drawer.css?v=20261204a" />
   <link rel="stylesheet" href="./iq-bench.css?v=20261204a" />
+  <link rel="stylesheet" href="./cantor-style.css?v=d97ff8d3f598" />
+  <link rel="stylesheet" href="./desktop-graphite.css?v=e289f9d1549f" />
 </head>
 <body>
   <div id="appShell" class="app-shell">
@@ -46,10 +48,13 @@
             aria-label="切换日间与深色模式"
           >
             <span class="brand-dot" id="sseStatusDot" title="实时连接状态"></span>
-            <strong>Cantor</strong>
+            <span class="cantor-brand"><span id="ccDesktopMark" aria-hidden="true"></span><strong>Cantor</strong></span>
             <span id="themeToggleIcon" class="brand-theme-icon" data-icon="monitor" data-icon-size="12" aria-hidden="true"></span>
           </button>
           <div class="brand-row-meta">
+            <button type="button" id="appearanceBtn" aria-label="外观与配色" title="外观与配色" aria-haspopup="dialog">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 2.5a9.5 9.5 0 0 0 0 19c2.2 0 3.5-1.4 2.1-3.5-1.4-2.1 0-3.6 2.6-3.6h1c2.5 0 3.8-1.6 3.8-4C21.5 6.4 17 2.5 12 2.5Z"/><path d="M6.9 11h.1m2-4h.1m4-.7h.1m3.5 2.4h.1" stroke-linecap="round" stroke-width="2.3"/></svg>
+            </button>
             <button
               type="button"
               id="sidebarAutomationsBtn"
@@ -104,7 +109,7 @@
       </div>
       <div id="sidebarFollowUpBar" class="sidebar-followup-bar" hidden>
         <button type="button" id="sidebarFollowUpFilterBtn" class="sidebar-followup-filter-btn" aria-pressed="false" title="点击仅看或恢复全部待跟进会话">
-          <span class="btn-icon-glyph" data-icon="flag" data-icon-size="12" aria-hidden="true"></span>
+          <span class="btn-icon-glyph" data-icon="pin" data-icon-size="12" aria-hidden="true"></span>
           <span class="sidebar-followup-label">待跟进</span>
           <span id="sidebarFollowUpCount" class="sidebar-followup-count">0</span>
         </button>
@@ -151,7 +156,7 @@
               <button type="button" id="activeProjectCrumb" class="active-project-crumb" hidden aria-hidden="true" title="打开项目总控面板"></button>
               <h1 id="activeTitle" class="active-title">选择一个会话或新建任务</h1>
               <button type="button" id="activeFollowUpBadge" class="followup-pill" hidden aria-expanded="false" title="点击查看或编辑待跟进备注">
-                <span class="btn-icon-glyph" data-icon="flag" data-icon-size="11" aria-hidden="true"></span>
+                <span class="btn-icon-glyph" data-icon="pin" data-icon-size="11" aria-hidden="true"></span>
                 <span id="activeFollowUpText" class="followup-pill-text">待跟进</span>
               </button>
               <button type="button" id="activeGoalBadge" class="goal-pill" hidden title="点击切换 Goal 自动推进"><span class="btn-icon-glyph" data-icon="target" data-icon-size="11" aria-hidden="true"></span><span>1/20</span></button>
@@ -176,6 +181,9 @@
           </div>
         </div>
         <div class="topbar-actions">
+          <button type="button" class="btn-secondary btn-sm topbar-icon-action" id="ccInspectorToggle" aria-label="任务详情" aria-controls="ccInspector" aria-expanded="false" title="展开或收起任务详情" hidden>
+            <svg width="18" height="18" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="1.65"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/></svg>
+          </button>
           <div id="topbarTelemetrySlot" class="topbar-telemetry-slot" hidden></div>
           <button type="button" id="networkModeBadge" class="network-mode-badge" hidden disabled title="当前网络链路模式">
             <span class="network-mode-dot" aria-hidden="true"></span>
@@ -256,7 +264,7 @@
       <div id="followUpPopover" class="followup-popover" hidden role="dialog" aria-label="待跟进备注">
         <div class="followup-popover-head">
           <span class="followup-popover-title">
-            <span class="btn-icon-glyph" data-icon="flag" data-icon-size="13" aria-hidden="true"></span>
+            <span class="btn-icon-glyph" data-icon="pin" data-icon-size="13" aria-hidden="true"></span>
             <span>待后续跟进</span>
           </span>
           <button type="button" id="followUpPopoverCloseBtn" class="icon-btn" aria-label="关闭"><span class="btn-icon-glyph" data-icon="close" data-icon-size="13" aria-hidden="true"></span></button>
@@ -272,6 +280,7 @@
       </div>
 
       <div id="telemetryBackdrop" class="telemetry-backdrop" hidden aria-hidden="true"></div>
+      <div id="ccCompactMetrics" hidden></div>
       <div id="agentTelemetryBar" class="agent-telemetry-bar" aria-label="智能体实时运行与额度监控"></div>
       <div id="projectTaskStrip" class="project-task-strip" hidden></div>
 
@@ -291,6 +300,11 @@
 
         <div id="turnList" class="turn-list"></div>
         <div id="streamingTurn" class="turn-block streaming-turn" hidden></div>
+        <button type="button" class="cc-working" id="ccDesktopActivity" title="思考动效与外观" aria-label="思考动效与外观" hidden>
+          <canvas width="48" height="48" aria-hidden="true"></canvas><span class="cc-engine" id="ccDesktopEngine"></span>
+          <span class="cantor-phase-slot"><span id="ccDesktopPhase" class="cc-phase-value" role="status" aria-atomic="true"></span></span>
+          <time id="ccDesktopClock"></time>
+        </button>
       </section>
 
       <div id="boardBatchBar" class="batch-action-bar is-board" hidden></div>
@@ -337,7 +351,8 @@
         <div id="composerArchivedBanner" class="composer-archived-banner" hidden></div>
         <div id="composerEditBanner" class="composer-edit-banner" hidden></div>
         <div id="composerImages" class="composer-images" hidden></div>
-        <div class="composer-box">
+        <div id="ccDraftTitle" class="cc-title-hint" hidden></div>
+        <div class="composer-box cc-edge">
           <div class="composer-input-row">
             <textarea
               id="promptInput"
@@ -436,8 +451,30 @@
       </footer>
       <div id="spriteFullscreenMount" class="sprite-fullscreen-mount" hidden></div>
     </main>
+    <aside id="ccInspector" aria-label="任务详情" hidden>
+      <div class="cc-detail-heading"><strong>任务详情</strong>
+        <button type="button" id="ccHideInspector" title="收起任务详情" aria-label="收起任务详情">×</button>
+      </div>
+      <div class="cc-detail-body">
+        <div id="ccDetailContents"></div>
+        <div id="ccMetrics"><h3>额度与活动</h3></div>
+        <h3>常用操作</h3>
+        <button type="button" id="ccInspectorDevice"><span data-icon="monitor" data-icon-size="15"></span>设备与连接</button>
+        <button type="button" id="ccInspectorTerminal"><span data-icon="terminal" data-icon-size="15"></span>内置终端</button>
+        <button type="button" id="ccInspectorAppearance"><i class="cc-tint"></i>外观与配色</button>
+      </div>
+    </aside>
   </div>
 
+  <dialog id="cantorStyleDialog" class="modal-dialog" aria-labelledby="ccStyleHeading">
+    <div class="modal-card cc-settings">
+      <div class="cc-detail-heading"><h2 id="ccStyleHeading">外观与配色</h2><button type="button" id="ccStylesDone">完成</button></div>
+      <div class="cc-palette-title">强调色<small id="skinAccentName"></small></div>
+      <div id="skinAccentGrid" role="group" aria-label="强调色"></div>
+      <div id="cantorPersonal"></div>
+      <div class="cc-storage" role="status"></div>
+    </div>
+  </dialog>
   <dialog id="newThreadModal" class="modal-dialog">
     <form id="newThreadForm" method="dialog" class="modal-card">
       <div class="modal-head">
@@ -486,6 +523,7 @@
         </label>
         <label class="field">
           <span>首条任务指令（可选）</span>
+          <div id="ccNewTitle" class="cc-title-hint" hidden></div>
           <textarea id="newPromptInput" rows="3" placeholder="输入你想让智能体立即开始的任务…"></textarea>
         </label>
         <div id="newThreadError" class="composer-status is-error" role="alert" hidden></div>
@@ -791,8 +829,8 @@
               <label class="update-toggle-row">
                 <input id="agentAutoTitleToggle" type="checkbox" checked />
                 <span class="update-toggle-copy">
-                  <strong>允许 AI 会话主动同步标题</strong>
-                  <small>在确定主题时自动同步简短中文标题，关闭后保留原标题</small>
+                  <strong>新会话自动取短名</strong>
+                  <small>按首轮提示提炼短名，允许智能体同步标题。手动改名优先，关闭后沿用原始标题。</small>
                 </span>
               </label>
               <label class="update-toggle-row">
@@ -1202,7 +1240,7 @@
 
   <script src="./vendor/xterm.js?v=20261204a"></script>
   <script src="./vendor/xterm-addon-fit.js?v=20261204a"></script>
-  <script type="module" src="./i18n.js?v=20261217a"></script>
-  <script type="module" src="./app.js?v=20261217a"></script>
+  <script type="module" src="./i18n.js?v=bfe7da17934b"></script>
+  <script type="module" src="./app.js?v=bfe7da17934b"></script>
 </body>
 </html>

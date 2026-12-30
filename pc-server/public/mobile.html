@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
-  <meta name="theme-color" content="#FAF9F5" media="(prefers-color-scheme: light)" />
-  <meta name="theme-color" content="#141413" media="(prefers-color-scheme: dark)" />
+  <meta name="theme-color" content="#F8F9FA" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#18191b" media="(prefers-color-scheme: dark)" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <title>Cantor</title>
   <link rel="icon" href="./icon-192.png?v=20261212c4" type="image/png" />
@@ -25,48 +25,92 @@
     })();
   </script>
   <link rel="stylesheet" href="./fonts/antigravity-fonts.css?v=20261212m20" />
-  <link rel="stylesheet" href="./mobile.css?v=20261215m91" />
-  <link rel="stylesheet" href="./mobile-dusk.css?v=20261216n3" />
+  <link rel="stylesheet" href="./mobile.css?v=a3e5f7995b95" />
+  <link rel="stylesheet" href="./mobile-dusk.css?v=736c29e2840b" />
   <link rel="stylesheet" href="./mobile-attention.css?v=34186b8df8dd" />
   <link rel="stylesheet" href="./mobile-dot.css?v=d4e91dbbce16" />
-  <link rel="modulepreload" href="./mobile.js?v=3ba853d9c80a" />
-  <link rel="modulepreload" href="./mobile-attention.js?v=8efa112793eb" />
-  <link rel="modulepreload" href="./mobile-dusk.js?v=9ea63fc4612f" />
+  <link rel="stylesheet" href="./cantor-style.css?v=d97ff8d3f598" />
+  <link rel="stylesheet" href="./mobile-graphite.css?v=18f2bf2f1804" />
+  <link rel="modulepreload" href="./mobile.js?v=2a39fcd84eb0" />
+  <link rel="modulepreload" href="./cantor-colors.js?v=c28aa9eb1c64" />
+  <link rel="modulepreload" href="./cantor-activity.js?v=4b42406702d0" />
+  <link rel="modulepreload" href="./cantor-style.js?v=009c5f512cfc" />
+  <link rel="modulepreload" href="./graphite-home.js?v=0a971d2217f2" />
+  <link rel="modulepreload" href="./opening-title.js?v=3fc6a1fca765" />
+  <link rel="modulepreload" href="./thread-follow.js?v=e6d5a71fcc20" />
+  <link rel="modulepreload" href="./markdown-file-target.js?v=95445fdae12f" />
+  <link rel="modulepreload" href="./mobile-image-recovery.js?v=852f5babf9cd" />
+  <link rel="modulepreload" href="./mobile-attention.js?v=ab4d1374d39c" />
+  <link rel="modulepreload" href="./mobile-dusk.js?v=4051f44b89b7" />
   <link rel="modulepreload" href="./session-state.js?v=58eef9410fb1" />
-  <link rel="modulepreload" href="./mobile-conversation.js?v=1d0a5e4e156f" />
-  <link rel="modulepreload" href="./mobile-balance.js?v=bd4c63e1dc17" />
+  <link rel="modulepreload" href="./mobile-conversation.js?v=d20f9ecdfd05" />
+  <link rel="modulepreload" href="./mobile-balance.js?v=c472c0401dbb" />
   <link rel="modulepreload" href="./quota-alerts.js?v=c0afda8b9801" />
-  <link rel="modulepreload" href="./mobile-sync.js?v=2ad561e16e58" />
+  <link rel="modulepreload" href="./mobile-sync.js?v=cb72bcbf8085" />
   <link rel="modulepreload" href="./mobile-download.js?v=f77c60e80e95" />
   <link rel="modulepreload" href="./mobile-preferences.js?v=8249a4ed27bb" />
   <link rel="modulepreload" href="./mobile-share.js?v=5603d8c6c910" />
-  <link rel="modulepreload" href="./mobile-upload.js?v=fec0dfa37f92" />
-  <link rel="modulepreload" href="./mobile-transport.js?v=262d834b4c30" />
-  <link rel="modulepreload" href="./mobile-realtime.js?v=ace80844db80" />
+  <link rel="modulepreload" href="./mobile-revision.js?v=9013768daf0b" />
+  <link rel="modulepreload" href="./mobile-upload.js?v=88235436de6c" />
+  <link rel="modulepreload" href="./mobile-transport.js?v=1505338cfeaf" />
+  <link rel="modulepreload" href="./mobile-realtime.js?v=f3847413389a" />
+  <link rel="modulepreload" href="./wechat-transcript.js?v=9ca704affb8f" />
+  <link rel="modulepreload" href="./cantor-glyphs.js?v=ad7dcfabf77e" />
+  <link rel="modulepreload" href="./cantor-season.js?v=5a2cd80f0a77" />
 </head>
 <body>
+  <svg class="cc-ink" width="0" height="0" aria-hidden="true" focusable="false">
+    <defs>
+      <clipPath id="cc-satin-window">
+        <path clip-rule="evenodd" d="M5 50a45 45 0 1 0 90 0a45 45 0 1 0-90 0ZM22 50a28 28 0 1 0 56 0a28 28 0 1 0-56 0Z"/>
+      </clipPath>
+      <linearGradient id="cc-satin-depth" gradientUnits="userSpaceOnUse" x1="33" y1="12" x2="66" y2="87">
+        <stop offset="0%" stop-color="var(--cc-mid)"/>
+        <stop offset="40%" stop-color="var(--cc-base)"/>
+        <stop offset="71%" stop-color="var(--cc-back)"/>
+        <stop offset="100%" stop-color="var(--cc-low)"/>
+      </linearGradient>
+      <linearGradient id="cc-satin-light" gradientUnits="userSpaceOnUse" x1="38" y1="81" x2="52" y2="3">
+        <stop offset="0%" stop-color="var(--cc-back)"/>
+        <stop offset="26%" stop-color="var(--cc-low)"/>
+        <stop offset="54%" stop-color="var(--cc-base)"/>
+        <stop offset="78%" stop-color="var(--cc-mid)"/>
+        <stop offset="100%" stop-color="var(--cc-top)"/>
+      </linearGradient>
+      <linearGradient id="cc-satin-turn" gradientUnits="userSpaceOnUse" x1="84" y1="19" x2="29" y2="89">
+        <stop offset="0%" stop-color="var(--cc-back)"/>
+        <stop offset="22%" stop-color="var(--cc-low)"/>
+        <stop offset="57%" stop-color="var(--cc-base)"/>
+        <stop offset="85%" stop-color="var(--cc-mid)"/>
+        <stop offset="100%" stop-color="var(--cc-top)"/>
+      </linearGradient>
+      <linearGradient id="cc-satin-glaze" x1="26%" y1="5%" x2="69%" y2="95%">
+        <stop stop-color="var(--cc-edge)" stop-opacity=".28"/>
+        <stop offset=".38" stop-color="var(--cc-edge)" stop-opacity="0"/>
+        <stop offset=".82" stop-color="var(--cc-back)" stop-opacity="0"/>
+        <stop offset="1" stop-color="var(--cc-back)" stop-opacity=".16"/>
+      </linearGradient>
+    </defs>
+  </svg>
   <div id="app" class="app">
     <!-- 页面 1：极简任务清单 -->
     <section id="homeView" class="view is-active" aria-label="会话列表">
       <header class="top-header">
         <div class="header-left">
           <button hidden type="button" class="icon-btn" id="archiveBack" aria-label="返回会话" title="返回会话" data-icon="back"></button>
-          <svg width="0" height="0" aria-hidden="true" style="position:absolute">
-            <defs>
-              <!-- Drop the warm paper matte from this header only. -->
-              <filter id="cantor-paper" color-interpolation-filters="sRGB">
-                <feColorMatrix type="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  20 0 -20 0 -0.8"/>
-              </filter>
-            </defs>
-          </svg>
-          <img class="cantor-mark" src="./icon-192.png?v=20261212c4" width="32" height="32" alt="" />
-          <h1 class="header-title" id="conversationHeading">Cantor</h1>
-          <button type="button" id="connectBtn" class="device-link" aria-label="工作电脑，设备与连接">
-            <span data-icon="desktop" data-size="20" aria-hidden="true"></span>
+          <button type="button" id="connectBtn" class="device-link" aria-label="设备与连接" aria-haspopup="dialog">
+            <img id="ccMark" src="./icon-192.png?v=20261212c4" alt="" width="32" height="32" />
             <span id="connDot" class="conn-dot" aria-hidden="true"></span>
           </button>
+          <h1 class="header-title">
+            <button type="button" class="cantor-brand" id="listStart" title="返回列表顶部">
+              <span id="conversationHeading">Cantor</span>
+            </button>
+          </h1>
         </div>
         <div class="header-right">
+          <button type="button" id="focusClassic" title="切回原版 Cantor 1.0" hidden>切回 1.0</button>
+          <button type="button" class="icon-btn" id="focusSwitch" aria-label="查看会话" hidden></button>
           <button type="button" id="dotLaunch" aria-label="Dot 对话" aria-haspopup="dialog" aria-controls="dotPage">Dot</button>
           <button type="button" class="icon-btn" id="searchBtn" aria-label="搜索会话" title="搜索会话" data-icon="find"></button>
           <button type="button" id="notifyBtn" class="icon-btn notify-icon-btn" aria-label="通知中心">
@@ -83,7 +127,9 @@
         <button type="button" id="cancelSearch" class="text-btn">取消</button>
       </div>
 
+      <section id="focusBoard" aria-label="专注概览" hidden></section>
       <nav class="filter-bar" role="tablist" aria-label="引擎筛选">
+        <span aria-hidden="true" id="filterInk"></span>
         <button type="button" class="filter-pill is-active" data-filter="all" role="tab" aria-selected="true">全部</button>
         <button type="button" class="filter-pill" data-filter="codex" role="tab" aria-selected="false"><span class="brand-icon is-codex" aria-hidden="true"></span><span>Codex</span></button>
         <button type="button" class="filter-pill" data-filter="antigravity" role="tab" aria-selected="false"><span class="brand-icon is-antigravity" aria-hidden="true"></span><span>Antigravity</span></button>
@@ -91,6 +137,11 @@
       </nav>
 
       <main id="threadListScroll" class="list-scroll">
+        <button id="returnToOpening" type="button" hidden>
+          <span id="openingBrand"></span>
+          <span class="thread-title"></span>
+          <span data-icon="executing" data-size="16"></span>
+        </button>
         <div id="threadListRoot" class="thread-groups">
           <div class="mobius-loader-wrap">
             <canvas class="mobius-dot-canvas" aria-hidden="true"></canvas>
@@ -98,15 +149,18 @@
           </div>
         </div>
       </main>
-
-      <footer class="home-footer" id="homeFooter">
-        <button type="button" id="wechatImportBtn" class="home-wechat">
-          <span data-icon="wx" data-size="21"></span>微信导入<span id="wxInboxBadgeDot" class="notify-badge-dot" hidden></span>
+      <nav id="homeBar" aria-label="会话导航">
+        <button type="button" id="homeSessions" aria-current="page">
+          <span data-icon="wait" data-size="22"></span><span>会话</span>
         </button>
-        <button type="button" id="newTaskFab" class="new-task" aria-label="新会话">
-          <span data-icon="plus" data-size="21"></span>新会话
+        <button type="button" id="newTaskFab" class="new-task" aria-label="新会话" title="新会话" aria-haspopup="dialog">
+          <span data-icon="plus" data-size="25"></span>
         </button>
-      </footer>
+        <button type="button" id="wechatImportBtn" class="home-wechat" aria-label="导入" title="微信导入" aria-haspopup="dialog">
+          <span class="import-symbol"><span data-icon="wx" data-size="23"></span><span id="wxInboxBadgeDot" class="notify-badge-dot" hidden></span></span>
+          <span>导入</span>
+        </button>
+      </nav>
     </section>
 
     <!-- 页面 2：纯粹任务跟进对话流 -->
@@ -134,8 +188,14 @@
       </header>
 
       <main id="chatScroll" class="chat-scroll">
-        <button type="button" class="inline-retry-btn" id="earlierMessages" hidden>查看更早消息</button>
+        <button type="button" id="earlierMessages" hidden>查看更早消息</button>
         <div id="chatStream" class="chat-stream"></div>
+        <div id="newLaunch" class="opening-activity" role="status" hidden>
+          <canvas class="mobius-dot-canvas is-mini" aria-hidden="true"></canvas>
+          <span id="launchEngine" class="cc-engine"></span>
+          <span class="cantor-phase-slot"><span id="launchStatus" class="cc-phase-value"></span></span>
+          <time id="launchTime" aria-hidden="true"></time>
+        </div>
         <div id="liveTurnBox" class="live-turn-box" hidden></div>
       </main>
 
@@ -157,7 +217,8 @@
 
       <footer class="composer-wrap">
         <button type="button" class="inline-retry-btn" id="recoverChatDraft" hidden>恢复待核对的草稿</button>
-        <div class="compose-card">
+        <div class="compose-card cc-edge">
+          <input type="file" id="chatCameraInput" accept="image/*" capture="environment" hidden />
           <input type="file" id="chatAttachInput" multiple hidden />
           <div id="chatAttachStrip" class="attach-strip" hidden></div>
           <textarea id="promptInput" class="composer-input" rows="1" placeholder="继续对话…" aria-label="对话输入" enterkeyhint="send"></textarea>
@@ -171,7 +232,7 @@
               </button>
             </div>
             <div class="composer-actions">
-              <button type="button" id="chatMicBtn" class="action-btn is-mic" data-icon="mic" data-size="19" aria-label="语音输入" aria-pressed="false" hidden></button>
+              <button type="button" id="chatPermissionBtn" class="action-btn is-permission" data-pick-mode="chat-perm" data-icon="shield" data-size="20" aria-haspopup="dialog" aria-controls="pickerSheetBackdrop" aria-expanded="false" aria-label="执行权限" title="执行权限" disabled></button>
               <button type="button" id="stopBtn" class="action-btn is-stop" aria-label="停止运行" title="停止" hidden>
                 <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>
               </button>
@@ -184,6 +245,16 @@
       </footer>
     </section>
 
+    <div id="focusSheet" class="sheet-backdrop" hidden>
+      <section class="sheet-panel sheet-scrollable" role="dialog" aria-modal="true" aria-labelledby="focusHeading">
+        <div class="sheet-handle"></div>
+        <div class="sheet-head">
+          <h2 id="focusHeading"></h2>
+          <button type="button" class="icon-btn" data-do="close" data-icon="close" aria-label="关闭"></button>
+        </div>
+        <div id="focusBody"></div>
+      </section>
+    </div>
     <dialog id="threadDialog" class="thread-dialog" aria-labelledby="threadMenuHeading">
       <div class="sheet-panel sheet-scrollable">
         <div class="sheet-handle"></div>
@@ -194,8 +265,7 @@
         <div id="threadChoices">
           <div id="threadOverview" class="thread-overview"></div>
           <button type="button" id="renameThread"><svg class="menu-icon icon-edit" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m15 5 4 4m-16 12 5-1L20.5 7.5a2.83 2.83 0 0 0-4-4L4 16l-1 5Z"/></svg><span>重命名</span></button>
-          <button type="button" id="toggleThreadPin"><svg class="menu-icon icon-pin" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h6m-5 0v6l-4 5h12l-4-5V3m-2 11v7"/></svg><span id="pinLabel">置顶会话</span></button>
-          <button type="button" id="toggleThreadFollow"><svg class="menu-icon icon-flag" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 21V4c4-3 10 3 14 0v11c-4 3-10-3-14 0"/></svg><span id="followLabel">标为待跟进</span></button>
+          <button type="button" id="toggleThreadFollow"><span data-icon="pin" data-size="18"></span><span id="followLabel">标为待跟进</span></button>
           <button type="button" data-thread-action="notifications"><span data-icon="bell"></span>会话通知<small></small></button>
           <hr />
           <button type="button" data-thread-action="settings"><span data-icon="settings"></span>会话设置<small></small><span data-icon="right"></span></button>
@@ -203,7 +273,7 @@
           <button type="button" data-thread-action="theme"></button>
           <hr />
           <button type="button" id="toggleThreadArchive"><svg class="menu-icon icon-archive" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v4H3zM5 8v12h14V8m-10 5h6"/></svg><svg class="menu-icon icon-restore" aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h13a4 4 0 0 1 4 4v3a4 4 0 0 1-4 4H9M9 2 4 7l5 5"/></svg><span id="archiveLabel">归档会话</span></button>
-          <p class="sheet-desc" id="archiveHint" hidden>请等任务结束并处理待回复和排队消息后再归档。</p>
+          <p class="sheet-desc" id="archiveHint" hidden>请等任务结束，处理完确认请求和排队消息后再归档。</p>
         </div>
         <form id="renameForm" novalidate hidden>
           <input type="text" id="renameInput" class="sheet-input" aria-label="会话名称" aria-describedby="renameError" placeholder="输入会话名称" autocomplete="off" enterkeyhint="done" />
@@ -239,7 +309,17 @@
           </div>
         </div>
       <footer class="composer-wrap">
-        <div class="compose-card">
+        <details id="openingNoteBox" hidden>
+          <summary>未发送的补充草稿</summary>
+          <textarea id="openingNote" rows="2" aria-label="未发送的补充内容" placeholder="补充草稿"></textarea>
+        </details>
+        <div id="launchWarning" hidden>
+          <span id="launchMessage" role="status"></span>
+          <button type="button" class="inline-retry-btn" id="launchAgain" hidden>仍要新建</button>
+        </div>
+        <div class="compose-card cc-edge">
+          <div id="ccNewTitle" class="cc-title-hint" hidden></div>
+          <input type="file" id="newCameraInput" accept="image/*" capture="environment" hidden />
           <input type="file" id="newAttachInput" multiple hidden />
           <div id="newAttachStrip" class="attach-strip" hidden></div>
           <textarea id="newPromptInput" class="composer-input" rows="1" placeholder="想让电脑做什么？" aria-label="新会话指令" enterkeyhint="send"></textarea>
@@ -252,7 +332,7 @@
               </button>
             </div>
             <div class="composer-actions">
-              <button type="button" id="newMicBtn" class="action-btn is-mic" data-icon="mic" data-size="19" aria-label="语音输入" aria-pressed="false" hidden></button>
+              <button type="button" id="newPermissionBtn" class="action-btn is-permission" data-pick-mode="new-perm" data-icon="shield" data-size="20" aria-haspopup="dialog" aria-controls="pickerSheetBackdrop" aria-expanded="false" aria-label="执行权限" title="执行权限" disabled></button>
               <button type="button" class="action-btn is-send" id="submitNewTaskBtn" aria-label="开始任务" title="开始任务" data-icon="arrow"></button>
             </div>
           </div>
@@ -266,6 +346,12 @@
         <div class="sheet-handle"></div>
         <div class="sheet-head"><h2 id="actionTitle"></h2><button type="button" class="icon-btn" id="closeAction" aria-label="关闭" title="关闭" data-icon="close"></button></div>
         <div id="homeActions" class="action-list" hidden>
+          <button type="button" id="focusToggle"><span data-icon="layers"></span><span id="focusLabel">专注模式</span><small id="focusHint">Cantor 2.0</small><span data-icon="right"></span></button>
+          <div class="home-group-view" id="groupView" role="group" aria-label="会话分组">
+            <span data-icon="folder"></span>会话分组
+            <div><button type="button" data-group-mode="workspace" aria-pressed="true">工作区</button>
+            <button type="button" data-group-mode="status" aria-pressed="false">状态</button></div>
+          </div>
           <button type="button" id="archiveViewBtn" aria-pressed="false"><span data-icon="archive"></span><span id="archiveViewLabel">已归档</span><small id="archiveStat"></small><span data-icon="right"></span></button>
           <button type="button" id="quotaBtn"><span data-icon="quota"></span>额度与余额<small id="quotaStat"></small><span data-icon="right"></span></button>
           <button type="button" id="chatNotifyBtn"><span data-icon="bell"></span>通知中心<small id="noticeStat"></small><span data-icon="right"></span></button>
@@ -277,12 +363,12 @@
         <div id="sessionActions" class="action-list" hidden></div>
         <div id="attachmentActions" class="action-list" hidden>
           <div class="attach-choices">
+            <button type="button" id="takePhoto"><span data-icon="camera" data-size="25"></span>拍照</button>
             <button type="button" data-file-kind="image/*"><span data-icon="photo" data-size="25"></span>照片</button>
             <button type="button" data-file-kind=""><span data-icon="file" data-size="25"></span>文件</button>
             <button type="button" id="chatWechatImportChip"><span data-icon="wx" data-size="25"></span>微信导入</button>
             <button type="button" id="newWechatImportBtn"><span data-icon="wx" data-size="25"></span>微信导入</button>
           </div>
-          <button type="button" id="choosePermission" aria-haspopup="dialog"><span data-icon="shield"></span>执行权限<small></small><span data-icon="right"></span></button>
           <button type="button" id="pasteText"><span data-icon="write"></span>粘贴文字<small></small><span data-icon="right"></span></button>
         </div>
         <div id="workspaceActions" hidden>
@@ -364,8 +450,8 @@
 
         <div class="sheet-field">
           <div class="skin-preview">
-            <div><img width="23" height="23" alt="" src="./icon-192.png?v=20261212c4" />Cantor<span class="conn-dot is-online"></span></div>
-            <span>选清晨这版。</span><p>好，保留 <strong>01 清晨</strong> 做封面。</p>
+            <div><span class="cc-preview-icon" aria-hidden="true"></span>Cantor<span class="conn-dot is-online"></span></div>
+            <span>保留这个配色。</span><p>已选择 <strong id="ccPreviewTone">杏仁橙</strong>。</p>
           </div>
           <label class="field-label">明暗模式</label>
           <div id="skinModeSeg" class="seg-group seg-3">
@@ -377,9 +463,10 @@
 
         <div class="sheet-field">
           <label class="field-label">强调色<small id="skinAccentName"></small></label>
-          <div id="skinAccentGrid" class="swatch-grid"></div>
+          <div id="skinAccentGrid" class="swatch-grid" role="group" aria-label="强调色"></div>
         </div>
 
+        <div class="sheet-field" id="cantorPersonal"></div>
         <div class="sheet-field">
           <label class="field-label">页面底色</label>
           <div id="skinSurfaceRow" class="dir-chips"></div>
@@ -423,6 +510,7 @@
           <button type="button" id="noticeManage" class="icon-btn" aria-label="通知设置" data-icon="settings"></button>
           <button type="button" id="noticeDone" class="text-btn" hidden>完成</button>
         </div>
+        <div class="notice-pages">
         <section id="noticeInbox">
           <div class="notice-tabs">
             <div class="seg-group"><button type="button" class="seg-btn" data-notice-filter="all">全部</button>
@@ -504,7 +592,7 @@
           <div class="notify-row">
             <div class="notify-row-main">
               <div class="notify-row-title">仅离开当前对话时提醒</div>
-              <div class="notify-row-desc">关闭后，留在当前对话内收到回复也会弹横幅与提示音</div>
+              <div class="notify-row-desc">关闭后，查看当前对话时也会收到任务完成提醒</div>
             </div>
             <label class="switch-ctrl" aria-label="仅离开当前对话时提醒">
               <input type="checkbox" id="notifyOnlyBgSwitch" checked />
@@ -546,6 +634,7 @@
           </div>
           <p class="sheet-desc">消息将由电脑发送到你配置的地址。单个会话的本机静音不影响电脑端推送。</p>
         </section>
+        </div>
       </div>
     </div>
 
@@ -559,17 +648,19 @@
         </div>
 
         <div class="wx-capture-card">
-          <div class="wx-capture-head">
-            <span class="wx-capture-title"><span data-icon="wx" data-size="24"></span>文件传输助手<small>工作电脑上的微信</small></span>
-            <button type="button" id="wxShotToggleChip" class="inline-toggle-chip is-active" aria-pressed="true">附截图</button>
-          </div>
-          <div class="seg-group seg-3" id="wxSelection" role="group" aria-label="抓取范围">
-            <button type="button" class="seg-btn is-active" data-wx-selection="latest" aria-pressed="true">最新一条</button>
-            <button type="button" class="seg-btn" data-wx-selection="record" aria-pressed="false">合并记录</button>
-            <button type="button" class="seg-btn" data-wx-selection="auto" aria-pressed="false">最近一组</button>
-          </div>
-          <input type="text" class="sheet-input" id="wxTargetKeyword" maxlength="100" autocomplete="off" aria-label="按关键词筛选" placeholder="可选，按可见消息关键词查找" />
-          <button type="button" id="wxCaptureTransferBtn" class="primary-full-btn wx-transfer-btn">一键抓取最新一条消息</button>
+          <details id="wxOptions" class="wx-fold">
+            <summary><span data-icon="wx"></span>文件传输助手<small>更多选项</small><span data-icon="down"></span></summary>
+            <div class="wx-options-body">
+              <div class="seg-group seg-3" id="wxSelection" role="group" aria-label="抓取范围">
+                <button type="button" class="seg-btn is-active" data-wx-selection="latest" aria-pressed="true">最新一条</button>
+                <button type="button" class="seg-btn" data-wx-selection="record" aria-pressed="false">合并记录</button>
+                <button type="button" class="seg-btn" data-wx-selection="auto" aria-pressed="false">最近一组</button>
+              </div>
+              <input type="text" class="sheet-input" id="wxTargetKeyword" maxlength="100" autocomplete="off" aria-label="按关键词筛选" placeholder="可选，按可见消息关键词查找" />
+              <div class="field-label-row"><span class="field-label">同时保留聊天截屏</span><button type="button" id="wxShotToggleChip" class="inline-toggle-chip is-active" aria-pressed="true">附截图</button></div>
+            </div>
+          </details>
+          <button type="button" id="wxCaptureTransferBtn" class="primary-full-btn wx-transfer-btn">抓取最新一条</button>
           <div id="wxProgressWrap" class="wx-progress-wrap" hidden role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
             <div class="wx-progress-head">
               <span id="wxProgressLabel" class="wx-progress-label">准备抓取…</span>
@@ -582,30 +673,23 @@
           <div id="wxCaptureStatus" role="status" class="wx-capture-status" hidden></div>
         </div>
 
-        <div id="wxInboxSection" class="sheet-field" hidden>
-          <div class="field-label-row">
-            <label class="field-label">最近收到</label>
-            <button type="button" id="wxClearInboxBtn" class="inline-accent-btn">清空记录</button>
-          </div>
-          <div id="wxInboxList" class="wx-inbox-list"></div>
+        <div id="wxMediaField" class="sheet-field" hidden>
+          <div class="field-label" id="wxMediaSummary" aria-live="polite">本次附件</div>
+          <div id="wxAttachStrip" class="attach-strip is-sheet" hidden></div>
+          <div id="wxCapturedFilesList" class="wx-captured-list" hidden></div>
         </div>
 
         <div class="sheet-field">
           <div class="field-label-row">
-            <label class="field-label" for="wxRawTextInput">粘贴或编辑文字</label>
+            <label class="field-label" for="wxRawTextInput">聊天内容</label>
             <div class="label-inline-actions">
+              <button type="button" id="wxReviewBtn" class="inline-accent-btn" hidden>预览</button>
               <button type="button" id="wxFormatChip" class="inline-toggle-chip is-active" aria-pressed="true">自动排版</button>
               <button type="button" id="wxClearBtn" class="inline-accent-btn">清空</button>
             </div>
           </div>
-          <textarea id="wxRawTextInput" class="sheet-textarea wx-textarea" rows="3" placeholder="也可以在这里粘贴聊天记录…"></textarea>
+          <textarea id="wxRawTextInput" class="sheet-textarea wx-textarea" rows="2" placeholder="也可以在这里粘贴聊天记录…"></textarea>
           <div id="wxParseMeta" class="wx-parse-meta" hidden></div>
-        </div>
-
-        <div id="wxMediaField" class="sheet-field" hidden>
-          <label class="field-label">已抓回的图片与文件</label>
-          <div id="wxAttachStrip" class="attach-strip is-sheet" hidden></div>
-          <div id="wxCapturedFilesList" class="wx-captured-list" hidden></div>
         </div>
 
         <div class="sheet-field" id="wxTargetField" hidden>
@@ -616,11 +700,17 @@
           </div>
         </div>
 
-        <button type="button" id="wxReviewBtn" class="wx-review-row" hidden><span data-icon="layers"></span>预览导入内容<span data-icon="right" data-size="16"></span></button>
-        <div class="wx-submit-row">
+        <div class="wx-submit-row" id="wxSubmitRow">
           <button type="button" id="wxFillDraftBtn" class="primary-full-btn" hidden>填入草稿</button>
           <button type="button" id="wxSubmitBtn" class="primary-full-btn">导入到新建任务</button>
         </div>
+        <details id="wxInboxSection" class="wx-fold" hidden>
+          <summary>抓取记录<small id="wxHistoryCount"></small><span data-icon="down"></span></summary>
+          <div class="field-label-row">
+            <button type="button" id="wxClearInboxBtn" class="inline-accent-btn">清空记录</button>
+          </div>
+          <div id="wxInboxList" class="wx-inbox-list"></div>
+        </details>
       </div>
     </div>
 
@@ -706,18 +796,6 @@
       <div id="filePreviewBody" class="file-viewer-body"></div>
     </div>
 
-    <!-- 应用内顶部悬浮通知横幅 -->
-    <div id="noticeBanner" class="notice-banner" hidden role="status" aria-live="polite">
-      <div class="notice-banner-main" id="noticeBannerMain">
-        <span id="noticeBannerIcon" class="notice-banner-icon" aria-hidden="true"></span>
-        <div class="notice-banner-copy">
-          <div id="noticeBannerTitle" class="notice-banner-title"></div>
-          <div id="noticeBannerBody" class="notice-banner-body"></div>
-        </div>
-      </div>
-      <button type="button" id="noticeBannerCloseBtn" class="notice-banner-close" aria-label="关闭通知">×</button>
-    </div>
-
     <div class="download-notice" id="downloadNotice" hidden>
       <div><strong></strong><small role="status"></small></div>
       <button type="button" hidden>继续</button>
@@ -727,6 +805,6 @@
     <div id="toast" class="toast" role="status" hidden></div>
   </div>
   <dialog hidden id="dotPage" aria-labelledby="dotHeading"></dialog>
-  <script type="module" src="./mobile.js?v=3ba853d9c80a"></script>
+  <script type="module" src="./mobile.js?v=2a39fcd84eb0"></script>
 </body>
 </html>

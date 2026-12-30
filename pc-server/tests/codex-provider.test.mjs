@@ -2232,6 +2232,44 @@ test("resolveExecutable falls back when CODEX_BIN is stale and prefers newer Win
   }
 });
 
+test("Windows desktop plugin rotation waits for idle and resumes without replay", {
+  skip: process.platform !== "win32",
+}, async (t) => {
+  const root = await mkdtemp(resolve(os.tmpdir(), "ac-plugin-rotation-"));
+  const home = resolve(root, "profile");
+  const plugin = resolve(home, "plugins/cache/openai-bundled/unified-computer-use/1.0.0");
+  const starts = resolve(home, ".mock-start-trace");
+  const turns = resolve(home, ".mock-tier-trace");
+  await mkdir(plugin, { recursive: true });
+  await writeFile(resolve(plugin, ".mcp.json"), '{"example":"first"}');
+  await writeFile(starts, "");
+  await writeFile(turns, "");
+  const completed = [];
+  const provider = new CodexProvider({
+    env: { ...process.env, CODEX_BIN: MOCK_CODEX_BIN,
+      AGENT_CONTROL_CODEX_HOMES: JSON.stringify([{ id: "default", home }]) },
+    dataDir: root,
+    onEvent: e => { if (e.method === "turn/completed") completed.push(e); },
+  });
+  deferCleanup(t, async () => {
+    await provider.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const lines = async file => (await readFile(file, "utf8")).trim().split(/\r?\n/);
+  const first = await provider.startThread({ cwd: root, text: "[SLOW]" });
+  const rawId = first.thread.rawId;
+  await writeFile(resolve(plugin, ".mcp.json"), '{"example":"replacement"}');
+  await provider.startThread({ cwd: root });
+  assert.equal((await lines(starts)).length, 1);
+  await provider.interrupt({ rawId, turnId: first.turn.id });
+  await waitFor(() => completed.length === 1);
+  await provider.sendTurn({ rawId, text: "continue" });
+  await waitFor(() => completed.length === 2);
+  await provider.startThread({ cwd: root });
+  assert.equal((await lines(starts)).length, 2);
+  assert.deepEqual((await lines(turns)).map(line => JSON.parse(line).method), ["turn/start", "turn/start"]);
+});
+
 test("CodexProvider recycles idle app-server client when CODEX_BIN upgrades and refreshes models", async (t) => {
   const root = await mkdtemp(resolve(os.tmpdir(), "ac-codex-upgrade-"));
   const homeDir = resolve(root, "home");
@@ -2422,4 +2460,87 @@ rl.on("line", (line) => {
   assert.equal(after.ordinaryUsageAllowed, true);
   assert.equal(after.rateLimits.primary.usedPercent, 0);
   assert.equal(after.rateLimits.secondary.usedPercent, 0);
+});
+
+test("CodexProvider.recycleIdleClients recycles idle clients without closing provider, preserves active turns, and survives CLI upgrade hook", async (t) => {
+  const dir = await mkdtemp(resolve(os.tmpdir(), "ac-codex-recycle-"));
+  const homeDefault = resolve(dir, "codex-default");
+  const homeWork = resolve(dir, "codex-work");
+  const dataDir = resolve(dir, "data");
+  await mkdir(homeDefault, { recursive: true });
+  await mkdir(homeWork, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+
+  const provider = new CodexProvider({
+    env: {
+      ...process.env,
+      CODEX_BIN: MOCK_CODEX_BIN,
+      AGENT_CONTROL_CODEX_HOMES: JSON.stringify([
+        { id: "default", label: "Codex 默认", home: homeDefault },
+        { id: "work", label: "Codex 工作", home: homeWork },
+      ]),
+    },
+    dataDir,
+  });
+  const hub = new ProviderHub({
+    dataDir,
+    providers: [provider],
+    autoMaintainClis: false,
+    enableQueueDrain: false,
+    enableSearchIndex: false,
+  });
+  deferCleanup(t, async () => {
+    await hub.close().catch(() => {});
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});
+  });
+
+  // Connect both profiles first.
+  const modelsDefaultBefore = await provider.listModels("default");
+  const modelsWorkBefore = await provider.listModels("work");
+  assert.ok(modelsDefaultBefore.length > 0);
+  assert.ok(modelsWorkBefore.length > 0);
+  let profiles = await provider.listProfiles();
+  assert.equal(profiles.find((p) => p.id === "default")?.online, true);
+  assert.equal(profiles.find((p) => p.id === "work")?.online, true);
+
+  // Start an active slow turn on "work" while "default" stays idle.
+  await provider.sendTurn({
+    profileId: "work",
+    rawId: "01900000-0000-7000-8000-000000000001",
+    text: "保持运行 [SLOW]",
+  });
+
+  // Recycling must close only the idle "default" client and keep busy "work" connected.
+  await provider.recycleIdleClients();
+  profiles = await provider.listProfiles();
+  assert.equal(profiles.find((p) => p.id === "default")?.online, false);
+  assert.equal(profiles.find((p) => p.id === "work")?.online, true);
+
+  // Interrupt active turn on "work" so all profiles become idle.
+  await provider.interrupt({
+    profileId: "work",
+    rawId: "01900000-0000-7000-8000-000000000001",
+  });
+
+  // Reconnect "default", then simulate CLI auto-upgrade callback via ProviderHub.
+  const modelsDefaultReconnect = await provider.listModels("default");
+  assert.ok(modelsDefaultReconnect.length > 0);
+  profiles = await provider.listProfiles();
+  assert.equal(profiles.find((p) => p.id === "default")?.online, true);
+
+  await hub.handleCliUpdated("codex", MOCK_CODEX_BIN, {
+    upgraded: true,
+    beforeVersion: "0.178.0",
+    version: "0.179.0",
+  });
+
+  profiles = await provider.listProfiles();
+  assert.equal(profiles.find((p) => p.id === "default")?.online, false);
+  assert.equal(profiles.find((p) => p.id === "work")?.online, false);
+
+  // Provider must NOT be permanently closed after CLI upgrade; subsequent RPC calls must succeed.
+  const modelsAfterUpgrade = await provider.listModels("default", { refresh: true });
+  assert.ok(modelsAfterUpgrade.some((m) => m.id === "gpt-5.4"));
+  profiles = await provider.listProfiles();
+  assert.equal(profiles.find((p) => p.id === "default")?.online, true);
 });

@@ -14,6 +14,7 @@ const TAIL_READ_BYTES = 128 * 1024;
 const HEAD_READ_BYTES = 8 * 1024;
 const MAX_CLAUDE_FILES = 20;
 const MAX_CODEX_FILES = 12;
+const CODEX_ROLLOUT_STALE_SEC = 10 * 60;
 const CODEX_DEPLETED_REACHED_RE = /depleted|limit_reached|usage_limit|exceeded|exhausted/i;
 const MAX_GROK_USAGE_FILES = 80;
 const FIVE_HOURS_MS = 5 * 3600 * 1000;
@@ -968,10 +969,15 @@ export class QuotaService {
   }
 
   async #execAntigravityCliUsageOnce(binPath) {
+    // A read-only usage query can otherwise spawn agy's independent updater,
+    // which creates its own console even when the CLI itself is hidden.
+    const env = process.platform === "win32"
+      ? { ...this.#env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" }
+      : this.#env;
     const { stdout = "" } = await execFileCrossPlatform(
       binPath,
       ["usage", "--json"],
-      { timeout: ANTIGRAVITY_CLI_USAGE_TIMEOUT_MS, maxBuffer: 512 * 1024, env: this.#env },
+      { timeout: ANTIGRAVITY_CLI_USAGE_TIMEOUT_MS, maxBuffer: 512 * 1024, env, windowsHide: true },
     );
     return parseAntigravityCliUsageGroups(stdout);
   }
@@ -1378,7 +1384,12 @@ export class QuotaService {
     if (!rawData && profile.home) {
       rawData = await this.#readLatestCodexRolloutRateLimits(profile.home, { expectedAccountId });
     }
-    if (!rawData && this.#codexQuotaReader && !ctx.refresh && !authInvalidated && expectedAccountId && profile.account?.signedIn) {
+    const staleRollout = Boolean(
+      rawData?.source === "rollout-jsonl"
+      && Number.isFinite(rawData.updatedAt)
+      && (ctx.nowSec - rawData.updatedAt) > CODEX_ROLLOUT_STALE_SEC,
+    );
+    if ((!rawData || staleRollout) && this.#codexQuotaReader && !ctx.refresh && !authInvalidated && expectedAccountId && profile.account?.signedIn) {
       const res = await this.#codexQuotaReader(profile, { refresh: true }).catch(() => null);
       if (res) {
         rawData = (res.rateLimits || res.rateLimitsByLimitId || res.ordinaryUsageAllowed === false)

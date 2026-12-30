@@ -1,7 +1,9 @@
-// A legacy upload stays under the smallest body limit. Larger batches are
-// assembled by the PC and become visible together only after commit.
+// Small image-only openings travel with the command. Files and large
+// batches retain the host's validated upload and chunked-commit protocol.
 const route = "/api/thread/upload";
 const MiB = 1024 * 1024;
+// Bound the inline command well below both the host and relay body limits.
+const firstTurnImageLimit = 2 * MiB;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function base64(url) {
@@ -33,6 +35,7 @@ function complete(reply, expectedSizes) {
 
 async function chunked(threadId, preparedItems, { post, read, progress, wait = sleep, signal }) {
   const files = preparedItems.map(({ name, type, uploadBlob }) => ({ name, type, size: uploadBlob.size }));
+  const uploadBytes = files.reduce((sum, file) => sum + file.size, 0);
   const { uploadId, chunkSize } = await post(route, { threadId, operation: "begin", files });
   if (!uploadId || !Number.isSafeInteger(chunkSize) || chunkSize < 64 * 1024 || chunkSize > 4 * MiB) {
     throw new Error("电脑端不支持分块上传，请刷新后重试");
@@ -71,7 +74,7 @@ async function chunked(threadId, preparedItems, { post, read, progress, wait = s
         const reply = await send({ operation: "part", index, offset, dataBase64 });
         if (reply.index !== index || reply.offset !== offset) throw new Error("附件回执与分块不一致");
         sent += block.size;
-        progress?.(sent);
+        progress?.(sent, uploadBytes);
       } catch (err) {
         failed ||= err;
       }
@@ -132,7 +135,7 @@ export async function uploadAttachments(threadId, items, options) {
       let dataUrl = p.compressedDataUrl;
       if (!dataUrl) {
         const raw = await read(p.uploadBlob);
-        dataUrl = typeof compress === "function" ? await compress(p.uploadBlob, raw) : raw;
+        dataUrl = p.uploadBlob === p.item.file && typeof compress === "function" ? await compress(p.uploadBlob, raw) : raw;
       }
       if (ref) {
         // mobile-transport strips dataUrl over the wire and sends only the tiny uploadRef,
@@ -147,13 +150,13 @@ export async function uploadAttachments(threadId, items, options) {
     return { images, savedFiles: saved };
   }
 
-  // Under 4 MiB: read & compress all items in parallel, upload once with keepRefs=true
-  // so images get an uploadRef and never travel a second time inside /api/turn.
+  // A blob already compressed by the photo picker must not get encoded
+  // again. Keep the FileReader fallback for engines without canvas.toBlob.
   const entries = await Promise.all(prepared.map(async (p) => {
     let dataUrl = p.compressedDataUrl;
     if (!dataUrl) {
       const raw = await read(p.uploadBlob);
-      dataUrl = (p.isImage && p.uploadBlob.size && typeof compress === "function")
+      dataUrl = (p.isImage && p.uploadBlob.size && p.uploadBlob === p.item.file && typeof compress === "function")
         ? await compress(p.uploadBlob, raw)
         : raw;
     }
@@ -163,12 +166,25 @@ export async function uploadAttachments(threadId, items, options) {
     return { p, dataUrl, b64, uploadType, expectedSize };
   }));
 
+  // /thread/new accepts the same inline image structure as a regular turn.
+  // No command or upload is issued until the sender rechecks the draft.
+  if (!threadId && options.firstTurn && entries.length && entries.length <= 10 &&
+      entries.every(({ p, dataUrl, expectedSize }) => p.isImage && expectedSize > 0 &&
+        /^data:image\/(?:png|jpe?g|gif|webp|heic|heif|bmp);base64,/i.test(dataUrl)) &&
+      entries.reduce((sum, entry) => sum + entry.expectedSize, 0) <= firstTurnImageLimit) {
+    return {
+      images: entries.map(({ p, dataUrl }) => ({ name: p.name, dataUrl })),
+      savedFiles: [],
+    };
+  }
+
   const payload = entries.map(({ p, b64, uploadType }) => ({
     name: p.name,
     type: uploadType,
     dataBase64: b64,
   }));
-  const reply = await post(route, { threadId, files: payload, keepRefs: Boolean(threadId) });
+  const keepRefs = Boolean(threadId) || entries.some(({ p }) => p.isImage);
+  const reply = await post(route, { threadId, files: payload, keepRefs });
   saved.push(...complete(reply, entries.map(e => e.expectedSize)));
 
   for (const [index, { p, dataUrl }] of entries.entries()) {

@@ -307,6 +307,9 @@ async function runTurnBehavior(thread, turn, text) {
   } else if (isGoalContinuation || text.includes("[COMPLETE_NOW]")) {
     reply = "所有目标均已完成并验证。\n<!-- GOAL_COMPLETE -->";
   }
+  const role = /^【Cantor 团队 · ([^】]+)】/.exec(text)?.[1];
+  const roleFile = resolve(process.env.CODEX_HOME || "", ".mock-team-replies");
+  if (role && existsSync(roleFile)) reply = JSON.parse(readFileSync(roleFile,"utf8"))[role] || reply;
   send({ method: "item/agentMessage/delta", params: { threadId: thread.id, turnId: turn.id, delta: reply } });
   const msgItem = { type: "agentMessage", id: `a-${turn.id}`, text: reply, phase: "final_answer" };
   turn.items.push(msgItem);

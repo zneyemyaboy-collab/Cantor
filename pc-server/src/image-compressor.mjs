@@ -134,6 +134,7 @@ class PersistentLineWorker {
     this.#proc = proc;
     proc.unref?.();
     proc.stdout?.on("data", (chunk) => {
+      if (this.#proc !== proc) return;
       this.#stdoutBuf += chunk.toString("utf8");
       let nl;
       while ((nl = this.#stdoutBuf.indexOf("\n")) >= 0) {
@@ -155,7 +156,9 @@ class PersistentLineWorker {
     });
     proc.stderr?.on("data", () => {});
     const onDown = () => {
-      if (this.#proc === proc) this.#proc = null;
+      // A timed-out worker can exit after its replacement has accepted a job.
+      if (this.#proc !== proc) return;
+      this.#proc = null;
       this.#clearIdle();
       const active = this.#pending;
       this.#pending = null;
@@ -167,6 +170,9 @@ class PersistentLineWorker {
     };
     proc.once("exit", onDown);
     proc.once("error", onDown);
+    proc.stdin?.once("error", () => {
+      if (this.#proc === proc) this.kill();
+    });
   }
 
   run(payload, timeoutMs = JOB_TIMEOUT_MS) {
@@ -196,7 +202,11 @@ class PersistentLineWorker {
       timer.unref?.();
       this.#pending = { resolve: resolveJob, timer };
       try {
-        proc.stdin.write(`${JSON.stringify(payload)}\n`, "utf8");
+        // The worker's stdin can use a Windows code page. JSON Unicode escapes
+        // preserve every UTF-16 code unit in Python and Windows PowerShell.
+        const line = JSON.stringify(payload).replace(/[^\x00-\x7f]/g,
+          ch => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"));
+        proc.stdin.write(line + "\n", "ascii");
       } catch {
         clearTimeout(timer);
         this.#pending = null;

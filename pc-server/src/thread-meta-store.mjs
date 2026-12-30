@@ -293,6 +293,7 @@ export function createThreadMetaStore({
         ...prev,
         customName: decision.nextCustomName,
         titleMeta: decision.nextTitleMeta,
+        awaitingTitle: undefined,
         updatedAt: nowSec,
       };
       await persist();
@@ -417,7 +418,8 @@ export function createThreadMetaStore({
     async setFollowUp(compositeId, { followUp = true, note, preserveUpdatedAt = false } = {}) {
       await ensureLoaded();
       const prev = state.threads[compositeId] || {};
-      const nowSec = Math.floor(Date.now() / 1000);
+      const markedAt = Date.now() / 1000;
+      const nowSec = Math.floor(markedAt);
       const nextFollowUp = Boolean(followUp);
       const next = {
         ...prev,
@@ -428,9 +430,9 @@ export function createThreadMetaStore({
         next.followUpNote = note !== undefined
           ? cleanFollowUpNote(note)
           : cleanFollowUpNote(prev.followUpNote);
-        next.followUpUpdatedAt = (preserveUpdatedAt && Number(prev.followUpUpdatedAt) > 0)
+        next.followUpUpdatedAt = ((prev.followUp || preserveUpdatedAt) && Number(prev.followUpUpdatedAt) > 0)
           ? Number(prev.followUpUpdatedAt)
-          : nowSec;
+          : markedAt;
       } else {
         delete next.followUpNote;
         delete next.followUpUpdatedAt;
@@ -521,7 +523,7 @@ export function createThreadMetaStore({
       await persist();
       return { ...next };
     },
-    async setThreadPrefs(compositeId, patch = {}) {
+    async setThreadPrefs(compositeId, patch = {}, opening = null) {
       await ensureLoaded();
       if (!compositeId) return null;
       const prev = state.threads[compositeId] || {};
@@ -546,6 +548,21 @@ export function createThreadMetaStore({
       if (typeof patch.cwd === "string" && patch.cwd.trim()) {
         const normCwd = normalizeProjectCwd(patch.cwd);
         if (normCwd) next.cwd = normCwd;
+      }
+      // Only a Cantor-created draft can opt in to its first accepted turn.
+      // Commit the title and preferences atomically. Do not touch imported history.
+      if (opening && !next.internal && !next.customName && !next.titleMeta
+        && (opening.created || prev.awaitingTitle === true)) {
+        if (state.settings.agentAutoTitle === false) {
+          delete next.awaitingTitle;
+        } else if (opening.title) {
+          const decision = evaluateTitleMutation(next, { source: "agent", name: opening.title });
+          if (decision.ok && !decision.skipped) {
+            next.customName = decision.nextCustomName;
+            next.titleMeta = { ...decision.nextTitleMeta, source: "opening" };
+            delete next.awaitingTitle;
+          } else next.awaitingTitle = true;
+        } else next.awaitingTitle = true;
       }
       state.threads[compositeId] = next;
       await persist();

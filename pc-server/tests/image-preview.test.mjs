@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, stat, truncate, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -377,4 +377,56 @@ test("主目录工作区会话翻看历史分页与冷启动直查旧图均放�
   const coldUnref2 = await fetch(`${srvB.url}/api/thread/image?threadId=${encodeURIComponent(tidB)}&path=${encodeURIComponent(unreferencedImg)}`);
   assert.equal(coldUnref2.status, 403);
   assert.equal(readCalls.length, callsBeforeUnref, "历史页已回溯耗尽且最新页仍在短冷却内时不应重复扫盘");
+});
+
+test("encoded Markdown attachments are resolved once and large scoped videos support ranges", async t => {
+  const dir = await mkdtemp(resolve(os.tmpdir(), "cantor-video-links-"));
+  const cwd = resolve(dir, "workspace");
+  const clip = resolve(dir, "示例 · 4K 版本.mp4");
+  const poster = resolve(dir, "01 预览.png");
+  const asset = resolve(dir, "源文件 100%.zip");
+  const other = resolve(dir, "未引用.mp4");
+  const literal = clip.replaceAll(" ", "%20");
+  const size = 251 * 1024 * 1024;
+  await mkdir(cwd);
+  await writeFile(clip, "video-sample");
+  await truncate(clip, size);
+  await writeFile(poster, png);
+  await writeFile(asset, "example");
+  await writeFile(other, "private");
+  await writeFile(literal, "another file");
+  const text = [clip, poster, asset].map((file, index) =>
+    "[" + index + "](" + file.replaceAll("\\", "/").replaceAll("%", "%25").replaceAll(" ", "%20") + ")"
+  ).join("\n");
+  const provider = {
+    id: "codex", label: "Codex",
+    async listProfiles() { return [{id:"default",provider:"codex",installed:true,online:true,home:dir}]; },
+    async listThreads() { return []; },
+    async resolveThreadContext() { return {cwd}; },
+    async readThread() {
+      return {thread: {id: "export", cwd, turns: [{id:"a",status:"completed",items:[{id:"out",type:"agentMessage",text}]}]}};
+    },
+  };
+  const server = await createAgentControlServer({
+    port: 0, dataDir: resolve(dir, "data"), providers: [provider],
+    disableRelay:true, disableTunnel:true, disableUpdateCheck:true,
+    env:{...process.env,HOME:dir,USERPROFILE:dir,AGENT_CONTROL_DISABLE_AUTOMATIONS:"1"},
+  });
+  t.after(async () => { await server.close(); await rm(dir,{recursive:true,force:true}); });
+  await server.start();
+  const threadId = "codex:default:export";
+  const url = (path, route = "file") => server.url + "/api/thread/" + route + "?" +
+    new URLSearchParams({threadId,path,mode:"raw"});
+  const first = await fetch(url(clip), {headers:{Range:"bytes=0-4"}});
+  assert.equal(first.status,206);
+  assert.equal(first.headers.get("content-range"),"bytes 0-4/" + size);
+  assert.equal(first.headers.get("content-type"),"video/mp4");
+  assert.equal(await first.text(),"video");
+  const last = await fetch(url(clip)+"&download=1",{headers:{Range:"bytes=-4"}});
+  assert.equal(last.status,206);
+  assert.equal((await last.arrayBuffer()).byteLength,4);
+  assert.equal((await fetch(url(poster,"image"))).status,200);
+  assert.equal(await (await fetch(url(asset))).text(),"example");
+  assert.equal((await fetch(url(other))).status,403);
+  assert.equal((await fetch(url(literal))).status,403);
 });

@@ -18,9 +18,19 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--screens", type=Path)
 parser.add_argument("--gallery-only", action="store_true")
 parser.add_argument("--queue-only", action="store_true", help="Run only the touch queue regression on direct and relay paths")
+parser.add_argument("--motion", action="store_true", help="Run navigation, gestures and reduced-motion checks")
 parser.add_argument("--dusk", action="store_true", help="Run the mobile controls and review flow suite")
+parser.add_argument("--focus", action="store_true", help="Run opt-in focus mode and classic round-trip checks")
 parser.add_argument("--weak-network", action="store_true", help="Run interrupted transfer and model selection checks")
+parser.add_argument("--camera", action="store_true", help="Check mobile camera selection and pending new conversations")
+parser.add_argument("--launch", action="store_true", help="Check slow and lost new conversation responses")
+parser.add_argument("--graphite", action="store_true", help="Check the shared palette, gestures, previews and motion pool")
+parser.add_argument("--team", action="store_true", help="Verify that the single-user workbench does not load the retired team UI")
 args = parser.parse_args()
+if args.motion or args.graphite or args.camera or args.launch:
+    args.dusk = True
+if args.team:
+    args.focus = True
 if args.screens:
     args.screens.mkdir(parents=True, exist_ok=True)
 
@@ -192,7 +202,19 @@ window.fetch=async (path, opt={})=>{
   if(route==="/api/wechat/capture"){
     const item={id:"wx-"+f.requests.length, ok:true, selection:b.selection, isMergedRecord:true,
       text:"合成记录", captureRequestId:b.captureRequestId, recordTitle:"项目组的聊天记录"};
-    if(f.wxFailure)return ok({...item,...f.wxFailure});
+    if(f.wxFailure){
+      // Older hosts unconditionally published 96%, even for a rejected worker.
+      for(const [pct,label] of [[52,"读取记录"],[96,"正在整理聊天文本与附件…"]]){
+        f.source.fire("wechat_capture_progress",{active:true,pct,label,captureRequestId:b.captureRequestId});
+      }
+      f.wxBeforeFailure=document.querySelector("#wxProgressPct").textContent;
+      return ok({...item,...f.wxFailure});
+    }
+    if(f.wxSampleFiles){
+      item.files=f.wxSampleFiles;
+      f.wxItems=[item,{id:"old",text:"上次抓取"}];
+      return ok({...item,items:f.wxItems});
+    }
     f.wxItems=[{id:"unrelated",text:"另一台设备"}];
     f.receipt=item;
     throw new TypeError("Failed to fetch");
@@ -891,9 +913,9 @@ def check_queue_touch(page, errors, width, prefix):
 
 
 def check(browser, prefix, width, dark, provider=None, queue=False):
-    height = {320:640, 430:932}.get(width, 855) if args.dusk else 855
+    height = {320:640, 371:768, 430:932}.get(width, 855) if args.dusk or args.focus else 855
     ctx = browser.new_context(viewport={"width":width,"height":height}, is_mobile=True, has_touch=True,
-                              device_scale_factor=2 if (provider or args.dusk) and args.screens else 1,
+                              device_scale_factor=2 if (provider or args.dusk or args.focus) and args.screens else 1,
                               color_scheme="dark" if dark else "light", service_workers="block")
     page = ctx.new_page()
     page.set_default_timeout(5500)
@@ -907,7 +929,14 @@ def check(browser, prefix, width, dark, provider=None, queue=False):
         name = unquote(url.path[len(prefix)+1:])
         if provider and name=="api/thread/file":
             return route.fulfill(status=200,body=b"",content_type="video/mp4")
-        if (provider or args.dusk) and name=="api/thread/image":
+        if (provider or args.dusk or args.focus) and name=="api/thread/image":
+            if "recover-" in url.query:
+                if "retry=" not in url.query:
+                    return route.fulfill(status=502, body="temporary")
+                if "retry=1" in url.query:
+                    return route.fulfill(status=200, body=b"truncated", content_type="image/jpeg")
+                assert "retry=2" in url.query and "w=360" in url.query
+                return route.fulfill(status=200,body=gallery_sample(True),content_type="image/svg+xml")
             sizes={"wide":(640,360),"desktop":(640,400),"tall":(210,555),"portrait":(360,500),"a4":(600,848),"phone":(390,855)}
             size=next((dims for k,dims in sizes.items() if f"-{k}.png" in url.query),None)
             if size:
@@ -954,6 +983,11 @@ def check(browser, prefix, width, dark, provider=None, queue=False):
               for(const el of document.querySelectorAll(".composer-input")) el.style.fieldSizing="fixed";
             });
             """
+    if args.focus:
+        from mobile_focus_checks import focus_fixture, check_focus
+        start += focus_fixture
+        if args.team:
+            from mobile_graphite_checks import check_solo_workbench as check_team
     page.add_init_script(start)
     ev = page.evaluate
     wait = page.wait_for_function
@@ -976,8 +1010,30 @@ def check(browser, prefix, width, dark, provider=None, queue=False):
         return ev('p => fixture.requests.filter(x=>x.route===p).length',path)
     try:
         page.goto("https://cantor.invalid"+prefix+"/m")
+        if args.team:
+            check_team(page, width, dark, prefix, errors, args.screens)
+            return
+        if args.focus:
+            check_focus(page, width, dark, prefix, errors, args.screens)
+            return
         if args.weak_network:
             check_weak(page, prefix, errors, args.screens)
+            return
+        if args.motion:
+            from mobile_motion_checks import check_motion
+            check_motion(page, width, prefix, errors)
+            return
+        if args.camera:
+            from mobile_camera_checks import check_camera
+            check_camera(page, width, prefix, errors, args.screens)
+            return
+        if args.launch:
+            from mobile_launch_checks import check_launch
+            check_launch(page, width, prefix, errors, args.screens)
+            return
+        if args.graphite:
+            from mobile_graphite_checks import check_graphite
+            check_graphite(page,width,dark,prefix,errors,args.screens)
             return
         if args.dusk:
             check_dusk(page, width, dark, prefix, errors, args.screens if width in (390,360) else None)
@@ -1139,6 +1195,7 @@ def check(browser, prefix, width, dark, provider=None, queue=False):
         assert count("/api/turn")==before_upload+1
         back()
         click("#wechatImportBtn")
+        click("#wxOptions summary")
         click('[data-wx-selection="record"]')
         click("#wxCaptureTransferBtn")
         wait("document.querySelector('#wxRawTextInput').value==='合成记录'")
@@ -1152,11 +1209,15 @@ def check(browser, prefix, width, dark, provider=None, queue=False):
                        {"text":"截断的记录","incomplete":True},
                        {"text":"另一台设备","captureRequestId":"mismatch"}):
             ev("x=>fixture.wxFailure=x",result)
+            if not ev("document.querySelector('#wxOptions').open"):
+                click("#wxOptions summary")
             page.fill("#wxTargetKeyword", "项目组")
             click("#wxCaptureTransferBtn")
             wait("document.querySelector('#wxCaptureTransferBtn').disabled===false")
             assert page.input_value("#wxRawTextInput")=="合成记录"
             assert "失败" in page.inner_text("#wxCaptureStatus")
+            assert ev("fixture.wxBeforeFailure")== "52%"
+            assert page.locator("#wxProgressWrap").is_hidden()
         assert ev("fixture.requests.filter(r=>r.route==='/api/wechat/capture').at(-1).targetKeyword==='项目组'")
         ev("fixture.wxFailure=null")
         page.fill("#wxTargetKeyword", "")
@@ -1186,9 +1247,17 @@ def check(browser, prefix, width, dark, provider=None, queue=False):
         ev("""fixture.history=true; fixture.running=false;fixture.threads[1].turns=Array.from({length:18},(_,i)=>({
           id:"late-"+i,status:"completed",items:[{type:"agentMessage",phase:"final_answer",id:"msg-"+i,text:"本页消息 "+i+" 保持阅读位置。"}]}));""")
         open_chat("b")
-        page.locator("#earlierMessages").wait_for(state="visible")
-        click("#earlierMessages")
+        history = page.get_by_role("button", name="查看更早消息", exact=True)
+        history.wait_for(state="visible")
+        assert history.evaluate("""el => {
+            const left = getComputedStyle(el, '::before'), right = getComputedStyle(el, '::after');
+            return el.clientHeight >= 44 && el.scrollWidth <= el.clientWidth
+                && left.maskImage !== 'none' && left.maskImage === right.maskImage
+                && parseFloat(left.width) >= 32 && Math.abs(parseFloat(left.width) - parseFloat(right.width)) < 1;
+        }""")
+        history.tap(position={"x":12, "y":22})
         wait("fixture.historyRequests===1")
+        assert page.get_by_role("button", name="正在加载…", exact=True).is_disabled()
         back()
         open_chat()
         back()
@@ -1220,10 +1289,12 @@ with sync_playwright() as tool:
     except Exception: browser=tool.chromium.launch(headless=True)
     try:
         screensizes = [("",390,True),("/i/line-02",360,False)]
-        if args.dusk:
+        if args.dusk or args.focus:
             screensizes.extend([("",320,False),("/i/line-02",430,True)])
+        if args.focus:
+            screensizes.append(("/i/phone",371,True))
         for settings in screensizes:
-            if args.dusk or args.weak_network:
+            if args.dusk or args.weak_network or args.focus:
                 check(browser,*settings)
                 continue
             if not args.gallery_only:

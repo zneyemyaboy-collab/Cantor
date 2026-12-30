@@ -27,6 +27,9 @@ f.threads.push(sample("deepseek","整理访谈中的修改意见","城市漫游"
   sample("deepseek","汇总校对清单","城市漫游",2400),
   sample("antigravity","换一组暖色封面","印刷样稿",4400));
 f.wxItems=[];
+f.threads.push(sample("codex","闲置讲稿",first.cwd,72*3600+60));
+Object.assign(f.threads[3], {followUp:true, preview:"这段长消息不应撑开首页"});
+Object.assign(f.threads[4], {followUp:true, followUpNote:"核对封面的色彩和字号"});
 second.pinned=true;
 second.preview="正在检查第 16 页的图文间距";
 f.threads[2].desktopLive=true;
@@ -80,7 +83,10 @@ window.fetch=async (path,opt={})=>{
     return new Response(null,{headers:{"content-length":"5260"}});
   if(api==="/api/thread/activity" && url.searchParams.get("id")===second.id)
     return ok({live:true,changed:false,queuedTurns:[]});
-  if(api==="/api/threads" && url.searchParams.get("archived")==="1")return ok({threads:[{...arch,archived:true}]});
+  if(api==="/api/threads" && url.searchParams.get("archived")==="all")return ok({threads:[
+    ...f.threads,{...arch,archived:true},{...sample("antigravity","跨工作区旧记录","资料库",302401),pinned:true},
+    {...sample("deepseek","其他目录旧稿","其他目录",302402),followUp:true}
+  ]});
   if(api==="/api/notifications/config")return ok({config:{enabled:true,...body},recentNotices:inbox});
   if(api==="/api/thread/prefs"){
     f.prefWrites.push(body);
@@ -170,10 +176,61 @@ def check_dusk(page, width, dark, prefix, errors, screens):
         assert field.bounding_box()["height"] <= small+1
     loc(".thread-row").first.wait_for()
     assert loc(".model-speed, #chatSpeedChip, #newSpeedChip, [data-pick-mode$='-speed']").count() == 0
-    assert not loc("#connectBtn").inner_text().strip() and loc("#connectBtn svg").count()==1
+    assert loc("#connectBtn #connDot.is-online").count()==1
+    assert not loc("#activeCount,#pendingCount,.cc-summary").count()
     assert "工作电脑" in loc("#connectBtn").get_attribute("aria-label")
     assert ev("parseFloat(getComputedStyle(document.querySelector('#conversationHeading')).fontSize)<=25")
-    assert ev("getComputedStyle(document.querySelector('.cantor-mark')).filter!=='none'")
+    assert loc("#connectBtn img#ccMark").is_visible()
+    assert not loc("#homeView footer,#focusNav,#homeFocus,#homeResults,#homeMore,#homeTop").count()
+    assert loc("#homeBar #newTaskFab").is_visible()
+    assert loc("#homeBar button").count()==3
+    assert loc("#listStart").is_visible()
+    # The initial view groups different agents by working directory.
+    ws = loc('.workspace-group').filter(has_text="山野画册")
+    assert ws.count()==1
+    assert not loc('[data-open-thread="codex:259260"]').count()
+    assert ws.locator('[data-open-thread="codex:a:sample"]').count()==1
+    assert ws.locator('[data-open-thread="antigravity:900"]').count()==1
+    assert not ws.locator('.folder-count').count()
+    assert ws.locator('.folder-state.is-running .cc-spin').count()==1
+    ws.locator('[data-workspace]').click()
+    assert not ws.locator(".thread-row").count()
+    assert ws.locator('.folder-count.running .cc-spin').is_visible()
+    assert ws.locator('.folder-count.running').inner_text().strip()=="1"
+    click("#searchBtn")
+    page.fill("#threadQuery", "山野 晨雾")
+    assert loc(".thread-row").count()==1
+    click("#cancelSearch")
+    assert not ws.locator(".thread-row").count()
+    ws.locator('[data-workspace]').click()
+    click("#homeMenuBtn")
+    click('[data-group-mode="status"]')
+    follow = loc('[data-thread-group="follow"]')
+    # One pin glyph, no separate pin action. Removing an existing note
+    # still asks for confirmation and cancel preserves the note.
+    assert not loc('#toggleThreadPin, #pinLabel').count()
+    assert loc("#toggleThreadFollow [data-icon=pin] svg").count() == 1
+    assert loc('[data-open-thread="antigravity:900"] .thread-pin').count()==1
+    click('[data-thread-menu="deepseek:2400"]')
+    assert "取消待跟进" in loc("#followLabel").inner_text()
+    click("#toggleThreadFollow")
+    assert "跟进备注" in loc("#confirmThreadText").inner_text()
+    click("#closeThreadMenu")
+    loc("#threadDialog").wait_for(state="hidden")
+    assert follow.locator(".thread-entry").count() == 2
+    assert loc('[data-collapse="waiting"]').get_attribute("aria-label")=="待处理 1"
+    assert follow.locator("[data-collapse]").get_attribute("aria-label")=="待跟进 2"
+    assert follow.locator("[data-collapse]").inner_text().strip()=="2"
+    assert follow.locator("[data-collapse] > svg:first-child path").count()>0
+    assert "这段长消息" not in follow.inner_text()
+    assert follow.locator(".thread-snippet").count() == 1
+    assert follow.locator(".thread-snippet").inner_text() == "核对封面的色彩和字号"
+    compact = follow.locator('[data-open-thread="antigravity:900"]')
+    assert 44 <= compact.bounding_box()["height"] <= 54
+    click('[data-collapse="follow"]')
+    assert compact.is_hidden()
+    click('[data-collapse="follow"]')
+    assert compact.is_visible()
     snap("01_会话")
     click("#searchBtn")
     page.fill("#threadQuery", "山野 晨雾")
@@ -223,9 +280,20 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     click("#archiveViewBtn")
     loc("#archiveBack").wait_for()
     page.get_by_text("整理往期封面", exact=True).first.wait_for()
+    assert loc('[data-open-thread="antigravity:302401"]').count()==0
+    assert loc('[data-open-thread="deepseek:302402"]').count()==0
     snap("05_归档")
-    click("#archiveBack")
+    idle = loc('[data-open-thread="codex:259260"]')
+    idle.wait_for()
+    click('[data-thread-menu="codex:259260"]')
+    assert "恢复" in loc("#archiveLabel").inner_text()
+    click("#toggleThreadArchive")
+    idle.wait_for(state="detached")
+    assert ev("!fixture.requests.some(r=>r.route==='/api/thread/unarchive')")
+    click("#homeSessions")
+    loc("#archiveBack").wait_for(state="hidden")
     loc("#newTaskFab").wait_for()
+    idle.wait_for()
     click("#notifyBtn")
     loc(".notice-entry").first.wait_for()
     snap("06_通知中心")
@@ -312,6 +380,32 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     page.go_back()
     loc("#newSheetBackdrop").wait_for(state="hidden")
     assert ev("!fixture.prefWrites.length")
+    # The document must work without a CDN, on both direct and /i/<line>/ pages.
+    assert not ev("performance.getEntriesByType('resource').some(r=>/katex|mermaid/.test(r.name))")
+    ev(r"""fixture.threads[4].turns=[{id:"note",status:"completed",items:[
+      {type:"userMessage",id:"upload",content:[{type:"localImage",path:"C:/example/recover-input.png"}]},
+      {type:"agentMessage",id:"pictures",phase:"commentary",text:"![A](./recover-a.png) ![B](./recover-b.png)"},
+      {type:"agentMessage",id:"motion",phase:"final_answer",text:
+       "### 位移\n\\[\ns(t)=s_0+v_0t+\\frac{1}{2}at^2\n\\]\n\n速度 \\(v_0\\)\n\n~~~mermaid\nflowchart TD\n A[观测] --> B[预测]\n~~~"}
+    ]}]""")
+    click('[data-open-thread="deepseek:2400"]')
+    loc("#chatStream .katex-display .mfrac").first.wait_for(timeout=15000)
+    loc("#chatStream .md-math-inline .katex").first.wait_for()
+    diagram = loc("#chatStream [data-mermaid-block]")
+    diagram.locator("[data-mermaid-stage] svg").wait_for(timeout=15000)
+    assert not diagram.locator("pre").is_visible()
+    diagram.locator("[data-mermaid-toggle]").click()
+    assert "flowchart TD" in diagram.locator("pre").inner_text()
+    diagram.locator("[data-mermaid-toggle]").click()
+    assert not diagram.locator("pre").is_visible()
+    loc("#chatStream .user-media-thumb").first.scroll_into_view_if_needed()
+    wait("""() => {
+      const imgs = document.querySelectorAll('#chatStream .user-media-thumb, #chatStream .gallery .media-img');
+      return imgs.length === 3 && [...imgs].every(i => i.naturalWidth > 0 && i.src.includes("retry=2"));
+    }""", timeout=12000)
+    assert not loc("#chatStream [data-image-status]").count()
+    assert ev("document.body.scrollWidth<=innerWidth+1")
+    click("#backBtn")
     click('[data-open-thread="antigravity:900"]')
     loc(".file-card-main").first.wait_for()
     assert loc(".file-card-main").count() == 1
@@ -338,7 +432,13 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     cube = loc("#liveTurnBox .agent-cube-canvas")
     cube.wait_for()
     assert cube.count()==1 and not loc(".activity-wave").count()
-    assert cube.bounding_box()["width"]==20
+    # The whole chat may still be entering on the first visible frame.
+    # Check the layout box first and also verify the settled rendered size.
+    assert cube.evaluate("el=>el.offsetWidth===20 && el.offsetHeight===20")
+    page.wait_for_function("""() => {
+      const b = document.querySelector('#liveTurnBox .agent-cube-canvas')?.getBoundingClientRect();
+      return b && Math.abs(b.width - 20) < 0.01 && Math.abs(b.height - 20) < 0.01;
+    }""", timeout=1300)
     assert cube.evaluate("""async el => {
       const first=el.toDataURL();
       await new Promise(done=>setTimeout(done,180));
@@ -355,7 +455,8 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     both = ev("""() => {
       const rect=id=>document.getElementById(id).getBoundingClientRect();
       return rect("promptInput").bottom <= rect("chatModelChip").top &&
-        rect("chatModelChip").right <= rect("chatMicBtn").left + 1 &&
+        rect("chatModelChip").right <= rect("chatPermissionBtn").left + 1 &&
+        rect("chatPermissionBtn").right <= rect("stopBtn").left + 1 &&
         rect("stopBtn").right <= rect("sendBtn").left && rect("sendBtn").right<=innerWidth;
     }""")
     assert both
@@ -363,6 +464,58 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     page.fill("#promptInput","")
     click("#backBtn")
     click("#wechatImportBtn")
+    assert not ev("document.querySelector('#wxOptions').open")
+    assert not loc("#wxSubmitRow").is_visible()
+    ev("""fixture.wxSampleFiles=['配图.png','教学说明.docx','课件.pptx','记录截图.png'].map((name,i)=>({
+        name,path:'C:/sample/'+name,size:[1200,8000,38556058,1000][i],kind:i===3?'screenshot':'file',
+        isImage:i===0||i===3,previewUrl:i===1||i===2?'/api/wechat/file?name=doc':''
+    }))""")
+    click("#wxCaptureTransferBtn")
+    wait("document.querySelectorAll('.wx-captured-item').length===4")
+    assert ev("fixture.requests.filter(x=>x.route==='/api/wechat/capture').at(-1).selection==='latest'")
+    assert not ev("document.querySelector('#wxInboxSection').open")
+    assert "3 个原件、1 张截屏" in loc("#wxMediaSummary").inner_text()
+    assert ev("""[...document.querySelectorAll('.wx-captured-item')].every(e=>{
+        const rect=e.getBoundingClientRect();
+        return rect.height>0 && rect.top>=0 && rect.bottom<=innerHeight;
+    })""")
+    click("#wxReviewBtn")
+    assert loc("#wxReviewContent .wx-review-item").count() == 4
+    assert not loc("#wxReviewContent img").count()
+    click("#wxReviewConfirm")
+    refs = loc("#newAttachStrip [data-wx-ref]")
+    assert refs.count() == 4
+    refs.nth(1).click()
+    assert refs.count() == 3
+    draft = loc("#newPromptInput").input_value()
+    assert "教学说明.docx" not in draft and "课件.pptx" in draft
+    page.fill("#newPromptInput", "")
+    assert not refs.count()
+    click("#closeNewSheetBtn")
+    ev("fixture.wxSampleFiles=null;fixture.wxItems=[]")
+    # Loading a large archive from history should use a reference, without a
+    # second desktop capture or a phone-side re-upload of the original.
+    requests_before=ev("fixture.requests.filter(x=>x.route==='/api/wechat/capture').length")
+    ev("""() => {
+      fixture.wxItems.unshift({id:"large-archive",ok:true,recordTitle:"示例聊天记录",
+        text:"请检查附件",imported:true,files:[{name:"U4-B Talk 讲稿.zip",kind:"file",
+        isImage:false,size:114166649,path:"C:/sample/U4-B Talk 讲稿.zip"}]});
+    }""")
+    click("#wechatImportBtn")
+    click("#wxInboxSection > summary")
+    click('[data-load-wx-inbox="large-archive"]')
+    assert "U4-B Talk 讲稿.zip" in loc("#wxCapturedFilesList").inner_text()
+    click("#wxReviewBtn")
+    assert loc("#wxReviewContent .wx-review-item").count()==1
+    click("#wxReviewConfirm")
+    assert loc("#newAttachStrip [data-wx-ref]").count()==1
+    assert "U4-B Talk 讲稿.zip" in loc("#newPromptInput").input_value()
+    assert requests_before==ev("fixture.requests.filter(x=>x.route==='/api/wechat/capture').length")
+    page.fill("#newPromptInput","")
+    click("#closeNewSheetBtn")
+    ev("fixture.wxItems.shift()")
+    click("#wechatImportBtn")
+    click("#wxOptions summary")
     click('[data-wx-selection="record"]')
     snap("16_微信导入")
     page.fill("#wxRawTextInput", "小林：\n画册选清晨那版。\n小禾：\n标题往左挪一点，保留湖面的倒影。\n小林：\n最后加一页制作说明。")
@@ -411,14 +564,29 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     assert loc("#promptInput").input_value()=="保留这段草稿"
     page.fill("#promptInput","保留草稿第一行\n第二行\n第三行")
     click("#backBtn")
-    loc(".home-preview img").first.wait_for()
-    snap("27_选图预览")
+    loc('[data-open-thread="codex:a:sample"]').first.wait_for()
+    assert not loc("#threadListRoot .home-preview, #threadListRoot .with-preview, #threadListRoot img[data-thumb]").count()
+    assert loc('[data-open-thread="codex:a:sample"]').first.bounding_box()["height"] < 86
+    snap("27_紧凑会话")
     click('[data-open-thread="codex:a:sample"]')
     loc("#promptInput").wait_for()
     assert loc("#promptInput").input_value()=="保留草稿第一行\n第二行\n第三行"
     assert loc("#promptInput").evaluate("el=>el.clientHeight>=80 && el.scrollHeight<=el.clientHeight+1")
     page.fill("#promptInput","")
     wait("document.querySelector('#chatEffortLabel').textContent==='高'")
+    # A notice for another chat goes to the system and inbox exactly once.
+    assert ev("""() => {
+      const sent = [];
+      window.HarmonyBridge = {showNotification: raw => sent.push(JSON.parse(raw)), getNotificationPermission: () => "granted"};
+      const notice = {id:"chat-alert", kind:"task_completed", dedupeKey:"completed:chat-alert",
+        title:"校对完成", body:"请查看校对清单。", threadId:fixture.threads[1].id};
+      fixture.source.fire("mobile_notice", {notice});
+      fixture.source.fire("mobile_notice", {notice});
+      delete window.HarmonyBridge;
+      return sent.length === 1 && sent[0].threadId === notice.threadId && sent[0].body === notice.body;
+    }""")
+    assert loc("#noticeBanner, .notice-banner").count() == 0
+    assert loc("#chatNotifyBadgeDot").is_visible()
     click("#chatMore")
     snap("21_会话操作")
     click('[data-thread-action="notifications"]')
@@ -427,6 +595,7 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     assert "跟随" in loc('[data-thread-action="notifications"]').inner_text()
     click('[data-thread-action="notices"]')
     loc("#notifySheetBackdrop").wait_for()
+    assert loc('[data-notice-key="completed:chat-alert"] [aria-label="未读"]').count() == 1
     click("#closeNotifySheetBtn")
     assert not loc(".perm-chip, .picker-links, #pickerLinks").count()
     assert loc("#chatControlsRow button").count() == 1
@@ -436,7 +605,10 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     snap("22_模型")
     click("#closePickerSheetBtn")
     click("#chatAttachBtn")
-    click("#choosePermission")
+    assert not loc('#attachmentActions [data-pick-mode$="-perm"],#choosePermission').count()
+    click("#closeAction")
+    click("#chatPermissionBtn")
+    assert loc("#chatPermissionBtn").get_attribute("aria-expanded") == "true"
     loc('[data-pick-val="turbo"]').wait_for()
     snap("23_权限")
     click('[data-pick-val="turbo"]')
@@ -573,12 +745,12 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     click('[data-pick-val="safe"]')
     wait("!!fixture.ackPermission")
     click("#chatAttachBtn")
-    assert loc("#choosePermission").is_disabled()
+    assert loc("#chatPermissionBtn").is_disabled()
     ev("fixture.pausePermission=false;fixture.ackPermission()")
     saved_perm = prefs(4)
     assert saved_perm["effort"] == "persistent" and saved_perm["permissionMode"] == "safe"
-    assert loc("#choosePermission").is_enabled()
-    assert loc("#choosePermission small").inner_text() == "只读安全"
+    assert loc("#chatPermissionBtn").is_enabled()
+    assert "只读安全" in loc("#chatPermissionBtn").get_attribute("aria-label")
     click("#closeAction")
     click("#chatEffortChip")
     click(".effort-name")
@@ -610,7 +782,6 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     if screens:
         loc("#toast").wait_for(state="hidden")
     snap("26_审批")
-    assert loc("#noticeBanner").is_hidden()
     page.go_back()
     loc("#approvalReopen").wait_for()
     assert loc("#chatView").is_visible()
@@ -714,39 +885,9 @@ def check_dusk(page, width, dark, prefix, errors, screens):
     loc(submit).tap()
     loc("#approvalSheet").wait_for(state="hidden")
     assert ev("fixture.answers.length===6")
-    # Use only simulated audio and a mock transcript. Voice never sends a message.
-    ev("""() => {
-      const f=fixture, previous=window.fetch;
-      f.stopped=0; f.clips=0;
-      navigator.mediaDevices.getUserMedia=async()=>({getTracks:()=>[{stop(){f.stopped++}}]});
-      window.MediaRecorder=class {
-        mimeType="audio/webm";
-        start(){this.state="recording";}
-        stop(){
-          this.state="inactive";
-          this.ondataavailable({data:new Blob(["demo"],{type:this.mimeType})});
-          queueMicrotask(()=>this.onstop());
-        }
-      };
-      window.fetch=async (path,opt)=>{
-        if(new URL(path,location.href).pathname===f.base+"/api/voice/transcribe"){
-          f.clips++;
-          f.clip=JSON.parse(opt.body);
-          return Response.json({text:"口述内容"});
-        }
-        return previous(path,opt);
-      };
-    }""")
-    page.fill("#promptInput","草稿")
-    click("#chatMicBtn")
-    wait("document.querySelector('#chatMicBtn').getAttribute('aria-pressed')==='true'")
-    click("#chatMicBtn")
-    wait("document.querySelector('#promptInput').value==='草稿 口述内容'")
-    assert ev("fixture.clips===1 && fixture.clip.audioBase64==='ZGVtbw==' && fixture.clip.audioMimeType==='audio/webm'")
-    click("#chatMicBtn")
-    wait("document.querySelector('#chatMicBtn').getAttribute('aria-pressed')==='true'")
-    ev("window.dispatchEvent(new Event('pagehide'))")
-    assert ev("fixture.clips===1 && fixture.stopped===2 && !fixture.requests.some(r=>r.route==='/api/turn')")
+    assert not loc("#chatMicBtn, #newMicBtn, .fd-mic, button[aria-label='语音输入']").count()
+    assert loc("#chatPermissionBtn svg").count()==1 and loc("#newPermissionBtn svg").count()==1
+    assert ev("!fixture.requests.some(r=>r.route==='/api/voice/transcribe')")
     print(json.dumps({"width": width, "answerFeedback": first_feedback,"answers":6,"receiptReads":2}),flush=True)
     assert ev("!fixture.errors.length")
     assert not errors, errors

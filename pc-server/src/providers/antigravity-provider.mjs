@@ -850,7 +850,11 @@ export class AntigravityProvider {
         cwd: s.cwd || os.homedir(),
         updatedAt: Math.floor((Date.parse(s.updatedAt || "") || Date.now()) / 1000),
         createdAt: Math.floor((Date.parse(s.updatedAt || "") || Date.now()) / 1000),
-        threadSource: "user",
+        threadSource: String(s.parentConversationId || s.parent_conversation_id ||
+          s._meta?.parentConversationId || s._meta?.parent_conversation_id || "").trim() ||
+          s.isSubagent === true || s.source === "subagent"
+          ? "subagent" : s.threadSource || s.thread_source || "user",
+        source: s.source,
       }));
     }
     const byId = new Map(rows.map((item) => [item.id, item]));
@@ -1046,6 +1050,7 @@ export class AntigravityProvider {
     effort = "",
     permissionMode = "workspace",
     autoRetryAuth401 = false,
+    teamMode = false,
   } = {}) {
     const profile = await this.#getProfile(profileId);
     const cleanPerm = normalizePermissionMode(permissionMode);
@@ -1083,8 +1088,9 @@ export class AntigravityProvider {
         effort,
         permissionMode: cleanPerm,
         autoRetryAuth401,
+        teamMode,
       });
-      return { thread, turn: sent.turn };
+      return { thread, turn: sent.turn, ...(teamMode ? { teamSettingsConfirmed:true } : {}) };
     }
     return { thread, turn: null };
   }
@@ -1269,6 +1275,7 @@ export class AntigravityProvider {
     allowInterruptOnSteerFallback,
     autoCompact = null,
     autoRetryAuth401 = false,
+    teamMode = false,
   } = {}) {
     if (this.#closed) {
       throw Object.assign(new Error("Antigravity 提供方已关闭"), { status: 409 });
@@ -1386,7 +1393,7 @@ export class AntigravityProvider {
     try {
       await client.ensureSessionLoaded(rawId, { cwd: resolvedCwd });
       this.#sessionPermissionModes.set(`${resolvedProfileId}:${rawId}`, cleanPerm);
-      await client.configureSession(rawId, { model: effectiveModel, effort, permissionMode: cleanPerm });
+      await client.configureSession(rawId, { model: effectiveModel, effort, permissionMode: cleanPerm, ...(teamMode ? {strict:true} : {}) });
       if (knownSession) {
         knownSession.model = effectiveModel;
         knownSession.permissionMode = cleanPerm;

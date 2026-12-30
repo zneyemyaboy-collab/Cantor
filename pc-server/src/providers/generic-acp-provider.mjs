@@ -825,7 +825,7 @@ export class GenericAcpProvider {
     }
   }
 
-  async #configureSessionModel(client, sessionId, model, effort = "") {
+  async #configureSessionModel(client, sessionId, model, effort = "", strict = false) {
     const cleanModel = String(model || "").trim();
     if (cleanModel && cleanModel !== "default" && cleanModel !== "auto") {
       const ok = await client.request("session/set_config_option", {
@@ -838,7 +838,7 @@ export class GenericAcpProvider {
         await client.request("session/set_model", {
           sessionId,
           modelId: cleanModel,
-        }).catch(() => null);
+        }).catch(() => { if (strict) throw new Error("执行端未接受指定模型"); });
       }
     }
     const cleanEffort = String(effort || "").trim().toLowerCase();
@@ -855,7 +855,7 @@ export class GenericAcpProvider {
           configId: "thought_level",
           value: cleanEffort,
           _meta: null,
-        }).catch(() => null);
+        }).catch(() => { if (strict) throw new Error("执行端未接受思考强度"); });
       }
     }
   }
@@ -989,6 +989,7 @@ export class GenericAcpProvider {
     model = "",
     effort = "",
     permissionMode = "workspace",
+    teamMode = false,
   } = {}) {
     this.#profile(profileId);
     await this.#load();
@@ -1024,13 +1025,13 @@ export class GenericAcpProvider {
       this.#clients.set(thread.rawId, this.#clients.get(draft));
       this.#clients.delete(draft);
       this.#runtimeSessionIds.set(thread.rawId, created.sessionId);
-      await this.#configureSessionModel(client, created.sessionId, thread.model, thread.reasoningEffort);
+      await this.#configureSessionModel(client, created.sessionId, thread.model, thread.reasoningEffort, teamMode);
       this.#threads.set(thread.rawId, thread);
       await this.#save();
       const sent = (text.trim() || images.length)
-        ? await this.sendTurn({ profileId, rawId: thread.rawId, text, images })
+        ? await this.sendTurn({ profileId, rawId: thread.rawId, text, images, teamMode })
         : { turn: null };
-      return { thread: this.#summary(thread), turn: sent.turn };
+      return { thread: this.#summary(thread), turn: sent.turn, ...(teamMode ? {teamSettingsConfirmed:true} : {}) };
     } catch (error) {
       await client.close().catch(() => {});
       this.#clients.delete(thread.rawId);
@@ -1107,6 +1108,7 @@ export class GenericAcpProvider {
     permissionMode = "",
     steer = false,
     expectedTurnId = "",
+    teamMode = false,
   } = {}) {
     this.#profile(profileId);
     await this.#load();
@@ -1206,7 +1208,7 @@ export class GenericAcpProvider {
         usedFreshFallback = true;
       }
 
-      await this.#configureSessionModel(client, sessionIdToPrompt, thread.model, thread.reasoningEffort);
+      await this.#configureSessionModel(client, sessionIdToPrompt, thread.model, thread.reasoningEffort, teamMode);
 
       const promptText = usedFreshFallback && thread.turns.length > 0
         ? buildResumeContextPrompt(thread, text)

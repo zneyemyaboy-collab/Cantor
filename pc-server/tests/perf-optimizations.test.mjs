@@ -53,7 +53,16 @@ test("cross-platform image compression shrinks large PNGs and negotiates WebP/JP
 
   const pngBuf = buildNoisyPng(320, 320);
   assert.ok(pngBuf.length > 100 * 1024);
-  const imgPath = resolve(root, "sample.png");
+  // Force a non-UTF-8 pipe even when the test machine uses UTF-8 by default.
+  const oldEncoding = process.env.PYTHONIOENCODING;
+  process.env.PYTHONIOENCODING = "ascii";
+  t.after(() => {
+    if (oldEncoding == null) delete process.env.PYTHONIOENCODING;
+    else process.env.PYTHONIOENCODING = oldEncoding;
+  });
+  const directory = resolve(root, "示例 素材");
+  await mkdir(directory);
+  const imgPath = resolve(directory, "插画 01（秋）🍊.png");
   await writeFile(imgPath, pngBuf);
 
   const backend = await detectImageCompressorBackend();

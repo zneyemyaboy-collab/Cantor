@@ -1,16 +1,26 @@
-import { bindNoticeEvents, createAttentionPage, createAlertPoller, attentionTransport, parseDotNotice } from "./mobile-attention.js?v=8efa112793eb";
-import { icon, effortChoices, effortTone, speedChoices, preferenceChange, matchesThread, renderIcons, mountEffort, bindSheetNavigation, bindPressFeedback } from "./mobile-dusk.js?v=9ea63fc4612f";
+import { createRevisionCheck } from "./mobile-revision.js?v=9013768daf0b";
+import { defaultAccent, applyAccent } from "./cantor-colors.js?v=c28aa9eb1c64";
+import { createIndicator, clearPhase, setPhase } from "./cantor-activity.js?v=4b42406702d0";
+import { createStylePanel, graphiteLogo } from "./cantor-style.js?v=009c5f512cfc";
+import { homeNote, homeSignal } from "./graphite-home.js?v=0a971d2217f2";
+import { makeTitle, nameCreatedThread, bindTitleHint } from "./opening-title.js?v=3fc6a1fca765";
+import { compareFollowOrder, isFollowing, saveFollow } from "./thread-follow.js?v=e6d5a71fcc20";
+import { markdownFileTarget } from "./markdown-file-target.js?v=95445fdae12f";
+import { bindImageRecovery } from "./mobile-image-recovery.js?v=852f5babf9cd";
+import { bindNoticeEvents, createAttentionPage, createAlertPoller, attentionTransport, parseDotNotice } from "./mobile-attention.js?v=ab4d1374d39c";
+import { icon, effortChoices, effortTone, speedChoices, preferenceChange, matchesThread, renderIcons, mountEffort, bindSheetNavigation, bindPressFeedback } from "./mobile-dusk.js?v=4051f44b89b7";
 import { createSessionState } from "./session-state.js?v=58eef9410fb1";
-import { bindThreadMenu, groupConversations, copyMobileText, createThreadTitles } from "./mobile-conversation.js?v=1d0a5e4e156f";
-import { createMobileBalance, balanceTime, readQuotaSnapshot } from "./mobile-balance.js?v=bd4c63e1dc17";
+import { bindThreadMenu, isHomeConversation, damagedExecInput, recoverExecInput, groupConversations, readConversationIndex, idleArchiveMs, isIdleConversation, groupByWorkspace, workspaceRows, copyMobileText, createThreadTitles } from "./mobile-conversation.js?v=d20f9ecdfd05";
+import { createMobileBalance, balanceTime, readQuotaSnapshot, balanceDue, nextBalanceCheck } from "./mobile-balance.js?v=c472c0401dbb";
 import { createQuotaMonitor, quotaWarningText, isLegacyQuotaNotice, isOldBalance } from "./quota-alerts.js?v=c0afda8b9801";
-import { createHistory, createReads, createRefreshTimer, quotaFor, retainQuota, sameDraft, canQueueAfterSteer } from "./mobile-sync.js?v=2ad561e16e58";
+import { createHistory, createReads, createRefreshTimer, quotaFor, retainQuota, sameDraft, canQueueAfterSteer } from "./mobile-sync.js?v=cb72bcbf8085";
 import { createDownloadPanel } from "./mobile-download.js?v=f77c60e80e95";
 import { createModelSync, retainModelCatalogs } from "./mobile-preferences.js?v=8249a4ed27bb";
 import { fitsShare, unpackShare } from "./mobile-share.js?v=5603d8c6c910";
-import { uploadAttachments } from "./mobile-upload.js?v=fec0dfa37f92";
-import { createMobileTransport, mobileBase, createId } from "./mobile-transport.js?v=262d834b4c30";
-import { bindMobileRealtime, isWeChatCaptureNetworkError, recoverWeChatCaptureResult } from "./mobile-realtime.js?v=ace80844db80";
+import { uploadAttachments } from "./mobile-upload.js?v=88235436de6c";
+import { createMobileTransport, mobileBase, createId } from "./mobile-transport.js?v=1505338cfeaf";
+import { bindMobileRealtime, isWeChatCaptureNetworkError, watchWeChatCapture } from "./mobile-realtime.js?v=f3847413389a";
+import { parseWeChatChatText } from "./wechat-transcript.js?v=9ca704affb8f";
 
 const ALLOWED_PROVIDERS = new Set(["codex", "antigravity", "deepseek"]);
 
@@ -45,16 +55,15 @@ const EFFORT_LABELS = {
 };
 
 const SKIN_STORAGE_KEY = "ar-skin-v1";
-const SKIN_ACCENT_PRESETS = [
-  { id: "terracotta", label: "暖陶橙", light: "#B94D23", dark: "#F4A179", darkText: "#341C10" },
-  { id: "cobalt", label: "深海蓝", light: "#2563EB", dark: "#60A5FA", darkText: "#0B1220" },
-  { id: "teal", label: "松石绿", light: "#0D9488", dark: "#2DD4BF", darkText: "#091A18" },
-  { id: "violet", label: "星云紫", light: "#7C3AED", dark: "#A78BFA", darkText: "#130D24" },
-  { id: "rose", label: "绯樱粉", light: "#DB2777", dark: "#F472B6", darkText: "#230B16" },
-  { id: "mono", label: "极简墨", light: "#1F1E1C", dark: "#ECEAE4", darkText: "#141413" },
-];
-
+const liveIndicator = createIndicator();
+let appearance, titleHint;
+let namingEnabled = true;
 const SKIN_SURFACE_PRESETS = {
+  graphite: {
+    label: "石墨",
+    light: { bg:"#F8F9FA", surface:"#FFFFFF", subtle:"#F1F2F3", pill:"#EDEEF0", border:"#DFE1E4", bubble:"#ECEEF0", code:"#F0F1F3" },
+    dark: { bg:"#18191B", surface:"#242629", subtle:"#2C2F32", pill:"#35383C", border:"#343639", bubble:"#2C2F32", code:"#202225" },
+  },
   warm: {
     label: "暖纸米炭",
     light: { bg: "#FAF9F5", surface: "#FFFFFF", subtle: "#F3F2ED", pill: "#EFEDE6", border: "#E9E8E2", bubble: "#F0EEE7", code: "#F3F1EA" },
@@ -98,9 +107,9 @@ const SKIN_CHAT_BGS = [
 
 const DEFAULT_SKIN = {
   mode: "system",
-  accent: "terracotta",
+  accent: defaultAccent,
   customAccent: "#2563EB",
-  surface: "warm",
+  surface: "graphite",
   headerStyle: "blend",
   bubbleStyle: "neutral",
   chatBg: "solid",
@@ -244,6 +253,7 @@ const state = {
   retiringLiveText: false,
   retiringLiveThought: false,
   activityCursor: "",
+  receipt: null,
   pendingUserMessages: new Map(),
   threadCache: new Map(),
   prefetchInFlight: new Map(),
@@ -287,7 +297,6 @@ const state = {
   lastNoticePollMs: 0,
   checkQuota: createQuotaMonitor(),
   lastBalanceReadAt: 0,
-  activeBannerNotice: null,
   swReg: null,
   chatAttachments: [],
   newAttachments: [],
@@ -332,12 +341,12 @@ function activeProfile(provider, thread = state.activeThread) {
 
 function refreshProfiles() {
   return profileReads.run("profiles", false, async (current) => {
-    const data = await apiGet("/api/providers");
+    // Previous hosts ignore the query and send the full profile summary.
+    const data = await apiGet("/api/providers?view=routing");
     if (current() && Array.isArray(data.profiles)) state.profiles = data.profiles.filter((p) => ALLOWED_PROVIDERS.has(p.provider));
   }).catch(() => {});
 }
 let toastTimer = null;
-let noticeBannerTimer = null;
 let notifyAudioCtx = null;
 
 const $ = (id) => document.getElementById(id);
@@ -389,9 +398,9 @@ function shortenLocalPathLabel(raw) {
   let clean = String(raw || "").trim();
   if (!clean) return "";
   clean = clean.replace(/^file:\/+/i, "").replace(/#L\d+(?:-L?\d+)?$/i, "").replace(/[\\/]+$/, "");
-  try {
-    clean = decodeURIComponent(clean);
-  } catch {}
+  if (/^(?:https?|file):/i.test(raw)) {
+    try { clean = decodeURIComponent(clean); } catch {}
+  }
   const parts = clean.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] || clean;
 }
@@ -399,7 +408,8 @@ function shortenLocalPathLabel(raw) {
 function providerName(provider) {
   if (provider === "antigravity") return "Antigravity";
   if (provider === "deepseek") return "DeepSeek";
-  return "Codex";
+  if (provider === "claude") return "Claude";
+  return !provider || provider === "codex" ? "Codex" : String(provider);
 }
 
 function providerIconClass(provider) {
@@ -409,6 +419,9 @@ function providerIconClass(provider) {
 }
 
 function brandIconHtml(provider, sizeCls = "") {
+  if (provider && !ALLOWED_PROVIDERS.has(provider)) {
+    return `<span class="brand-icon ${escapeHtml(sizeCls)}" aria-hidden="true">${icon("layers", 18)}</span>`;
+  }
   const cls = [providerIconClass(provider), sizeCls].filter(Boolean).join(" ");
   return `<span class="brand-icon ${cls}" aria-hidden="true"></span>`;
 }
@@ -503,9 +516,8 @@ const MORPH_TARGETS = (() => {
   return [cube, sphere, torus, octa];
 })();
 
-function drawMobiusDotFrame(canvas, nowMs) {
+function drawMobiusDotFrame(canvas, cssSize, nowMs) {
   const isMini = canvas.classList.contains("is-mini");
-  const cssSize = isMini ? 24 : 96;
   const dpr = Math.min(window.devicePixelRatio || 1, 3);
   const px = Math.round(cssSize * dpr);
   if (canvas.width !== px || canvas.height !== px) {
@@ -543,7 +555,7 @@ function drawMobiusDotFrame(canvas, nowMs) {
   const cy = px * 0.5;
   const sc = px * 0.295;
   const rScale = px / 180;
-  const miniMul = isMini ? 1.55 : 1;
+  const miniMul = isMini ? 1.2 : 1;
 
   const dots = [];
   for (let i = 0; i < 27; i += 1) {
@@ -597,16 +609,6 @@ function drawMobiusDotFrame(canvas, nowMs) {
   }
 }
 
-function getVisibleMobiusCanvases() {
-  const list = document.querySelectorAll(".mobius-dot-canvas");
-  if (!list.length) return [];
-  const visible = [];
-  for (const el of list) {
-    if (el.isConnected && !el.closest("[hidden]")) visible.push(el);
-  }
-  return visible;
-}
-
 function stopMobiusLoaderLoop() {
   if (mobiusLoaderRaf) {
     cancelAnimationFrame(mobiusLoaderRaf);
@@ -615,168 +617,51 @@ function stopMobiusLoaderLoop() {
 }
 
 function ensureMobiusLoaderLoop() {
-  if (document.visibilityState === "hidden") return;
-  const now0 = performance.now();
-  const initial = getVisibleMobiusCanvases();
-  if (!initial.length) {
-    stopMobiusLoaderLoop();
-    return;
-  }
-  for (const c of initial) drawMobiusDotFrame(c, now0);
-  if (mobiusLoaderRaf) return;
+  // The list, history read and provisional chat never own the screen together.
+  stopMobiusLoaderLoop();
+  if (document.hidden) return;
+  const canvas = [...document.querySelectorAll(".mobius-dot-canvas")].find(el => !el.closest("[hidden]"));
+  if (!canvas) return;
+  const size = canvas.clientWidth;
+  const reduced = document.documentElement.dataset.motion === "reduce";
   const tick = (now) => {
-    if (document.visibilityState === "hidden") {
-      mobiusLoaderRaf = 0;
-      return;
-    }
-    const active = getVisibleMobiusCanvases();
-    if (!active.length) {
-      mobiusLoaderRaf = 0;
-      return;
-    }
-    for (const c of active) drawMobiusDotFrame(c, now);
-    mobiusLoaderRaf = requestAnimationFrame(tick);
+    mobiusLoaderRaf = 0;
+    if (document.hidden || !canvas.isConnected || canvas.closest("[hidden]")) return;
+    drawMobiusDotFrame(canvas, size, reduced ? 0 : now);
+    if (!reduced) mobiusLoaderRaf = requestAnimationFrame(tick);
   };
-  mobiusLoaderRaf = requestAnimationFrame(tick);
+  tick(performance.now());
 }
 
-function renderMobiusSvg({ mini = false } = {}) {
-  return `<canvas class="mobius-dot-canvas ${mini ? "is-mini" : ""}" aria-hidden="true"></canvas>`;
-}
-
-function renderMobiusLoader(label = "正在加载会话…") {
-  return `<div class="mobius-loader-wrap">${renderMobiusSvg({ mini: false })}<span class="mobius-loader-text">${escapeHtml(label)}</span></div>`;
-}
-
-const AGENT_CUBE_DOTS = (() => {
-  const pts = [];
-  for (let x = -1; x <= 1; x += 1) {
-    for (let y = -1; y <= 1; y += 1) {
-      for (let z = -1; z <= 1; z += 1) {
-        pts.push([x, y, z]);
-      }
-    }
-  }
-  return pts;
-})();
-
-const AGENT_CUBE_MOVES = [
-  { axis: 1, layer: 1, dir: 1 },
-  { axis: 0, layer: 1, dir: -1 },
-  { axis: 2, layer: 1, dir: 1 },
-  { axis: 1, layer: -1, dir: -1 },
-  { axis: 0, layer: -1, dir: 1 },
-  { axis: 2, layer: -1, dir: -1 },
-];
-
-let agentCubeRaf = 0;
-
-function drawAgentCubeFrame(canvas, nowMs) {
-  const dpr = Math.min(window.devicePixelRatio || 1, 3);
-  const cssSize = 22;
-  const pxSize = Math.round(cssSize * dpr);
-  if (canvas.width !== pxSize || canvas.height !== pxSize) {
-    canvas.width = pxSize;
-    canvas.height = pxSize;
-  }
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-
-  ctx.clearRect(0, 0, pxSize, pxSize);
-
-  const tSec = nowMs * 0.001;
-  const cycleMs = 1050;
-  const moveIdx = Math.floor(nowMs / cycleMs) % AGENT_CUBE_MOVES.length;
-  const localT = (nowMs % cycleMs) / cycleMs;
-  const move = AGENT_CUBE_MOVES[moveIdx];
-  const twistFrac = localT < 0.72 ? (localT / 0.72) : 1;
-  const eased = twistFrac < 0.5
-    ? 4 * twistFrac * twistFrac * twistFrac
-    : 1 - Math.pow(-2 * twistFrac + 2, 3) / 2;
-  const sliceAngle = eased * (Math.PI * 0.5) * move.dir;
-  const cs = Math.cos(sliceAngle);
-  const sn = Math.sin(sliceAngle);
-
-  // Smooth continuous 3D tumble
-  const gY = tSec * 0.72;
-  const gX = 0.54 + Math.sin(tSec * 0.48) * 0.24;
-  const gZ = Math.cos(tSec * 0.36) * 0.14;
-  const cy = Math.cos(gY), sy = Math.sin(gY);
-  const cx = Math.cos(gX), sx = Math.sin(gX);
-  const cz = Math.cos(gZ), sz = Math.sin(gZ);
-
-  const projected = [];
-  for (let i = 0; i < AGENT_CUBE_DOTS.length; i += 1) {
-    let x = AGENT_CUBE_DOTS[i][0];
-    let y = AGENT_CUBE_DOTS[i][1];
-    let z = AGENT_CUBE_DOTS[i][2];
-
-    // Apply Rubik's 90-degree slice twist to the active 9-dot face
-    if (move.axis === 0 && x === move.layer) {
-      const ny = y * cs - z * sn;
-      const nz = y * sn + z * cs;
-      y = ny; z = nz;
-    } else if (move.axis === 1 && y === move.layer) {
-      const nx = x * cs + z * sn;
-      const nz = -x * sn + z * cs;
-      x = nx; z = nz;
-    } else if (move.axis === 2 && z === move.layer) {
-      const nx = x * cs - y * sn;
-      const ny = x * sn + y * cs;
-      x = nx; y = ny;
-    }
-
-    // Global 3D orientation (Y -> X -> Z)
-    const x1 = x * cy + z * sy;
-    const z1 = -x * sy + z * cy;
-    const y2 = y * cx - z1 * sx;
-    const z2 = y * sx + z1 * cx;
-    const x3 = x1 * cz - y2 * sz;
-    const y3 = x1 * sz + y2 * cz;
-
-    const persp = 4.2 / (4.2 - z2);
-    const screenX = pxSize * 0.5 + x3 * pxSize * 0.215 * persp;
-    const screenY = pxSize * 0.5 + y3 * pxSize * 0.215 * persp;
-    projected.push({ x: screenX, y: screenY, z: z2 });
-  }
-
-  projected.sort((a, b) => a.z - b.z);
-
-  const accentHex = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#D97757";
-  const rgb = hexToRgb(accentHex);
-
-  for (let i = 0; i < projected.length; i += 1) {
-    const p = projected[i];
-    const depth = Math.max(0, Math.min(1, (p.z + 1.85) / 3.7));
-    const radius = dpr * (0.78 + depth * 0.88);
-    const alpha = 0.22 + depth * 0.78;
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
-    ctx.fillStyle = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${alpha.toFixed(3)})`;
-    ctx.fill();
-  }
+// Only an uncached read replaces the empty transcript. Keep the editor mounted.
+function showHistoryWait() {
+  const stream = $("chatStream");
+  stream.innerHTML = `<div class="mobius-loader-wrap history-sync" role="status">
+    <canvas class="mobius-dot-canvas" aria-hidden="true"></canvas>
+    <span class="mobius-loader-text">同步消息…</span>
+  </div>`;
+  ensureMobiusLoaderLoop();
+  updateComposerButtons();
 }
 
 function stopAgentCubeLoop() {
-  if (agentCubeRaf) {
-    cancelAnimationFrame(agentCubeRaf);
-    agentCubeRaf = 0;
-  }
+  const label=$("liveTurnBox")?.querySelector(".agent-working-text");
+  if(label) clearPhase(label);
+  liveIndicator.stop();
 }
 
 function ensureAgentCubeLoop() {
-  if (agentCubeRaf) return;
-  const tick = (now) => {
-    const box = $("liveTurnBox");
-    const canvas = box && !box.hidden ? box.querySelector(".agent-cube-canvas") : null;
-    if (!canvas || document.visibilityState === "hidden") {
-      agentCubeRaf = 0;
-      return;
-    }
-    drawAgentCubeFrame(canvas, now);
-    agentCubeRaf = requestAnimationFrame(tick);
-  };
-  agentCubeRaf = requestAnimationFrame(tick);
+  const t=state.activeThread;
+  const canvas=$("liveTurnBox")?.querySelector(".agent-cube-canvas");
+  if(!canvas||!t)return;
+  const turn=t.turns?.at(-1);
+  const turnId=state.streamingTurnId || (turn && /^(?:inProgress|running|in_progress)$/.test(turn.status)?turn.id:"");
+  liveIndicator.bind(canvas,t.id,turnId);
+}
+
+function shortPhase(text,provider) {
+  const prefix=providerName(provider);
+  return text.startsWith(prefix+" ")?text.slice(prefix.length).trimStart():text;
 }
 
 function formatElapsedCompact(ms) {
@@ -813,6 +698,8 @@ function clearLiveTrackingForThread(threadId) {
   if (!threadId) return;
   state.livePhaseByThread.delete(threadId);
   state.liveStartedAtByThread.delete(threadId);
+  liveIndicator.finish(threadId);
+  if (state.receipt?.threadId === threadId) state.receipt = null;
   state.liveFalseStreakByThread.delete(threadId);
 }
 
@@ -823,6 +710,49 @@ function isThreadSendProtected(threadId, { windowMs = 45_000 } = {}) {
   if (!list.length) return false;
   const lastPending = list[list.length - 1];
   return Boolean(lastPending && (Date.now() - lastPending.sentAt) < windowMs);
+}
+
+// A receipt proves delivery, not what the model has done. Age it separately
+// from the whole turn. A cached page never proves the computer is online.
+function noteReceipt(threadId, activity, now = Date.now(), fromCache = false) {
+  const previous = state.receipt?.threadId === threadId ? state.receipt : null;
+  if (activity?.phase !== "已收到指令") {
+    if (previous && activity?.phase) state.receipt = null;
+    return;
+  }
+  const stamp = Number(activity.updatedAt) || 0;
+  const time = stamp > 1e12 ? stamp : stamp * 1000;
+  const turnId = activity.turnId || "";
+  const key = threadId + "|" + turnId + "|" + stamp;
+  if (previous?.key === key) {
+    if (!fromCache) previous.checkedAt = now;
+    return;
+  }
+  state.receipt = { key, threadId, turnId, checkedAt: fromCache ? 0 : now,
+    at: time > 0 && time <= now ? time : now };
+}
+
+function receiptLabel(threadId, now = Date.now()) {
+  const item = state.receipt;
+  if (item?.threadId !== threadId) return "已收到指令";
+  const pending = state.pendingUserMessages?.get(threadId)?.at(-1);
+  const accepted = pending?.steerAcceptedAt &&
+    (!item.turnId || !pending.turnId || item.turnId === pending.turnId);
+  // Once the optimistic message has been reconciled (or the chat reopened),
+  // two user inputs in this same live turn also prove an append.
+  const turn = state.activeThread?.id === threadId ? state.activeThread.turns?.at(-1) : null;
+  const appended = accepted || (turn?.status === "inProgress" && (!item.turnId || turn.id === item.turnId)
+    && turn.items?.at(-1)?.type === "userMessage"
+    && turn.items.some((msg, index) => index < turn.items.length - 1 && msg?.type === "userMessage"));
+  if (!item.checkedAt || now - item.checkedAt > 12_000) {
+    return appended ? "已追加，正在核对连接" : "已送达，正在重新确认连接";
+  }
+  const age = now - Math.max(item.at, accepted ? pending.steerAcceptedAt : 0);
+  if (age >= 60_000) return appended ? "电脑在线，追加后暂无进度" : "电脑在线，暂无新进度";
+  if (appended) return "已追加，等待本轮更新";
+  if (age >= 25_000) return "电脑在线，等待首条进度";
+  if (age >= 8_000) return "已送达，等待首条进度";
+  return "已收到指令";
 }
 
 function updateWorkingElapsedDom() {
@@ -836,6 +766,11 @@ function updateWorkingElapsedDom() {
   const startedAtMs = ensureLiveStartedAt(t.id);
   const elapsedMs = Math.max(0, Date.now() - startedAtMs);
   const elapsedLabel = formatElapsedCompact(elapsedMs);
+  if (workEl.dataset.received && state.livePhaseByThread.get(t.id) === "已收到指令") {
+    const label = workEl.querySelector(".agent-working-text");
+    const text = receiptLabel(t.id);
+    if (label) setPhase(label,text);
+  }
   if (elapsedEl.textContent !== elapsedLabel) elapsedEl.textContent = elapsedLabel;
   elapsedEl.hidden = !elapsedLabel;
 }
@@ -844,11 +779,12 @@ function renderAgentWorkingIndicator(phaseText, elapsedLabel = "") {
   const clean = formatLivePhaseLabel(phaseText, state.activeThread?.provider);
   const elapsed = String(elapsedLabel || "").trim();
   return `
-    <div class="live-phase-row">
+    <button type="button" class="live-phase-row cc-working" aria-label="思考动效与外观" title="思考动效与外观">
       <canvas class="agent-cube-canvas" width="44" height="44" aria-hidden="true"></canvas>
-      <span class="live-phase-text agent-working-text">${escapeHtml(clean)}</span>
+      <span class="cc-engine">${escapeHtml(providerName(state.activeThread?.provider))}</span>
+      <span class="cantor-phase-slot"><span class="agent-working-text cc-phase-value" role="status" aria-atomic="true">${escapeHtml(shortPhase(clean,state.activeThread?.provider))}</span></span>
       <span class="live-phase-elapsed agent-working-elapsed"${elapsed ? "" : " hidden"}>${escapeHtml(elapsed)}</span>
-    </div>
+    </button>
   `;
 }
 
@@ -856,8 +792,8 @@ function showToast(message, durationMs = 2400) {
   const el = $("toast");
   if (!el) return;
   el.textContent = String(message || "");
-  const queue = $("queuedStrip");
-  const top = queue && !queue.hidden ? queue.getBoundingClientRect().top : 0;
+  const dock = $("launchWarning")?.offsetHeight ? $("launchWarning") : $("queuedStrip");
+  const top = dock && !dock.hidden ? dock.getBoundingClientRect().top : 0;
   el.style.bottom = top > 64 ? (window.innerHeight - top + 8) + "px" : "";
   el.hidden = false;
   clearTimeout(toastTimer);
@@ -897,12 +833,6 @@ function rgbaStr(hex, alpha) {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
-function contrastTextForHex(hex) {
-  const { r, g, b } = hexToRgb(hex);
-  const luma = 0.299 * r + 0.587 * g + 0.114 * b;
-  return luma > 162 ? "#141413" : "#FFFFFF";
-}
-
 function loadSavedSkin() {
   try {
     const raw = localStorage.getItem(SKIN_STORAGE_KEY);
@@ -933,12 +863,16 @@ function applySkin() {
   const resolved = pref === "system" ? (prefersLight ? "light" : "dark") : pref;
   const isDark = resolved === "dark";
   const root = document.documentElement;
+  const themeChanged = root.dataset.theme && root.dataset.theme !== resolved;
   root.dataset.theme = resolved;
+  if (themeChanged) hydrateRichContent(document);
   root.style.colorScheme = resolved;
 
   // 1. 界面画布色
-  const surfSpec = SKIN_SURFACE_PRESETS[sk.surface] || SKIN_SURFACE_PRESETS.warm;
+  const surfSpec = SKIN_SURFACE_PRESETS[sk.surface] || SKIN_SURFACE_PRESETS.graphite;
   const pal = isDark ? surfSpec.dark : surfSpec.light;
+  root.dataset.surface=sk.surface;
+  root.dataset.bubble=sk.bubbleStyle;
   root.style.setProperty("--bg", pal.bg);
   root.style.setProperty("--surface", pal.surface);
   root.style.setProperty("--surface-subtle", pal.subtle);
@@ -947,21 +881,7 @@ function applySkin() {
   root.style.setProperty("--code-bg", pal.code);
 
   // 2. 强调色
-  let accentHex = "#D97757";
-  let accentText = "#FFFFFF";
-  if (sk.accent === "custom" && /^#[0-9a-f]{6}$/i.test(sk.customAccent || "")) {
-    accentHex = sk.customAccent;
-    accentText = contrastTextForHex(accentHex);
-  } else {
-    const preset = SKIN_ACCENT_PRESETS.find((p) => p.id === sk.accent) || SKIN_ACCENT_PRESETS[0];
-    accentHex = isDark ? preset.dark : preset.light;
-    accentText = isDark ? preset.darkText : "#FFFFFF";
-  }
-  root.style.setProperty("--accent", accentHex);
-  root.style.setProperty("--accent-soft", rgbaStr(accentHex, isDark ? 0.10 : 0.09));
-  root.style.setProperty("--accent-text", accentText);
-  root.style.setProperty("--send-fill", sk.accent === "terracotta" ? "#d36326" : accentHex);
-  root.style.setProperty("--send-ink", sk.accent === "terracotta" ? "#FFFFFF" : accentText);
+  const {fill:accentHex,text:accentText}=applyAccent(root,sk,isDark,pal.bg,pal.surface);
 
   // 3. 顶栏与筛选区色调
   if (sk.headerStyle === "tinted") {
@@ -1013,6 +933,7 @@ function applySkin() {
   }
 
   syncNativeTheme();
+  appearance?.refresh();
 }
 
 function renderSkinSheet() {
@@ -1022,18 +943,7 @@ function renderSkinSheet() {
     el.setAttribute("aria-pressed", String(el.dataset.skinMode === sk.mode));
   });
 
-  const accentRoot = $("skinAccentGrid");
-  if (accentRoot) {
-    const isDark = document.documentElement.dataset.theme === "dark";
-    const items = SKIN_ACCENT_PRESETS.map((p) => {
-      const col = isDark ? p.dark : p.light;
-      return `<button type="button" class="swatch-btn ${sk.accent === p.id ? "is-active" : ""}" data-skin-accent="${p.id}" aria-label="${escapeHtml(p.label)}" aria-pressed="${sk.accent === p.id}"><span class="swatch-dot" style="background:${col}">${sk.accent === p.id ? icon("check",18) : ""}</span><span>${escapeHtml(p.label)}</span></button>`;
-    });
-    const customCol = sk.customAccent || "#2563EB";
-    items.push(`<label class="swatch-btn swatch-custom-label ${sk.accent === "custom" ? "is-active" : ""}"><span class="swatch-dot" style="background:${escapeHtml(customCol)}"></span><span>自定义</span><input type="color" id="skinCustomAccentInput" value="${escapeHtml(customCol)}" /></label>`);
-    accentRoot.innerHTML = items.join("");
-    $("skinAccentName").textContent = SKIN_ACCENT_PRESETS.find(p => p.id === sk.accent)?.label || "自定义";
-  }
+  appearance?.refresh();
 
   const surfRoot = $("skinSurfaceRow");
   if (surfRoot) {
@@ -1113,6 +1023,32 @@ function handleSkinBgUpload(file) {
 function initTheme() {
   state.skin = loadSavedSkin();
   applySkin();
+  const mark=document.querySelector(".cc-preview-icon");
+  if(mark)mark.innerHTML=graphiteLogo;
+  appearance=createStylePanel({
+    indicator:liveIndicator,
+    getSkin:()=>state.skin,
+    setAccent(accent,customAccent) {
+      state.skin.accent=accent;
+      if(customAccent)state.skin.customAccent=customAccent;
+      applySkin();
+      saveSkin();
+    },
+    onStoreError:()=>showToast("本机没有保存外观设置"),
+    onExternalAccent(values) {
+      state.skin.accent=values.accent||defaultAccent;
+      state.skin.customAccent=values.customAccent||DEFAULT_SKIN.customAccent;
+      applySkin();
+    },
+  });
+  $("liveTurnBox").addEventListener("click",e=>{
+    if(e.target.closest(".cc-working")){openSkinSheet();appearance.openShapes()}
+  });
+  titleHint=bindTitleHint($("newPromptInput"),$("ccNewTitle"),()=>namingEnabled);
+  new MutationObserver(ensureMobiusLoaderLoop).observe(document.documentElement, {
+    attributes: true, attributeFilter: ["data-motion", "data-theme"],
+  });
+
   window.matchMedia?.("(prefers-color-scheme: light)")?.addEventListener?.("change", () => {
     if (state.skin.mode === "system") {
       applySkin();
@@ -1126,12 +1062,41 @@ function apiGet(path) {
   return mobileApi.get(path);
 }
 
-function apiPost(path, body = {}) {
-  return mobileApi.post(path, body);
+function apiPost(path, body = {}, onProgress) {
+  return mobileApi.post(path, body, onProgress);
 }
 
 function recoverPendingCommands() {
-  void mobileApi.recover((receipt) => {
+  return mobileApi.recover((receipt, id) => {
+    if (unconfirmedLaunch?.id === id) {
+      const previous = unconfirmedLaunch;
+      unconfirmedLaunch = null;
+      $("launchWarning").hidden = true;
+      const threadId = receipt.result?.thread?.id || receipt.result?.threadId || receipt.result?.id;
+      if (receipt.state === "accepted" && threadId && !newLaunch && previous.matches()) {
+        const stillOpen = previous.current();
+        if (previous.note && previous.note === $("openingNote").value) {
+          saveOpeningNote(threadId, previous);
+          $("openingNote").value = "";
+          savedOpeningNote = null;
+          $("openingNoteBox").hidden = true;
+        }
+        if (stillOpen) {
+          const prompt = previous.text || (previous.prepared.images.length ? "请查看我上传的图片。" : "请查看我上传的附件。");
+          addPendingUserMessage(threadId, prompt, [], {
+            displayText: previous.text,
+            media: openingMedia(threadId, previous.prepared),
+          });
+        }
+        clearSubmittedDraft();
+        if (stillOpen) {
+          closeNewSheet();
+          scheduleRefreshThreads(50);
+          void openThread(threadId, { seedThread: { ...previous.seed, id: threadId, name: previous.title, turns: [] } });
+          return;
+        }
+      }
+    }
     if (receipt.state === "accepted") {
       showToast("已确认电脑收到先前的指令");
       scheduleRefreshThreads(100);
@@ -1261,9 +1226,8 @@ async function refreshQuotas({ force = false } = {}) {
       if (balanceQuery === handle) balanceQuery = null;
       displayQuotaSnapshot(data);
       const ds = quotaFor(state.quotas, "deepseek", activeProfile("deepseek"));
-      if (!force && showing() && readOnlyRefresh && ds?.canRefreshBalance &&
-          (!ds.credits || ds.stale) && Date.now() - state.lastBalanceReadAt > 60_000) {
-        void refreshQuotas({ force: true });
+      if (!force && showing() && balanceDue(ds, readOnlyRefresh) && Date.now() - state.lastBalanceReadAt > 60_000) {
+        return refreshQuotas({ force: true });
       }
       if (force && ds?.source === "dsh-snapshot" && ds.canRefreshBalance === undefined) {
         return "未取得新的 DeepSeek 余额，请稍后重试";
@@ -1315,7 +1279,7 @@ function renderQuotaTrigger() {
   const chatLabel = $("chatQuotaLabel");
   const chatDot = $("chatQuotaAlertDot");
   if (chatBtn && chatLabel && chatDot) {
-    const activeProv = state.activeThread?.provider || "";
+    const activeProv = state.activeThread?.provider || (showingOpening() ? newLaunch.provider : "");
     const curQ = quotaFor(state.quotas, activeProv, activeProfile(activeProv));
     let labelText = "额度";
     let tone = "";
@@ -1375,7 +1339,7 @@ function renderQuotaSheet() {
   const root = $("quotaCardsRoot");
   if (!root) return;
   const synced = Number(state.quotasUpdatedAt || 0);
-  $("quotaSyncTime").textContent = synced ? "最近同步 · " + new Date(synced < 1e12 ? synced * 1000 : synced).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : "等待同步";
+  $("quotaSyncTime").textContent = synced ? "列表更新 · " + new Date(synced < 1e12 ? synced * 1000 : synced).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : "等待同步";
   if (!$("balanceBackdrop").hidden) renderBalanceDetail();
   const orderedProviders = ["codex", "antigravity", "deepseek"];
   const cards = orderedProviders.map((prov) => {
@@ -1414,13 +1378,15 @@ function renderQuotaSheet() {
         const at = Number(q.credits?.updatedAt ?? q.updatedAt);
         const legacy = q.source === "dsh-snapshot" && q.canRefreshBalance === undefined;
         const pending = q.provider === "deepseek" && balanceQuery;
+        const veryOld = q.provider === "deepseek" && isOldBalance(q) &&
+          (!at || Date.now() - (at < 1e12 ? at * 1000 : at) >= 86400000);
         const syncNote = pending ? "正在查询 DeepSeek 余额…"
-          : legacy || isOldBalance(q) ? `未取得新余额 · ${balanceTime(at)}` : `最近同步 · ${balanceTime(at)}`;
+          : legacy || isOldBalance(q) ? `上次成功同步 · ${balanceTime(at)}` : `最近同步 · ${balanceTime(at)}`;
         return `
           <div class="quota-bucket">
             <div class="quota-amount-row">
-              <span class="quota-bucket-label">${escapeHtml(isOldBalance(q) || legacy ? "上次余额" : b.label || "账户余额")}</span>
-              <span class="quota-amount-val ${amtCls}">${escapeHtml(String(q.credits?.formatted || b.amountText || b.detail || "—").replace(/^¥-/, "−¥"))}</span>
+              <span class="quota-bucket-label">${escapeHtml(veryOld ? (pending ? "查询中" : "余额待刷新") : isOldBalance(q) || legacy ? "上次余额" : b.label || "账户余额")}</span>
+              <span class="quota-amount-val ${amtCls}">${veryOld ? "—" : escapeHtml(String(q.credits?.formatted || b.amountText || b.detail || "—").replace(/^¥-/, "−¥"))}</span>
             </div>
             <div class="quota-reset-line">${escapeHtml(syncNote)}</div>
           </div>
@@ -1490,25 +1456,25 @@ function getFileTypeMeta(filePath = "") {
   if (IMAGE_EXT_RE.test(clean)) return { kind: "image", ext, badge: extUpper, label: "图片", tone: "rose" };
   if (VIDEO_EXT_RE.test(clean)) return { kind: "video", ext, badge: extUpper, label: "视频", tone: "violet" };
   if (AUDIO_EXT_RE.test(clean)) return { kind: "audio", ext, badge: extUpper, label: "音频", tone: "teal" };
-  if (ext === "pdf") return { kind: "file", ext, badge: "PDF", label: "PDF 文档", tone: "red" };
-  if (/^(?:pptx?|key|odp|dps)$/.test(ext)) return { kind: "file", ext, badge: extUpper, label: "演示文稿", tone: "orange" };
-  if (/^(?:docx?|pages|odt|wps|rtf)$/.test(ext)) return { kind: "file", ext, badge: extUpper, label: "Word 文档", tone: "blue" };
-  if (/^(?:xlsx?|numbers|ods|et)$/.test(ext)) return { kind: "file", ext, badge: extUpper, label: "电子表格", tone: "green" };
-  if (/^(?:csv|tsv)$/.test(ext)) return { kind: "file", ext, badge: extUpper, label: "数据表", tone: "green" };
-  if (/^html?$/.test(ext)) return { kind: "file", ext, badge: "HTML", label: "交互网页", tone: "violet" };
-  if (/^mdx?$/.test(ext)) return { kind: "file", ext, badge: "MD", label: "Markdown 文档", tone: "slate" };
-  if (ext === "epub") return { kind: "file", ext, badge: "EPUB", label: "电子书", tone: "amber" };
-  if (/^(?:zip|rar|7z|tar|gz|tgz|bz2|xz)$/.test(ext)) return { kind: "file", ext, badge: extUpper, label: "压缩包", tone: "amber" };
-  if (ext === "hap") return { kind: "file", ext, badge: "HAP", label: "鸿蒙安装包", tone: "teal" };
-  if (ext === "apk") return { kind: "file", ext, badge: "APK", label: "Android 安装包", tone: "green" };
-  if (/^(?:ipa|exe|msi|dmg|deb|rpm)$/.test(ext)) return { kind: "file", ext, badge: extUpper, label: "安装包", tone: "teal" };
-  if (/^(?:json|jsonl|ya?ml|toml|xml|ini|conf|cfg|properties)$/.test(ext)) return { kind: "file", ext, badge: extUpper, label: "配置 / 数据", tone: "indigo" };
+  if (ext === "pdf") return { kind: "file", ext, badge: "PDF", label: "PDF 文档", tone: "red", glyph: "pdf" };
+  if (/^(?:ppt[xm]?|key|odp|dps)$/.test(ext)) return { kind: "file", ext, badge: extUpper, label: "演示文稿", tone: "orange", glyph: ext.startsWith("ppt") ? "powerpoint" : "slides" };
+  if (/^(?:doc[xm]?|pages|odt|wps|rtf)$/.test(ext)) return { kind: "file", ext, badge: extUpper, label: "Word 文档", tone: "blue", glyph: ext.startsWith("doc") ? "word" : "text" };
+  if (/^(?:xls[xm]?|numbers|ods|et)$/.test(ext)) return { kind: "file", ext, badge: extUpper, label: "电子表格", tone: "green", glyph: ext.startsWith("xls") ? "excel" : "table" };
+  if (/^(?:csv|tsv)$/.test(ext)) return { kind: "file", ext, badge: extUpper, label: "数据表", tone: "green", glyph: "table" };
+  if (/^html?$/.test(ext)) return { kind: "file", ext, badge: "HTML", label: "交互网页", tone: "orange", glyph: "code" };
+  if (/^mdx?$/.test(ext)) return { kind: "file", ext, badge: "MD", label: "Markdown 文档", tone: "slate", glyph: "markdown" };
+  if (ext === "epub") return { kind: "file", ext, badge: "EPUB", label: "电子书", tone: "amber", glyph: "book" };
+  if (/^(?:zip|rar|7z|tar|gz|tgz|bz2|xz)$/.test(ext)) return { kind: "file", ext, badge: extUpper, label: "压缩包", tone: "amber", glyph: "archive" };
+  if (ext === "hap") return { kind: "file", ext, badge: "HAP", label: "鸿蒙安装包", tone: "teal", glyph: "package" };
+  if (ext === "apk") return { kind: "file", ext, badge: "APK", label: "Android 安装包", tone: "green", glyph: "package" };
+  if (/^(?:ipa|exe|msi|dmg|deb|rpm)$/.test(ext)) return { kind: "file", ext, badge: extUpper, label: "安装包", tone: "teal", glyph: "package" };
+  if (/^(?:json|jsonl|ya?ml|toml|xml|ini|conf|cfg|properties)$/.test(ext)) return { kind: "file", ext, badge: extUpper, label: "配置 / 数据", tone: "indigo", glyph: "code" };
   if (/^(?:txt|log)$/.test(ext)) return { kind: "file", ext, badge: extUpper, label: "文本文档", tone: "slate" };
   if (/^(?:js|mjs|cjs|ts|tsx|jsx|py|sh|bash|zsh|ps1|bat|cmd|sql|go|rs|java|kt|kts|swift|vue|svelte|css|scss|less|c|cpp|cc|h|hpp|cs|rb|php|dart|ets|r|tex)$/.test(ext)) {
-    return { kind: "file", ext, badge: extUpper, label: "源码文件", tone: "indigo" };
+    return { kind: "file", ext, badge: extUpper, label: "源码文件", tone: "indigo", glyph: "code" };
   }
   if (/^(?:plecs|slx|mdl|kicad_pcb|kicad_sch|epro|dwg|dxf|step|stp|stl|obj|glb|gltf|psd|ai|sketch|fig|xd)$/.test(ext)) {
-    return { kind: "file", ext, badge: extUpper, label: "工程 / 设计", tone: "violet" };
+    return { kind: "file", ext, badge: extUpper, label: "工程 / 设计", tone: "violet", glyph: "design" };
   }
   return { kind: "file", ext, badge: extUpper, label: ext ? `${extUpper} 附件` : "附件文件", tone: "slate" };
 }
@@ -1632,15 +1598,11 @@ function buildMediaUrls(rawTarget, threadId, opts = {}) {
   const downloadUrl = `${rawUrl}&download=1`;
   const isRasterThumb = meta.kind === "image" && /\.(?:png|jpe?g|webp|gif)$/i.test(localPath);
   const previewUrl = isRasterThumb
-    ? `${connectionBase}/api/thread/image?threadId=${qThread}&path=${qPath}&w=1280`
+    ? `${connectionBase}/api/thread/image?threadId=${qThread}&path=${qPath}&pv=2&w=1280`
     : rawUrl;
   const normKeyPath = localPath.replace(/\\/g, "/").toLowerCase();
   return {
-    kind: meta.kind,
-    ext: meta.ext,
-    badge: meta.badge,
-    label: meta.label,
-    tone: meta.tone,
+    ...meta,
     filePath: localPath,
     lineAnchor: lineAnchor || null,
     previewUrl,
@@ -1651,6 +1613,51 @@ function buildMediaUrls(rawTarget, threadId, opts = {}) {
     verifyRequired: Boolean(opts.verifyRequired),
     key: `${meta.kind}:${normKeyPath}`,
   };
+}
+
+// Resolve structured file references before bare-path detection can stop at a
+// space. Only prose is eligible. Examples in code must remain literal.
+function rewriteCodexFiles(raw, replace, streaming = false) {
+  if (!raw.includes(":codex") && !(streaming && /:c(?:o(?:d(?:e)?)?)?$/.test(raw))) return raw;
+  const token = ":codex-file-citation";
+  const rows = raw.split("\n");
+  let fence = "";
+  return rows.map((row, index) => {
+    const marker = row.trimStart().match(/^(`{3,}|~{3,})/);
+    if (marker) {
+      if (!fence) fence = marker[1];
+      else if (marker[1].startsWith(fence) && !row.trim().slice(marker[1].length)) fence = "";
+      return row;
+    }
+    if (fence || !row.includes(":")) return row;
+    const last = streaming && index === rows.length - 1;
+    const tail = row.lastIndexOf(":");
+    if (last && tail < row.length - 1 && token.startsWith(row.slice(tail))) row = row.slice(0, tail);
+    if (!row.includes(token)) return row;
+    return row.replace(/`[^`\n]*`|::?codex-file-citation\{((?:[^"'}\n]|"[^"\n]*"|'[^'\n]*')*)\}|::?codex-file-citation\{.*$/g,
+      (full, attrs) => {
+        if (full.startsWith("`")) return full;
+        if (attrs == null) return last ? "" : "（文件引用不完整）";
+        const fields = new Map();
+        for (const m of attrs.matchAll(/(?:^|\s)([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+          fields.set(m[1], m[2] ?? m[3]);
+        }
+        let path = (fields.get("path") || "").trim();
+        if (/^[a-z]:\\\\/i.test(path)) path = path.replace(/\\\\/g, "\\");
+        const local = !/^[a-z][\w+.-]*:/i.test(path) || /^(?:[a-z]:[\\/]|file:\/\/\/)/i.test(path);
+        if (!local || /^[\\/]{2}/.test(path) || /[<>"`|\x00-\x1f]/.test(path) || !isLikelyLocalFileRef(path)) {
+          return "（文件不可预览）";
+        }
+        return replace(path, (fields.get("purpose") || "output") === "output");
+      });
+  }).join("\n");
+}
+
+function renderAgentReply(text, media, isStreaming = false) {
+  const promotedPaths = buildPromotedMediaPathSet(media);
+  const placed = new Set();
+  const md = renderMarkdown(text, { isStreaming, promotedPaths, media, placed });
+  return { md, rest: placed.size ? media.filter(item => !placed.has(item)) : media };
 }
 
 function extractMediaFromText(rawText, threadId) {
@@ -1704,11 +1711,14 @@ function extractMediaFromText(rawText, threadId) {
       nonUploadLines.push(line);
     }
   }
-  let prose = nonUploadLines.join("\n");
+  let prose = rewriteCodexFiles(nonUploadLines.join("\n"), (path, output) => {
+    if (output && !splitLocalFileAnchor(path).lineAnchor) push(path);
+    return " ";
+  }, true);
 
   // 1. Markdown 图片、媒体或本地可交付文件链接 ![alt](target) / [label](target)（源码/配置引用保留行内胶囊，不刷屏弹出底部附件卡）
   prose = prose.replace(MD_LINK_RE, (full, _bang = "", label = "", angleTarget = "", plainTarget = "") => {
-    const target = String(angleTarget || plainTarget || "").trim();
+    const target = markdownFileTarget(angleTarget || plainTarget);
     if (!isPlausibleMdLinkTarget(target, { fromAngle: Boolean(angleTarget) })) {
       return full;
     }
@@ -2208,6 +2218,37 @@ function hydrateGallery(gallery) {
   });
 }
 
+// Only the upper part of the sheet is visible. Keep each mark inside that
+// area even when the filename fits on a single line. No system fonts needed.
+const FILE_CARD_MARKS = {
+  word: "M10 22h5l3.4 14L22 22h4l3.6 14L33 22h5l-5.8 20h-5L24 29l-3.2 13h-5Z",
+  pdf: "M9 26h5a4.2 4.2 0 0 1 0 8.4h-2.2V38H9Zm2.8 2.4V32h2a1.8 1.8 0 0 0 0-3.6ZM20 26h4.4c7.5 0 7.5 12 0 12H20Zm2.8 2.4v7.2h1.4c4 0 4-7.2 0-7.2ZM32 26h8v2.5h-5.2V31h4.6v2.5h-4.6V38H32Z",
+  powerpoint: "M17 22h8.1c10.2 0 10.2 13.6 0 13.6h-3.5V42H17Zm4.6 3.8v6h3.2c4.4 0 4.4-6 0-6Z",
+  slides: "M11 22h26v16H25.5v3H30v2H18v-2h4.5v-3H11Zm10 3v10l8-5Z",
+  excel: "M14.5 22h5.6l4 6.7 4-6.7h5.4l-6.6 9.8 6.9 10.2h-5.7L24 35l-4.2 7h-5.6l6.9-10.2Z",
+  table: "M12 23h24v18H12Zm2.5 5v4H21v-4Zm9 0v4h10v-4Zm-9 6v4.5H21V34Zm9 0v4.5h10V34Z",
+  archive: "M20 0h4v4h-4Zm4 4h4v4h-4Zm-4 4h4v4h-4Zm4 4h4v4h-4Zm-4 4h4v4h-4Zm4 4h4v4h-4Zm-4 4h8l2 13a3 3 0 0 1-3 3h-6a3 3 0 0 1-3-3Zm1.4 9-.4 4h6l-.4-4Z",
+  markdown: "M9 39V25h3.6l4.1 6.3 4.1-6.3H24v14h-3.4v-8.3l-4 6-4.2-6V39Zm22-14h3.5v7h4.6l-6.4 7-6.4-7H31Z",
+  code: "m16 25 2 2-5 5 5 5-2 2-7-7Zm16 0 7 7-7 7-2-2 5-5-5-5Zm-7-3h3l-5 20h-3Z",
+  package: "M12 22h24v20H12Zm10.5 3v7l-3-3-2 2L24 38l6.5-7-2-2-3 3v-7Z",
+  book: "M11 23q6-2 12 1v18q-6-3-12-1Zm26 0q-6-2-12 1v18q6-3 12-1Z",
+  design: "m24 20 12 6-12 6-12-6Zm-12 9 11 5.5V45l-11-5.5Zm24 0-11 5.5V45l11-5.5Z",
+  text: "M12 23h24v3H12Zm0 7h24v3H12Zm0 7h16v3H12Z",
+};
+
+function renderFileCardGlyph(item) {
+  const meta = item.ext && item.tone ? item : getFileTypeMeta(item.filePath || item.name);
+  const mark = Object.hasOwn(FILE_CARD_MARKS, meta.glyph) ? FILE_CARD_MARKS[meta.glyph] : FILE_CARD_MARKS.text;
+  return `<span class="doc-glyph tone-${escapeHtml(meta.tone)}" aria-hidden="true">
+    <svg viewBox="0 0 48 88" fill="currentColor">
+      <path d="M6 0h26q2 0 3.5 1.5l11 11Q48 14 48 16v72H0V6a6 6 0 0 1 6-6Z"/>
+      <path fill="#000" opacity=".1" d="M34 2l14 14v13L35 16q-1-1-1-4Z"/>
+      <path fill="#fff" opacity=".52" d="M33 .1q1.3.2 2.5 1.4l11 11q1.2 1.2 1.4 2.5H38a5 5 0 0 1-5-5Z"/>
+      <path fill="#fff" fill-rule="evenodd" d="${mark}"/>
+    </svg>
+  </span>`;
+}
+
 function renderMediaCardsHtml(mediaItems, batchId = "") {
   if (!Array.isArray(mediaItems) || !mediaItems.length) return "";
   const visualItems = mediaItems.filter((it) => it.kind === "image" || it.kind === "video");
@@ -2274,7 +2315,7 @@ function renderMediaCardsHtml(mediaItems, batchId = "") {
       return `
         <div class="file-card${unavailCls}" ${safeProbe ? `data-probe-url="${safeProbe}"` : ""} data-file-label="${escapeHtml(label)}" data-verify-required="${item.verifyRequired ? "1" : "0"}"${probedAttr}>
           <button type="button" class="file-card-main" data-file-preview-path="${safePath}" data-file-preview-name="${safeName}" ${item.lineAnchor ? `data-file-preview-line="${item.lineAnchor}"` : ""} title="预览 ${safeTitle}" aria-label="预览 ${safeTitle}">
-            <span class="doc-glyph">${icon("file",22)}</span>
+            ${renderFileCardGlyph(item)}
             <span class="file-card-info">
               <span class="file-card-name">${safeTitle}</span>
               <span class="file-card-meta">${escapeHtml(subText)}</span>
@@ -2428,7 +2469,21 @@ function probeFile(url, batch, path) {
   return job;
 }
 
+function hydrateRichContent(root) {
+  if (!root?.querySelector?.("[data-math], [data-mermaid-block]")) return;
+  void import("./mobile-rich.js?v=0feee6ac099d")
+    .then(m => m.hydrateRichContent(root, scrollChatToBottomIfAuto))
+    .catch(() => {
+      for (const el of root.querySelectorAll("[data-math]")) el.dataset.mathState = "error";
+      for (const el of root.querySelectorAll("[data-mermaid-block]")) {
+        el.querySelector("[data-mermaid-stage]").hidden = true;
+        el.querySelector("pre").hidden = false;
+      }
+    });
+}
+
 function hydrateAttachmentCards(root) {
+  hydrateRichContent(root);
   if (!root || typeof fetch !== "function") return;
   for (const gallery of root.querySelectorAll(".gallery")) hydrateGallery(gallery);
   const nodes = Array.from(root.querySelectorAll("[data-probe-url]"));
@@ -2824,6 +2879,7 @@ function renderFilePreviewBody() {
       ? `<div class="file-viewer-banner"><span>文件较大，仅展示前 ${escapeHtml(formatAttachBytes(256 * 1024))}（完整内容请点右上角「下载」）</span></div>`
       : "";
     bodyEl.innerHTML = `${truncBanner}<div class="file-viewer-md msg-agent">${renderMarkdown(meta.content || "", { isStreaming: false })}</div>`;
+    hydrateRichContent(bodyEl);
     return;
   }
 
@@ -2876,7 +2932,7 @@ async function openFilePreviewModal(rawPath, { name = "", lineAnchor = null, thr
 
   if (metaGuess.kind === "image") {
     const isRaster = /\.(?:png|jpe?g|webp|gif)$/i.test(localPath);
-    const prevUrl = isRaster ? `${connectionBase}/api/thread/image?threadId=${qThread}&path=${qPath}&w=1280` : rawUrl;
+    const prevUrl = isRaster ? `${connectionBase}/api/thread/image?threadId=${qThread}&path=${qPath}&pv=2&w=1280` : rawUrl;
     openLightbox(prevUrl, downloadUrl, displayName);
     return;
   }
@@ -2913,12 +2969,8 @@ async function openFilePreviewModal(rawPath, { name = "", lineAnchor = null, thr
     htmlFullContent: "",
   };
   modal.hidden = false;
-  if (wasHidden && history.state?.view === "chat" && history.state?.modal !== "filePreview") {
-    history.pushState(
-      { view: "chat", threadId: state.activeThreadId || cleanThreadId, modal: "filePreview" },
-      "",
-      window.location.href,
-    );
+  if (wasHidden && (history.state?.view === "chat" || (focusDesk?.enabled() && history.state?.view === "home")) && history.state?.modal !== "filePreview") {
+    sheetNavigation.visit({ ...history.state, modal: "filePreview" }, window.location.href);
   }
 
   const refWithLine = finalLine ? `${localPath}#L${finalLine}` : localPath;
@@ -3058,7 +3110,7 @@ function isMobileUnpreviewableLine(line, promotedPaths = null) {
   // 2. 整行是纯 Markdown 本地文件链接，且下方已有对应附件卡片（避免正文与底部附件卡双重重复）
   const linkMatch = unwrapped.match(/^\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|((?:\([^()\n]*\)|(?!\]\()[^()\n])+?))(?:\s+"[^"\n]*")?\s*\)$/);
   if (linkMatch) {
-    const target = String(linkMatch[1] || linkMatch[2] || "").trim();
+    const target = markdownFileTarget(linkMatch[1] || linkMatch[2]);
     if (isPlausibleMdLinkTarget(target, { fromAngle: Boolean(linkMatch[1]) }) && isPromotedTarget(target)) {
       return true;
     }
@@ -3219,9 +3271,20 @@ function renderInlineMarkdown(text, opts = {}) {
     return stash(`<code${breakCls}>${formatBreakableCodeHtml(display)}</code>`);
   });
 
+  // Preserve TeX before underscores, links and emphasis get parsed. Do not
+  // match escaped dollar signs or join separate prices into one expression.
+  if (raw.includes("\\(") || raw.includes("$") || raw.includes("\\[")) {
+    raw = raw.replace(/(?<!\\)\\\((.+?)\\\)|(?<!\\)\\\[(.+?)\\\]|(?<![\\$])\$\$(.+?)\$\$(?!\$)|(?<![\\$])\$(?![\s$])((?:\\\$|[^$\n])+?)(?<![\s\\])\$(?![\d$])/g,
+      (all, paren, bracket, display, dollar) => {
+        const expr = paren ?? bracket ?? display ?? dollar;
+        if (!expr || expr.includes("\u0000") || (dollar && /^\d[\d.,]*$/.test(dollar))) return all;
+        return stash(mathMarkup(expr));
+      });
+  }
+
   // 2 & 3. Markdown 图片与链接：图片移除（下方卡片直接预览）；http(s) 保留外链；本地文件/文件夹转为可点击胶囊（支持含空格与括号路径）
   raw = raw.replace(MD_LINK_RE, (full, bang, label, angleTarget, plainTarget) => {
-    const target = String(angleTarget || plainTarget || "").trim();
+    const target = markdownFileTarget(angleTarget || plainTarget);
     if (!isPlausibleMdLinkTarget(target, { fromAngle: Boolean(angleTarget) })) {
       return full;
     }
@@ -3517,7 +3580,7 @@ function isMdBlockBoundary(lines, index, promotedPaths = null) {
   if (MD_HEADING_RE.test(line)) return true;
   if (/^\s*>/.test(line)) return true;
   if (MD_LIST_START_RE.test(line)) return true;
-  if (/^\s*\$\$/.test(line)) return true;
+  if (/^\s*(?:\$\$|\\\[)/.test(line)) return true;
   if (/^\s*<details(?:\s+open)?>\s*$/i.test(line)) return true;
   if (line.includes("|") && parseMdTableAlignments(lines[index + 1])) return true;
   if (
@@ -3529,6 +3592,48 @@ function isMdBlockBoundary(lines, index, promotedPaths = null) {
     return true;
   }
   return false;
+}
+
+function mathMarkup(tex, block = false) {
+  const kind = block ? "block" : "inline";
+  const tag = block ? "div" : "span";
+  return `<${tag} class="md-math-${kind}" data-math="${kind}">${escapeHtml(tex.trim())}</${tag}>`;
+}
+
+function mathBlockAt(lines, index, streaming) {
+  const line = lines[index].trim();
+  const close = line.startsWith("\\[") ? "\\]" : line.startsWith("$$") ? "$$" : "";
+  if (!close) return null;
+  const body = [];
+  for (let i = index; i < lines.length; i++) {
+    const row = i === index ? line.slice(2) : lines[i].trimEnd();
+    if (i !== index && (MD_FENCE_OPEN_RE.test(row) || MD_HEADING_RE.test(row) || row.trimStart().startsWith("\\["))) return null;
+    const end = row.indexOf(close);
+    if (end >= 0) {
+      if (row.slice(end + 2).trim()) return null;
+      body.push(row.slice(0, end));
+      const tex = body.join("\n").trim();
+      return tex ? { html: mathMarkup(tex, true), next: i + 1 } : null;
+    }
+    body.push(row);
+  }
+  return streaming ? { html: '<div data-math-pending>正在接收公式…</div>', next: lines.length } : null;
+}
+
+function mermaidMarkup(code) {
+  return `<div class="code-block mobile-diagram" data-mermaid-block="1" data-mermaid-view="diagram">
+    <div class="code-head">
+      <span class="code-lang">图表</span>
+      <div class="code-actions">
+        <button type="button" class="code-action-btn" data-mermaid-zoom hidden>放大</button>
+        <button type="button" class="code-action-btn" data-mermaid-toggle hidden>源码</button>
+        <button type="button" class="copy-code-btn" data-copy-code="1">${MD_COPY_ICON_SVG}<span>复制</span></button>
+      </div>
+    </div>
+    <div data-mermaid-stage>正在绘制图表…</div>
+    <div data-mermaid-error hidden></div>
+    <pre class="md-mermaid-source" hidden><code>${escapeHtml(code)}</code></pre>
+  </div>`;
 }
 
 function renderMdCodeBlockHtml(langRaw, codeRaw, { isStreaming = false } = {}) {
@@ -3586,8 +3691,18 @@ function stripAgentInternalMarkup(raw, { allowIncomplete = false } = {}) {
   return segments.join("").replace(/\n{3,}/g, "\n\n").trim();
 }
 
-function renderMarkdown(raw, { isStreaming = false, depth = 0, promotedPaths = null } = {}) {
-  const src = stripAgentInternalMarkup(raw, { allowIncomplete: isStreaming })
+function renderMarkdown(raw, { isStreaming = false, depth = 0, promotedPaths = null, media = [], placed = null } = {}) {
+  const files = new Map();
+  const clean = stripAgentInternalMarkup(raw, { allowIncomplete: isStreaming });
+  const src = rewriteCodexFiles(clean, (path, output) => {
+    const link = `[](<${path}>)`;
+    if (output && placed) {
+      const key = "file:" + normalizeLocalMediaPath(path).replace(/\\/g, "/").toLowerCase();
+      const item = media.find(f => f.key === key);
+      if (item) files.set(link, item);
+    }
+    return link;
+  }, isStreaming)
     .replace(/<!--\s*GOAL_COMPLETE\s*-->/g, "")
     .replace(/\r\n?/g, "\n")
     .trim();
@@ -3600,6 +3715,17 @@ function renderMarkdown(raw, { isStreaming = false, depth = 0, promotedPaths = n
   while (i < lines.length) {
     const line = lines[i];
     const trimmed = line.trim();
+
+    // Keep a standalone output under its own heading, even before a long table.
+    const card = files.get(trimmed);
+    if (card) {
+      if (!placed.has(card)) {
+        html.push(renderMediaCardsHtml([card]));
+        placed.add(card);
+      }
+      i += 1;
+      continue;
+    }
 
     // 1. 空行或已被下方附件卡片替代的纯图片/纯附件链接行
     if (!trimmed || isMobileUnpreviewableLine(trimmed, promotedPaths)) {
@@ -3617,40 +3743,25 @@ function renderMarkdown(raw, { isStreaming = false, depth = 0, promotedPaths = n
       const codeLines = [];
       const closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
       i += 1;
-      while (i < lines.length) {
-        if (closeRe.test(lines[i])) {
-          i += 1;
-          break;
-        }
-        codeLines.push(lines[i]);
-        i += 1;
+      while (i < lines.length && !closeRe.test(lines[i])) {
+        codeLines.push(lines[i++]);
       }
-      html.push(renderMdCodeBlockHtml(codeLang, codeLines.join("\n"), { isStreaming }));
+      const closed = i < lines.length;
+      if (closed) i += 1;
+      const code = codeLines.join("\n");
+      if (codeLang.toLowerCase() === "mermaid" && (closed || isStreaming)) {
+        html.push(closed ? mermaidMarkup(code) : '<div data-math-pending>正在接收图表…</div>');
+      } else {
+        html.push(renderMdCodeBlockHtml(codeLang, code, { isStreaming }));
+      }
       continue;
     }
 
-    // 3. 块级数学公式 ($$ ... $$)
-    const singleMath = line.match(/^\s*\$\$(.+?)\$\$\s*$/);
-    if (singleMath) {
-      html.push(`<div class="md-math-block">${escapeHtml(singleMath[1].trim())}</div>`);
-      i += 1;
+    const formula = mathBlockAt(lines, i, isStreaming);
+    if (formula) {
+      html.push(formula.html);
+      i = formula.next;
       continue;
-    }
-    if (/^\s*\$\$\s*$/.test(line)) {
-      const mathLines = [];
-      let closedAt = -1;
-      for (let j = i + 1; j < lines.length; j += 1) {
-        if (/^\s*\$\$\s*$/.test(lines[j])) {
-          closedAt = j;
-          break;
-        }
-        mathLines.push(lines[j]);
-      }
-      if (closedAt >= 0) {
-        html.push(`<div class="md-math-block">${escapeHtml(mathLines.join("\n").trim())}</div>`);
-        i = closedAt + 1;
-        continue;
-      }
     }
 
     // 4. 安全 <details> 折叠块
@@ -4998,7 +5109,7 @@ function setConnDot(status) {
 
 function persistThreadList() {
   try {
-    localStorage.setItem(THREADS_CACHE_KEY, JSON.stringify([...state.threads].sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned)).slice(0, 60)));
+    localStorage.setItem(THREADS_CACHE_KEY, JSON.stringify([...state.threads].sort(compareFollowOrder).slice(0, 60)));
   } catch {}
 }
 
@@ -5033,10 +5144,50 @@ async function saveThreadTitle(threadId, name) {
   else scheduleRefreshThreads(120);
 }
 
+const recentRestoreKey = "cantor-archive-restored-v1" + connectionBase;
+const recentRestores = new Map();
+let olderConversations = [];
+let restoredIndexLoaded = false;
+try {
+  for (const [id, at] of JSON.parse(localStorage.getItem(recentRestoreKey) || "[]")) {
+    if (typeof id === "string" && Number.isFinite(at) && Date.now() - at < idleArchiveMs) recentRestores.set(id, at);
+  }
+} catch {}
+
+function rememberRestore(id) {
+  const now = Date.now();
+  for (const [key, at] of recentRestores) if (now - at >= idleArchiveMs) recentRestores.delete(key);
+  recentRestores.set(id, now);
+  try { localStorage.setItem(recentRestoreKey, JSON.stringify([...recentRestores])); } catch {}
+}
+
+function autoArchived(t, now = Date.now()) {
+  return isIdleConversation(t, now, recentRestores.get(t.id)) && canArchive(t) &&
+    !chatDrafts.has(t.id) && !heldDrafts.has(t.id) && state.lockConflict?.threadId !== t.id;
+}
+
+function conversationList(archived) {
+  const now = Date.now();
+  if (!archived) return state.threads.filter(t => !autoArchived(t, now));
+  const all = new Map(olderConversations.map(t => [t.id, t]));
+  for (const t of state.threads) {
+    const indexed = all.get(t.id);
+    if (!indexed || isThreadRunning(t) || Number(t.updatedAt) >= Number(indexed.updatedAt)) all.set(t.id, t);
+  }
+  const result = new Map(state.archivedThreads.map(t => [t.id, t]));
+  for (const t of all.values()) {
+    if (!result.has(t.id) && autoArchived(t, now)) {
+      result.set(t.id, { ...t, archived: true, autoArchived: true });
+    }
+  }
+  return [...result.values()];
+}
+
 function findConversation(id) {
   return (state.activeThread?.id === id && state.activeThread)
     || state.threads.find((t) => t.id === id)
-    || state.archivedThreads.find((t) => t.id === id);
+    || state.archivedThreads.find((t) => t.id === id)
+    || olderConversations.find((t) => t.id === id);
 }
 
 function canArchive(t) {
@@ -5048,7 +5199,7 @@ function canArchive(t) {
 let listRevision = 0;
 let archiveRequest = 0;
 const flagVersions = new Map();
-const threadFlagKeys = ["pinned", "archived", "followUp", "followUpNote"];
+const threadFlagKeys = ["pinned", "archived", "followUp", "followUpNote", "followUpUpdatedAt"];
 
 function copyThreadFlags(to, from) {
   if (!from || to?.id !== from.id) return;
@@ -5062,18 +5213,20 @@ function applyThreadFlags(id, prefs) {
     if (typeof prefs[key] === "boolean") patch[key] = prefs[key];
   }
   if (typeof prefs.followUpNote === "string") patch.followUpNote = prefs.followUpNote;
+  if (Number.isFinite(prefs.followUpUpdatedAt)) patch.followUpUpdatedAt = prefs.followUpUpdatedAt;
   if (!Object.keys(patch).length) return;
 
   const row = state.threads.find((t) => t.id === id) || state.archivedThreads.find((t) => t.id === id);
   const cached = state.threadCache.get(id)?.data;
   const targets = [row, state.activeThread, cached?.thread || cached].filter((t) => t?.id === id);
   if (!targets.some((t) => Object.keys(patch).some((key) => t[key] !== patch[key]))) return;
+  if (targets.some(t => isFollowing(t) && !isFollowing({ ...t, ...patch }))) rememberRestore(id);
   flagVersions.set(id, ++listRevision);
   for (const target of targets) Object.assign(target, patch);
   if (patch.archived !== undefined) {
     state.threads = state.threads.filter((t) => t.id !== id);
     state.archivedThreads = state.archivedThreads.filter((t) => t.id !== id);
-    if (row) (patch.archived ? state.archivedThreads : state.threads).push(row);
+    if (row && (patch.archived || isHomeConversation(row))) (patch.archived ? state.archivedThreads : state.threads).push(row);
   }
   persistThreadList();
   try {
@@ -5091,17 +5244,27 @@ function applyThreadFlags(id, prefs) {
 async function changeConversation(threadId, action, enabled) {
   if (action === "name") {
     await saveThreadTitle(threadId, enabled);
+    rememberRestore(threadId);
+    renderThreadList();
     return "会话已重命名";
   }
   const before = flagVersions.get(threadId);
   let result, message;
-  if (action === "pin") {
-    result = await apiPost("/api/thread/pin", { threadId, pinned: enabled });
-    message = enabled ? "已置顶到当前分组" : "已取消置顶";
-  } else if (action === "follow") {
-    result = await apiPost("/api/thread/followup", { threadId, followUp: enabled, autoSummarize: false });
-    message = enabled ? "已标为待跟进" : "已取消跟进";
+  if (action === "follow") {
+    result = await saveFollow((route, body) => apiPost("/api/thread/" + route, body),
+      threadId, findConversation(threadId), { followUp: enabled, autoSummarize: false });
+    message = enabled ? "已标为待跟进" : "已取消待跟进";
   } else if (action === "archive") {
+    const autoRow = findConversation(threadId);
+    if (!enabled && autoRow && !autoRow.archived && !state.archivedThreads.some(t => t.id === threadId)) {
+      // This is a view-only archive. Do not send an unarchive to an engine
+      // which never archived this thread.
+      rememberRestore(threadId);
+      if (!state.threads.some(t => t.id === threadId)) state.threads.push(autoRow);
+      persistThreadList();
+      renderThreadList();
+      return "已恢复到会话列表";
+    }
     if (enabled) {
       const active = await apiGet("/api/thread/activity?id=" + encodeURIComponent(threadId));
       if (active?.live !== false || active.pendingCount || active.queuedCount || active.queuedTurns?.length ||
@@ -5113,10 +5276,11 @@ async function changeConversation(threadId, action, enabled) {
       { threadId, archived: enabled, onlyIfIdle: true });
     message = enabled ? "已归档，可从「已归档」恢复" : "已恢复到会话列表";
   }
-  const key = { pin: "pinned", follow: "followUp", archive: "archived" }[action];
+  const key = { follow: "followUp", archive: "archived" }[action];
   if (!result?.ok || result.threadId !== threadId || result[key] !== enabled) {
     throw new Error("没有收到操作确认，请刷新后核对");
   }
+  if (action !== "archive" || !enabled) rememberRestore(threadId);
   const current = findConversation(threadId);
   if (before === flagVersions.get(threadId) || current?.[key] === enabled) applyThreadFlags(threadId, result);
   else if (state.showArchived) void readArchivedThreads();
@@ -5132,13 +5296,16 @@ async function readArchivedThreads() {
   state.archiveLoading = true;
   renderThreadList();
   try {
-    const data = await apiGet("/api/threads?archived=1&limit=300");
+    const history = await readConversationIndex(apiGet, () => archiveRequest !== request || !state.showArchived);
     if (archiveRequest !== request || !state.showArchived) return;
     if (version !== listRevision) return void readArchivedThreads();
-    state.archivedThreads = (data.threads || []).filter((t) => t.archived && ALLOWED_PROVIDERS.has(t.provider));
-    for (const t of state.archivedThreads) {
+    olderConversations = [];
+    state.archivedThreads = [];
+    for (const t of history) {
+      if (!isHomeConversation(t)) continue;
       threadTitles.apply(t, titleVersion);
       desktopSessions.apply(t);
+      (t.archived ? state.archivedThreads : olderConversations).push(t);
     }
   } catch {
     if (archiveRequest === request) state.archiveError = "无法读取已归档的会话";
@@ -5151,11 +5318,12 @@ async function readArchivedThreads() {
 }
 
 function setArchiveView(value) {
+  $("focusToggle").hidden = Boolean(value);
   if (state.showArchived === value) return;
   state.showArchived = value;
   $("conversationHeading").textContent = value ? "已归档" : "Cantor";
   $("homeView").classList.toggle("archive-view", value);
-  $("homeFooter").hidden = value;
+  motion?.shift($("threadListRoot"), value ? 1 : -1);
   $("archiveBack").hidden = !value;
   $("threadQuery").value = "";
   $("homeSearch").hidden = true;
@@ -5163,7 +5331,8 @@ function setArchiveView(value) {
   $("archiveViewBtn").setAttribute("aria-label", value ? "返回会话" : "已归档");
   $("archiveViewLabel").textContent = value ? "返回" : "已归档";
   $("archiveViewBtn").title = value ? "返回会话" : "已归档";
-  $("newTaskFab").hidden = value;
+  if (value || focusDesk?.onBoard()) $("homeSessions").removeAttribute("aria-current");
+  else $("homeSessions").setAttribute("aria-current", "page");
   $("threadListScroll").scrollTop = 0;
   if (value) void readArchivedThreads();
   else {
@@ -5174,43 +5343,48 @@ function setArchiveView(value) {
 }
 
 
+const groupPrefsKey = "cantor-home-groups-v1" + connectionBase;
+let groupMode = "workspace";
+let projectAliases = {};
+const workspaceFolds = new Map();
+const expandedHistory = new Set();
+const searchFolds = new Set();
+try {
+  const saved = JSON.parse(localStorage.getItem(groupPrefsKey) || "{}");
+  if (saved?.mode === "status") groupMode = "status";
+  if (Array.isArray(saved?.folds)) {
+    for (const pair of saved.folds) {
+      if (Array.isArray(pair) && typeof pair[0] === "string" && typeof pair[1] === "boolean") workspaceFolds.set(...pair.slice(0, 2));
+    }
+  }
+} catch {}
+
+function saveGroupPrefs() {
+  try {
+    localStorage.setItem(groupPrefsKey, JSON.stringify({mode: groupMode, folds: [...workspaceFolds].slice(-256)}));
+  } catch {}
+}
+
+function redrawWorkspace(button) {
+  const key = button.dataset.workspace;
+  const y = button.getBoundingClientRect().top;
+  const list = $("threadListScroll");
+  renderThreadList();
+  const next = Array.from(list.querySelectorAll("[data-workspace]")).find(el => el.dataset.workspace === key);
+  if (next) {
+    list.scrollTop += next.getBoundingClientRect().top - y;
+    next.focus({ preventScroll: true });
+    motion?.unfold(next);
+  }
+}
+
 const collapsedGroups = new Set();
-const previewPairs = new Map();
 const mutedKey = "cantor-phone-muted-v1" + connectionBase;
 const mutedThreads = new Set();
 try {
   const saved = JSON.parse(localStorage.getItem(mutedKey) || "[]");
   if (Array.isArray(saved)) saved.filter(id => typeof id === "string").forEach(id => mutedThreads.add(id));
 } catch {}
-
-// Reuse only a reviewed batch from the latest turn. Never fetch a transcript
-// for a list tile, or persist links to a private preview in local storage.
-function rememberReviewedPair() {
-  const t = state.activeThread;
-  if (!t?.id || !t.turns?.length) return;
-  const stream = $("chatStream");
-  previewPairs.delete(t.id);
-  if (stream.__finalTurnId !== t.turns.at(-1)?.id || !stream.__finalTurnId ||
-      state.lastRenderedStreamThreadId !== t.id) return;
-  // Only galleries in the last rendered turn belong in the inbox preview.
-  const galleries = stream.querySelectorAll(`:scope > :nth-child(n+${stream.__finalStart + 1}) .gallery`);
-  const album = galleries[galleries.length - 1]?._album;
-  const pair = album?.buttons?.slice(0, 2).map(b => b.querySelector("img"));
-  if (pair?.length !== 2 || pair.some(img => !img?.complete || !img.naturalWidth)) return;
-  const urls = pair.map(img => img.dataset.thumb);
-  if (urls.some(url => !url || url.length > 4096 || !url.startsWith(connectionBase + "/api/"))) return;
-  previewPairs.set(t.id, { urls, updated: t.updatedAt, turn: t.turns.at(-1)?.id });
-  if (previewPairs.size > 8) previewPairs.delete(previewPairs.keys().next().value);
-}
-
-function homePreview(t, group) {
-  const pair = previewPairs.get(t.id);
-  if (group.key !== "waiting" || !pair || pair.updated !== t.updatedAt ||
-      (t.lastTurnId && t.lastTurnId !== pair.turn)) return "";
-  return `<span class="home-preview">${pair.urls.map((url, i) =>
-    `<span><img decoding="async" loading="lazy" alt="第 ${i + 1} 张" src="${escapeHtml(url)}" /><b>0${i + 1}</b></span>`
-  ).join("")}</span>`;
-}
 
 function homeTime(t, group) {
   const start = group.key === "running" && (state.liveStartedAtByThread.get(t.id) || Number(t.startedAt) * 1000);
@@ -5253,7 +5427,11 @@ function flipTheme() {
 }
 
 function openHomeActions() {
-  $("archiveStat").textContent = state.archivedThreads.length ? state.archivedThreads.length + " 个会话" : "";
+  $("groupView").hidden = state.showArchived;
+  for (const btn of $("groupView").querySelectorAll("[data-group-mode]")) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.groupMode === groupMode));
+  }
+  $("archiveStat").textContent = state.showArchived ? "" : "闲置 3 天自动归档";
   $("quotaStat").textContent = $("quotaAlertDot").hidden ? "" : "有提醒";
   $("noticeStat").textContent = state.unreadNoticeCount ? "有未读提醒" : "";
   $("connectionStat").textContent = state.sseConnected ? "已连接" : "正在重连";
@@ -5303,13 +5481,73 @@ function chooseWorkspace(path) {
   closeActionSheet();
 }
 
+// Use separate single-shot inputs so capture never affects the gallery
+// or the multi-file picker. A delayed result belongs only to its origin.
+const preparedPhotos = new WeakMap();
+
+// Give the chat a paint opportunity before a large decode, FileReader or
+// JSON serialization. A backgrounded WebView may suspend animation frames.
+function afterChatPaint() {
+  if (document.hidden || typeof requestAnimationFrame !== "function") return Promise.resolve();
+  return new Promise(resolve => {
+    let raf;
+    const fallback = setTimeout(finish, 80);
+    function finish() {
+      clearTimeout(fallback);
+      cancelAnimationFrame(raf);
+      resolve();
+    }
+    raf = requestAnimationFrame(() => { raf = requestAnimationFrame(finish); });
+  });
+}
+
+function prepareSelectedPhoto(file) {
+  if (preparedPhotos.has(file)) return preparedPhotos.get(file);
+  const pending = afterChatPaint().then(() => compressImageToBlob(file)).catch(() => null);
+  preparedPhotos.set(file, pending);
+  return pending;
+}
+
+function takePhoto(scope) {
+  if (scope !== "new" && scope !== "chat") return;
+  const bridge = window.HarmonyBridge;
+  if (bridge && typeof bridge.getActiveLabel === "function" && typeof bridge.supportsCameraCapture !== "function") {
+    showToast("直接拍照请更新到 1.2.1，当前可从「照片」选择。", 4200);
+    return;
+  }
+  if (getAttachList(scope).length >= 10) return showToast("最多同时添加 10 个附件");
+  const field = $(scope + "CameraInput");
+  const thread = state.activeThreadId;
+  const view = viewVersion;
+  const task = newTaskVersion;
+  field.value = "";
+  field.onchange = () => {
+    const photo = field.files?.[0];
+    field.value = "";
+    field.onchange = null;
+    if (!photo) return;
+    if (view !== viewVersion || (scope === "chat"
+      ? !thread || thread !== state.activeThreadId || $("chatView").hidden
+      : task !== newTaskVersion || $("newSheetBackdrop").hidden)) {
+      return showToast("会话已切换，未添加这张照片");
+    }
+    if (!photo.size || !(/^image\//i.test(photo.type) || /\.(jpe?g|png|heic|webp)$/i.test(photo.name))) {
+      return showToast("没有读到有效照片，请重新拍摄");
+    }
+    void addAttachments(scope, [photo], { camera: true });
+  };
+  field.oncancel = () => { field.onchange = null; };
+  try { field.click(); }
+  catch {
+    field.onchange = null;
+    showToast("无法打开相机，请从「照片」选择");
+  }
+}
+
 function openAttachments(scope) {
   $("chatWechatImportChip").hidden = scope !== "chat";
   $("newWechatImportBtn").hidden = scope !== "new";
-  const perm = $("choosePermission");
-  perm.dataset.pickMode = scope + "-perm";
   actionSheet("attachment", "添加到对话", scope);
-  syncPermissionButtons(controlContext(scope));
 }
 
 function syncPermissionButtons(ctx) {
@@ -5342,15 +5580,32 @@ async function pasteIntoComposer(scope) {
 
 function bindDuskActions(menu) {
   renderIcons(document);
-  bindDictation();
   bindComposerSizing();
   $("homeMenuBtn").onclick = openHomeActions;
+  const scrollHome = () => {
+    const board = $("focusBoard");
+    const list = board.hidden || state.showArchived ? $("threadListScroll") : board;
+    const calm = document.documentElement.dataset.motion === "reduce" || matchMedia("(prefers-reduced-motion: reduce)").matches;
+    list.scrollTo({ top: 0, behavior: calm ? "instant" : "smooth" });
+    if (list !== board && !state.showArchived && !$("threadListRoot").children.length) {
+      void refreshThreads({ silent: true });
+    }
+  };
+  $("listStart").onclick = scrollHome;
+  $("homeSessions").onclick = () => {
+    if (!$("homeSearch").hidden) $("cancelSearch").click();
+    if (focusDesk?.onBoard()) $("focusSwitch").click();
+    if (state.filter !== "all") document.querySelector('#homeView [data-filter="all"]').click();
+    if (state.showArchived) $("archiveBack").click();
+    else scrollHome();
+  };
   $("archiveBack").onclick = () => $("archiveViewBtn").click();
   $("searchBtn").onclick = () => {
     $("homeSearch").hidden = false;
     $("threadQuery").focus();
   };
   $("threadQuery").oninput = () => {
+    searchFolds.clear();
     $("threadListScroll").scrollTop = 0;
     renderThreadList();
   };
@@ -5359,10 +5614,36 @@ function bindDuskActions(menu) {
     $("threadQuery").value = "";
     renderThreadList();
   };
-  $("threadListRoot").addEventListener("error", e => {
-    e.target.closest?.(".home-preview")?.remove();
-  }, true);
   $("threadListRoot").addEventListener("click", e => {
+    const folder = e.target.closest("[data-workspace]");
+    if (folder) {
+      const key = folder.dataset.workspace;
+      const collapse = folder.getAttribute("aria-expanded") === "true";
+      if ($("threadQuery").value.trim()) {
+        if (collapse) searchFolds.add(key);
+        else searchFolds.delete(key);
+      } else {
+        workspaceFolds.delete(key);
+        workspaceFolds.set(key, collapse);
+        if (collapse) expandedHistory.delete(key);
+        saveGroupPrefs();
+      }
+      redrawWorkspace(folder);
+      return;
+    }
+    const more = e.target.closest("[data-history-for]");
+    if (more) {
+      const key = more.dataset.historyFor;
+      const before = more.closest("section").querySelectorAll("[data-open-thread]").length;
+      const list = $("threadListScroll");
+      const top = list.scrollTop;
+      expandedHistory.add(key);
+      renderThreadList();
+      list.scrollTop = top;
+      const header = Array.from(list.querySelectorAll("[data-workspace]")).find(el => el.dataset.workspace === key);
+      header?.closest("section").querySelectorAll("[data-open-thread]")[before]?.focus({ preventScroll: true });
+      return;
+    }
     const button = e.target.closest("[data-collapse]");
     if (!button) return;
     const key = button.dataset.collapse;
@@ -5371,6 +5652,7 @@ function bindDuskActions(menu) {
     else collapsedGroups.delete(key);
     button.setAttribute("aria-expanded", String(!close));
     button.closest("section").querySelector(".group-card").hidden = close;
+    motion?.unfold(button);
   });
   $("closeAction").onclick = closeActionSheet;
   $("actionBackdrop").addEventListener("click", e => {
@@ -5378,6 +5660,14 @@ function bindDuskActions(menu) {
     const btn = e.target.closest("button");
     if (!btn || btn.dataset.pickMode) return;
     const scope = actionScope;
+    if (btn.dataset.groupMode) {
+      groupMode = btn.dataset.groupMode;
+      saveGroupPrefs();
+      closeActionSheet();
+      $("threadListScroll").scrollTop = 0;
+      renderThreadList();
+      return;
+    }
     const go = btn.dataset.go;
     if (btn.closest("#homeActions") || btn.closest("#attachmentActions") || go) closeActionSheet();
     if (go === "theme") flipTheme();
@@ -5385,6 +5675,7 @@ function bindDuskActions(menu) {
     if (go === "skin") openSkinSheet();
     if (go === "preferences") showNotifyPage("settings");
     if (go === "workspace") openWorkspace();
+    if (btn.id === "takePhoto") return takePhoto(scope);
     if (btn.hasAttribute("data-file-kind") && scope) {
       const fileInput = $(scope + "AttachInput");
       fileInput.value = "";
@@ -5407,11 +5698,16 @@ function bindDuskActions(menu) {
   let selectedId = "";
   function openMenu(t) {
     if (!t || $("threadDialog").open) return;
+    if (autoArchived(t)) t = { ...t, archived: true, autoArchived: true };
     selectedId = t.id;
     const current = t.id === state.activeThreadId;
-    const status = t.archived ? "已归档" : threadPendingCount(t) ? "待回复" :
-      isThreadRunning(t) ? "运行中" : t.followUp ? "待跟进" : t.queuedCount ? "排队中" :
-      ["cancelled", "canceled", "failed", "interrupted"].includes(t.lastTurnStatus) ? "未完成" : "已完成";
+    const key = t.archived ? "archive" : threadPendingCount(t) ? "waiting" :
+      isThreadRunning(t) ? "running" : t.queuedCount ? "queued" : "";
+    const last = t.lastTurnStatus || t.turns?.at(-1)?.status;
+    const signal = threadSignal(t, key || (["cancelled", "canceled", "failed", "interrupted"].includes(last) ? "paused" : "done"));
+    const note = isFollowing(t) ? homeNote(t.followUpNote) : null;
+    const status = t.autoArchived ? "闲置 3 天自动归档" : t.archived ? "已归档"
+      : [signal?.label, isFollowing(t) && "待跟进", note?.repair && "待修复"].filter(Boolean).join(" · ") || "已完成";
     $("threadOverview").innerHTML = `<div>${brandIconHtml(t.provider, "is-sm")}
       ${escapeHtml([providerName(t.provider), shortDirName(t.cwd)].filter(Boolean).join(" · "))}</div>
       <small>${status}　${escapeHtml(formatRelativeTime(t.updatedAt))}</small>`;
@@ -5450,13 +5746,33 @@ function bindDuskActions(menu) {
   return openMenu;
 }
 
+function threadSignal(thread, key) {
+  const count = key === "waiting" ? threadPendingCount(thread) : 0;
+  const request = count === 1 && state.pendingRequests.find(r => r.threadId === thread.id);
+  return homeSignal(thread, key, count, request?.kind);
+}
+
+// Set the phase before the first paint of newly mounted marks. A CSS
+// animation alone handles every subsequent frame, even during scrolling.
+function syncRunningIcons(root) {
+  if (!root.querySelector(".cc-spin")) return;
+  for (const turn of root.getAnimations?.({ subtree: true }) || []) {
+    if (turn.animationName === "cc-satin-turn" && turn.playState === "running" && turn.startTime !== 0) {
+      turn.startTime = 0;
+    }
+  }
+}
+
 function renderThreadList() {
   const root = $("threadListRoot");
   if (!root || $("homeView")?.hidden) return;
+  focusDesk?.refresh();
   const archived = state.showArchived;
-  const source = archived ? state.archivedThreads : state.threads;
+  const source = conversationList(archived);
   const query = $("threadQuery").value.trim();
-  const filtered = source.filter((t) => ALLOWED_PROVIDERS.has(t.provider) && (!query || matchesThread(t, query)) &&
+  const workspaceMode = !archived && groupMode === "workspace";
+  root.classList.toggle("by-workspace", workspaceMode);
+  const filtered = source.filter((t) => (archived || ALLOWED_PROVIDERS.has(t.provider) || recentRestores.has(t.id)) && isHomeConversation(t) && (!query || matchesThread(t, query) || matchesThread({ name: projectAliases[t.cwd]?.alias }, query)) &&
     (state.filter === "all" || t.provider === state.filter));
   const groups = groupConversations(filtered, { pending: threadPendingCount, running: isThreadRunning, archived });
   if (archived && state.archiveError) {
@@ -5474,55 +5790,75 @@ function renderThreadList() {
   const renderRow = (t, group) => {
     const title = String(t.name || t.title || "未命名会话").trim();
     const dir = shortDirName(t.cwd);
-    const rawPhase = state.livePhaseByThread.get(t.id) || "";
-    const phase = rawPhase ? formatLivePhaseLabel(rawPhase, t.provider)
-      .replace(/^(Codex|Antigravity|DeepSeek)(?: Harness)?\s+/i, "") : "";
-    const pending = threadPendingCount(t);
-    const manual = group.key === "waiting" && !pending;
-    const failed = (t.lastTurnStatus || t.turns?.at(-1)?.status) === "failed";
-    const status = manual ? "待跟进" : group.key === "running" && t.desktopLive ? "桌面运行"
-      : group.key === "paused" ? (failed ? "执行失败" : "已中断") : group.label;
-    const rawPreview = String(t.preview || "").trim();
-    const detail = pending > 1 ? `有 ${pending} 项需要你处理`
-      : manual ? t.followUpNote : group.key === "running" ? phase : failed ? t.lastError : "";
-    const snippet = detail || (rawPreview && rawPreview !== title ? rawPreview : "");
-    const preview = homePreview(t, group);
-    const secondary = [providerName(t.provider), status !== group.label ? status : "", snippet || dir].filter(Boolean);
+    const following = isFollowing(t);
+    const note = homeNote(following ? t.followUpNote : "");
+    const signal = threadSignal(t, group.key);
+    const subline = note.text;
+    // When grouping by status, keep the time except when the specific
+    // action or failure would be lost behind a general heading.
+    const showSignal = signal && (workspaceMode || ["waiting", "paused", "follow"].includes(group.key));
+    const rowMeta = showSignal
+      ? `<span class="folder-state is-${group.key}" aria-hidden="true" title="${escapeHtml(signal.label)}">${icon(signal.icon, 16)}${signal.count || ""}</span>`
+      : homeTime(t, group);
+    const rowDescription = [providerName(t.provider), workspaceMode ? "" : dir,
+      signal?.label || (group.key !== "follow" && group.label), following && "待跟进", note.repair && "待修复"]
+      .filter(Boolean).join(" · ");
     return `
-      <div class="thread-entry${preview ? " with-preview" : ""}">
+      <div class="thread-entry cc-row-${group.key}">
         <button type="button" class="thread-row" data-open-thread="${escapeHtml(t.id)}">
           ${brandIconHtml(t.provider, "list-engine")}
           <span class="thread-body">
             <span class="thread-top">
-              ${t.pinned ? `<span class="thread-pin" aria-label="已置顶">${icon("pin", 14)}</span>` : ""}
+              ${following ? `<span class="thread-pin" aria-hidden="true" title="待跟进">${icon("pin", 14)}</span>` : ""}
+              ${note.repair && signal?.icon !== "repair" ? `<span class="thread-repair" aria-hidden="true" title="待修复">${icon("repair", 15)}</span>` : ""}
               <span class="thread-title">${escapeHtml(title)}</span>
-              ${homeTime(t, group)}
+              ${rowMeta}
             </span>
-            <span class="thread-sub">
-              <span class="thread-snippet">${escapeHtml(secondary.join(" · "))}</span>
-              <span class="thread-indicator visually-hidden is-${group.key}">${escapeHtml(status)}</span>
-            </span>
+            ${subline ? `<span class="thread-sub"><span class="thread-snippet">${escapeHtml(subline)}</span></span>` : ""}
+            <span class="thread-indicator visually-hidden is-${group.key}">${escapeHtml(rowDescription)}</span>
           </span>
-          ${preview}
         </button>
         <button type="button" class="thread-more" data-thread-menu="${escapeHtml(t.id)}" title="会话操作" aria-haspopup="dialog" aria-label="会话操作 · ${escapeHtml(title)}">${icon("more", 18)}</button>
       </div>`;
   };
 
-  const symbol = { waiting: "wait", running: "running", queued: "clock", paused: "warn", done: "done", archive: "archive" };
-  root.innerHTML = groups.map((g) => {
-    const collapsed = !query && collapsedGroups.has(g.key);
-    return `
-      <section class="group-block" data-thread-group="${g.key}" aria-label="${g.label}">
-        <h2 class="group-label"><button type="button" aria-expanded="${!collapsed}" data-collapse="${g.key}">
-          ${icon(symbol[g.key], 17)}${g.label}<span>${g.items.length}</span>${icon("down", 14)}
+  if (workspaceMode) {
+    const projects = groupByWorkspace(groups, projectAliases);
+    root.innerHTML = projects.map((project, index) => {
+      const { key, name, rows, running, waiting } = project;
+      const collapsed = query ? searchFolds.has(key) :
+        workspaceFolds.get(key) ?? !(index === 0 || running || waiting);
+      const visible = collapsed ? [] : workspaceRows(rows, !!query || expandedHistory.has(key));
+      const remainder = rows.length - visible.length;
+      const actionLabel = collapsed && waiting ? `<span class="folder-count waiting" role="img" title="待处理" aria-label="待处理 ${waiting}">${icon("approval", 15)}${waiting}</span>` : "";
+      const followLabel = collapsed && project.following
+        ? `<span class="folder-count waiting" role="img" title="待跟进" aria-label="待跟进 ${project.following}">${icon("pin", 14)}${project.following}</span>` : "";
+      const runningLabel = collapsed && running ? `<span class="folder-count running" role="img" title="运行中" aria-label="运行中 ${running}">${icon("executing", 16)}${running}</span>` : "";
+      return `<section class="group-block workspace-group" aria-label="${escapeHtml(name)}">
+        <h2 class="group-label"><button type="button" data-workspace="${escapeHtml(key)}" aria-expanded="${!collapsed}">
+          ${icon("folder", 19)}<strong>${escapeHtml(name)}</strong><span class="folder-total">${rows.length}</span>
+          <span class="folder-flags">${actionLabel}${runningLabel}${followLabel}</span>${icon("down", 15)}
         </button></h2>
-        <div class="group-card"${collapsed ? " hidden" : ""}>${g.items.map((t) => renderRow(t, g)).join("")}</div>
+        ${collapsed ? "" : `<div class="group-card">
+          ${visible.map(row => renderRow(row.thread, row)).join("")}
+          ${remainder ? `<button type="button" class="workspace-more" data-history-for="${escapeHtml(key)}">显示其余 ${remainder} 个会话${icon("down", 13)}</button>` : ""}
+        </div>`}
       </section>`;
-  }).join("");
-  // A fresh list replaces the SVG on every provider event. Continue from
-  // the same point on the clock instead of restarting the orbit each time.
-  root.querySelector(".cantor-orbit")?.style.setProperty("--orbit-phase", `-${Math.round(performance.now() % 2400)}ms`);
+    }).join("");
+  } else {
+    const symbol = { waiting: "approval", follow: "pin", running: "executing", queued: "inQueue", paused: "halted", done: "done", archive: "archive" };
+    root.innerHTML = groups.map((g) => {
+      const collapsed = !query && collapsedGroups.has(g.key);
+      return `
+        <section class="group-block" data-thread-group="${g.key}" aria-label="${g.label}">
+          <h2 class="group-label"><button type="button" aria-expanded="${!collapsed}" data-collapse="${g.key}" title="${g.label}" aria-label="${g.label} ${g.items.length}">
+            ${icon(symbol[g.key], 17)}<span>${g.items.length}</span>${icon("down", 14)}
+          </button></h2>
+          <div class="group-card"${collapsed ? " hidden" : ""}>${g.items.map((t) => renderRow(t, g)).join("")}</div>
+        </section>`;
+    }).join("");
+  }
+  syncRunningIcons(root);
 }
 
 /* 共用模型和思考强度入口，权限放在附件菜单。 */
@@ -5583,8 +5919,20 @@ function controlContext(scope) {
   return { scope, threadId: t?.id, provider, profileId, modelId, title, permission, choices, speed, cwd };
 }
 
+function paintPermission(scope, ctx) {
+  const button = $(scope + "PermissionBtn");
+  const busy = Boolean(ctx && preferenceSaves.has(ctx.threadId));
+  const value = ctx?.permission || "";
+  button.dataset.permission = value;
+  button.disabled = !ctx || busy;
+  button.setAttribute("aria-busy", String(busy));
+  button.title = "执行权限 · " + (busy ? "保存中…" : permissionName[value] || "读取中…");
+  button.setAttribute("aria-label", button.title);
+}
+
 function paintChips(ctx) {
   if (!ctx) return;
+  paintPermission(ctx.scope, ctx);
   const { scope, title, choices, threadId } = ctx;
   const model = $(scope + "ModelChip");
   const adjustment = choices.levels.length > 0;
@@ -5603,13 +5951,14 @@ function paintChips(ctx) {
 
 function renderChatControlChips() {
   const ctx = controlContext("chat");
+  if (!ctx) paintPermission("chat", null);
   paintChips(ctx);
   if (actionScope === "chat") syncPermissionButtons(ctx);
 }
 
 function renderNewControlChips() {
   const ctx = controlContext("new");
-  if (!ctx) return;
+  if (!ctx) return paintPermission("new", null);
   if (!state.newModel) state.newModel = ctx.modelId;
   state.newEffort = ctx.choices.current;
   paintChips(ctx);
@@ -5619,7 +5968,9 @@ function renderNewControlChips() {
 function renderChatHeader() {
   const t = state.activeThread;
   if (!t) return;
-  $("chatTitle").textContent = String(t.name || t.title || "任务详情").trim();
+  const recovered = recoveryView?.thread === t.id && recoveryView.text;
+  const title = damagedExecInput(t) ? (recovered ? recovered.slice(0, 80) : "Codex 辅助任务") : t.title;
+  $("chatTitle").textContent = String(t.name || title || "任务详情").trim();
   $("activeThreadMenu").setAttribute("aria-label", `会话操作 · ${$("chatTitle").textContent}`);
   const dir = shortDirName(t.cwd);
   const metaText = [providerName(t.provider), dir].filter(Boolean).join(" · ");
@@ -5634,12 +5985,15 @@ function renderChatHeader() {
     badge.textContent = "已归档";
     badge.hidden = false;
   } else if (pendingCnt > 0) {
-    badge.textContent = "待回复";
+    badge.textContent = "待处理";
     badge.hidden = false;
   } else if (running) {
     const label = t.desktopLive ? "桌面运行" : "运行中";
-    if (badge.textContent !== label || !badge.firstElementChild) badge.innerHTML = icon("running", 14) + label;
+    const starting = badge.hidden || !badge.firstElementChild;
+    if (!badge.firstElementChild) badge.innerHTML = icon("executing", 14) + label;
+    else if (badge.textContent !== label) badge.lastChild.textContent = label;
     badge.hidden = false;
+    if (starting) syncRunningIcons(badge);
   } else {
     badge.hidden = true;
   }
@@ -5856,6 +6210,37 @@ function messageCopyButton(key) {
   return `<button type="button" class="message-copy" data-copy-message="${key}" title="${label}" aria-label="${label}">${MD_COPY_ICON_SVG}${MD_CHECK_ICON_SVG}</button>`;
 }
 
+let recoveryView = null;
+
+function loadOriginalForDisplay(thread) {
+  const input = damagedExecInput(thread);
+  if (!input || !thread.firstUserText || recoveryView?.thread === thread.id) return;
+  const view = recoveryView = { thread: thread.id, input, pending: true, text: "" };
+  const readMeta = path => apiGet("/api/thread/file?threadId=" + encodeURIComponent(thread.id)
+      + "&path=" + encodeURIComponent(path));
+  recoverExecInput(thread, readMeta).catch(() => "").then(text => {
+    if (view !== recoveryView || state.activeThread?.id !== view.thread) return;
+    view.pending = false;
+    view.text = text;
+    renderChatHeader();
+    renderChatStream();
+  });
+}
+
+function displayInput(thread, text) {
+  const restored = recoveryView;
+  if (!restored || restored.thread !== thread.id || text.trim() !== restored.input) {
+    return userBubbleHtml(text);
+  }
+  if (restored.text) {
+    return '<span class="exec-input-note">发送时中文编码异常，以下按本地提示文件还原</span>'
+      + userBubbleHtml(restored.text);
+  }
+  const label = restored.pending ? "正在核对原始输入…" : "发送时中文编码异常，查看收到的原文";
+  return '<details class="exec-broken-input"><summary>' + label + '</summary>'
+    + userBubbleHtml(text) + '</details>';
+}
+
 function userBubbleHtml(text) {
   return text ? `<div class="msg-user"><div class="msg-user-text">${escapeHtml(text)}</div>${messageCopyButton("user")}</div>` : "";
 }
@@ -5863,7 +6248,7 @@ function userBubbleHtml(text) {
 function copyMessage(btn) {
   const key = btn.dataset.copyMessage;
   const text = key === "user" ? btn.closest(".msg-user")?.querySelector(".msg-user-text")?.textContent
-    : $("chatStream")?.__replyTexts?.[Number(key)];
+    : rewriteCodexFiles($("chatStream")?.__replyTexts?.[Number(key)] || "", shortenLocalPathLabel);
   void copyMobileText(text).then(() => {
     btn.classList.add("is-copied");
     clearTimeout(btn._copyResetTimer);
@@ -6274,10 +6659,6 @@ function renderChatStream({ forceDom = false } = {}) {
   // Store references only for this render. No second copy of long Markdown in HTML.
   const replies = [];
   for (let turnIdx = 0; turnIdx < turns.length; turnIdx += 1) {
-    if (turnIdx === turns.length - 1) {
-      stream.__finalStart = parts.length;
-      stream.__finalTurnId = turns[turnIdx].id;
-    }
     const preEntries = beforeTurnPending.get(turnIdx);
     if (preEntries) {
       for (const entry of preEntries) {
@@ -6346,7 +6727,7 @@ function renderChatStream({ forceDom = false } = {}) {
         if (uText || uMedia.length) {
           const isPlaceholderOnly = uMedia.length > 0 && /^(?:请查看我上传的图片。|请查看我上传的附件。)$/.test(uText.trim());
           const mediaHtml = renderUserMediaGridHtml(uMedia);
-          const bubbleHtml = isPlaceholderOnly ? "" : userBubbleHtml(uText);
+          const bubbleHtml = isPlaceholderOnly ? "" : displayInput(t, uText);
           parts.push(`<div class="msg-user-wrap">${mediaHtml}${bubbleHtml}</div>`);
         }
         continue;
@@ -6358,12 +6739,11 @@ function renderChatStream({ forceDom = false } = {}) {
         const aNorm = normalizeMsgText(aText);
         if (aNorm && aNorm === lastAgentNorm && item.phase !== "final_answer") continue;
         const mediaItems = cached?.media || extractMediaFromText(aText, t.id);
-        const promotedPaths = buildPromotedMediaPathSet(mediaItems);
-        const renderedMd = renderMarkdown(aText, { isStreaming: false, promotedPaths });
+        const { md: renderedMd, rest } = renderAgentReply(aText, mediaItems);
         if (!renderedMd && !mediaItems.length) continue;
         const progress = item.phase === "commentary" && !item.questions?.length && !item.delivery && !mediaItems.length;
         const copy = i === summaryIndex && renderedMd ? messageCopyButton(replies.push(aText) - 1) : "";
-        const html = `<div class="msg-agent${progress ? " progress-update" : ""}">${renderedMd ? `<div class="msg-agent-body">${renderedMd}</div>` : ""}${renderMediaCardsHtml(mediaItems, item.id || turn.id)}${copy}</div>`;
+        const html = `<div class="msg-agent${progress ? " progress-update" : ""}">${renderedMd ? `<div class="msg-agent-body">${renderedMd}</div>` : ""}${renderMediaCardsHtml(rest, item.id || turn.id)}${copy}</div>`;
         if (progress) {
           if (hasVisual) flushTraces();
           pushTrace({ kind: "update", status: "done", html }, i);
@@ -6550,10 +6930,10 @@ function renderLiveTurn() {
       })
     : rawLiveMedia;
   if (pendingProbeUrls.length) prefetchProbeUrls(pendingProbeUrls);
-  const liveRenderedMd = showText
-    ? renderMarkdown(textTrim, { isStreaming: running, promotedPaths: buildPromotedMediaPathSet(liveMediaItems) })
-    : "";
-  const liveMediaHtml = liveMediaItems.length ? renderMediaCardsHtml(liveMediaItems) : "";
+  const { md: liveRenderedMd, rest } = showText
+    ? renderAgentReply(textTrim, liveMediaItems, running)
+    : { md: "", rest: [] };
+  const liveMediaHtml = rest.length ? renderMediaCardsHtml(rest) : "";
   if (liveRenderedMd || liveMediaHtml) {
     let mdSlot = textSlot.querySelector(":scope > .msg-agent > .live-md-slot");
     let mediaSlot = textSlot.querySelector(":scope > .msg-agent > .live-media-slot");
@@ -6567,6 +6947,8 @@ function renderLiveTurn() {
     const wrappedMd = liveRenderedMd ? `<div class="msg-agent-body">${liveRenderedMd}</div>` : "";
     if (wrappedMd !== state.lastLiveMdHtml) {
       mdSlot.innerHTML = wrappedMd;
+      if (liveMediaItems.length !== rest.length) hydrateAttachmentCards(mdSlot);
+      else if (wrappedMd.includes("data-math=") || wrappedMd.includes("data-mermaid-block")) hydrateRichContent(mdSlot);
       state.lastLiveMdHtml = wrappedMd;
     }
     if (liveMediaHtml !== state.lastLiveMediaHtml) {
@@ -6612,23 +6994,29 @@ function renderLiveTurn() {
     const startedAtMs = ensureLiveStartedAt(t.id, lastTurnStarted);
     const elapsedMs = Math.max(0, Date.now() - startedAtMs);
     const elapsedLabel = formatElapsedCompact(elapsedMs);
+    if (displayPhase === "已收到指令" && !hasStream) {
+      workEl.dataset.received = "1";
+      displayPhase = receiptLabel(t.id);
+    } else {
+      delete workEl.dataset.received;
+      if (displayPhase === "已收到指令" && showText) displayPhase = "生成回复";
+    }
     const existingCanvas = workEl.querySelector(".agent-cube-canvas");
     const existingLabel = workEl.querySelector(".agent-working-text");
     const existingElapsed = workEl.querySelector(".agent-working-elapsed");
     if (existingCanvas && existingLabel && existingElapsed) {
-      if (existingLabel.textContent !== displayPhase) existingLabel.textContent = displayPhase;
+      setPhase(existingLabel, shortPhase(displayPhase,t.provider), isSendingCurrent);
       if (existingElapsed.textContent !== elapsedLabel) existingElapsed.textContent = elapsedLabel;
       existingElapsed.hidden = !elapsedLabel;
     } else {
       workEl.innerHTML = renderAgentWorkingIndicator(displayPhase, elapsedLabel);
-      const c = workEl.querySelector(".agent-cube-canvas");
-      if (c) drawAgentCubeFrame(c, performance.now());
+
     }
     box.hidden = false;
     ensureAgentCubeLoop();
   } else {
-    if (workEl.innerHTML) workEl.innerHTML = "";
     stopAgentCubeLoop();
+    if (workEl.innerHTML) workEl.innerHTML = "";
     box.hidden = false;
   }
   scrollChatToBottomIfAuto();
@@ -6676,9 +7064,9 @@ function resolveMobileRequest(threadId, requestId, version) {
   renderThreadList();
 }
 
-async function answerMobileRequest(element, route, input) {
+async function answerMobileRequest(element, route, input, focusThread = "") {
   const card = element.closest(".approval-card");
-  const entry = state.pendingRequests.find(r => r.id === input.requestId && r.threadId === state.activeThreadId);
+  const entry = state.pendingRequests.find(r => r.id === input.requestId && r.threadId === (focusThread || state.activeThreadId));
   if (!entry || !card || approvalCards.get(approvalKey(entry)) !== card) {
     showToast("请求已更新，请核对最新内容");
     return;
@@ -6703,6 +7091,7 @@ async function answerMobileRequest(element, route, input) {
     const result = await apiPost(route, { ...input, threadId, requestVersion });
     if (result?.ok === false) throw new Error(result.message || "电脑未接受该请求");
     if (stillPending()) resolveMobileRequest(threadId, entry.id, requestVersion);
+    if (focusThread) return result.queued ? "回答已排队" : "电脑已确认";
     if (state.activeThreadId !== threadId || state.pendingRequests.some(r => r.id === entry.id)) return;
     if (result.queued) showToast("回答已排队，当前任务结束后送达");
     else if (isReply) showToast(result.skipped ? "已跳过" : result.steered ? "回答已追加到当前任务" : "回答已提交", 1400);
@@ -6723,6 +7112,18 @@ async function answerMobileRequest(element, route, input) {
     approvalsInFlight.delete(key);
     renderApprovalDock();
   }
+}
+
+function mobileApprovalCard(req) {
+  const key = approvalKey(req);
+  let card = approvalCards.get(key);
+  if (!card) {
+    const template = document.createElement("template");
+    template.innerHTML = approvalMarkup(req);
+    card = template.content.firstElementChild;
+    approvalCards.set(key, card);
+  }
+  return card;
 }
 
 let approvalRenderKey = "";
@@ -6753,7 +7154,7 @@ function renderApprovalDock() {
   const waiting = keys.filter(k => !approvalsInFlight.has(k)).length;
   $("approvalHeading").textContent = list.length > 1 ? `请求确认 · ${list.length} 项` : "请求确认";
   reopen.disabled = !waiting;
-  reopen.innerHTML = waiting ? icon("wait", 18) + `${waiting} 项待回复` + icon("right", 16) :
+  reopen.innerHTML = waiting ? icon("wait", 18) + `${waiting} 项待处理` + icon("right", 16) :
     '<span class="reply-spinner" aria-hidden="true"></span>' + escapeHtml(approvalsInFlight.get(keys[0]));
   sheet.hidden = !waiting || document.activeElement === $("promptInput") || !$("actionBackdrop").hidden ||
     Boolean(state.pickerMode) || !$("mediaLightbox").hidden || !$("filePreviewModal").hidden;
@@ -6763,13 +7164,7 @@ function renderApprovalDock() {
   // on a sibling arrival, a retry, or an unrelated SSE event.
   const cards = list.map((req, index) => {
     const key = keys[index];
-    let card = approvalCards.get(key);
-    if (!card) {
-      const template = document.createElement("template");
-      template.innerHTML = approvalMarkup(req);
-      card = template.content.firstElementChild;
-      approvalCards.set(key, card);
-    }
+    const card = mobileApprovalCard(req);
     const progress = approvalsInFlight.get(key);
     card.setAttribute("aria-busy", String(Boolean(progress)));
     for (const el of card.querySelectorAll("input, button")) el.disabled = Boolean(progress);
@@ -6959,120 +7354,9 @@ function scrollChatToBottomIfAuto(force = false) {
   const view = viewVersion;
   requestAnimationFrame(() => {
     if (view !== viewVersion || (!force && !state.autoScroll)) return;
+    // The chat fade fits inside the end padding. Use the true bottom so
+    // the last message and running status stay above the faded area.
     scroller.scrollTop = scroller.scrollHeight;
-  });
-}
-
-// Recording is opt-in. Only a second tap may send audio to the paired
-// computer for transcription. Backgrounding or changing views discards it.
-let dictation = null;
-function releaseMic(job) {
-  clearTimeout(job.limit);
-  for (const track of job.stream?.getTracks() || []) track.stop();
-  job.stream = null;
-}
-function cancelDictation() {
-  const job = dictation;
-  if (!job) return;
-  dictation = null;
-  releaseMic(job);
-  const button = job.button;
-  button.classList.remove("is-busy");
-  button.setAttribute("aria-pressed", "false");
-  button.setAttribute("aria-label", "语音输入");
-  button.innerHTML = icon("mic", 19);
-}
-
-async function toggleDictation(scope, button) {
-  if (dictation) {
-    const job = dictation;
-    if (job.button !== button || job.recorder?.state !== "recording") {
-      cancelDictation();
-      return;
-    }
-    job.confirmed = true;
-    job.recorder.stop();
-    releaseMic(job);
-    button.setAttribute("aria-pressed", "false");
-    button.setAttribute("aria-label", "正在转写，点按取消");
-    button.classList.add("is-busy");
-    button.innerHTML = icon("run", 19);
-    return;
-  }
-  const input = $(scope === "chat" ? "promptInput" : "newPromptInput");
-  const job = dictation = { button, confirmed: false };
-  button.classList.add("is-busy");
-  button.setAttribute("aria-label", "正在打开麦克风，点按取消");
-  try {
-    job.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    if (dictation !== job) return releaseMic(job);
-    const recorder = job.recorder = new MediaRecorder(job.stream);
-    const chunks = [];
-    recorder.ondataavailable = e => {
-      if (dictation === job && e.data.size) chunks.push(e.data);
-    };
-    recorder.onerror = () => {
-      if (dictation === job) {
-        cancelDictation();
-        showToast("录音中断，请重试");
-      }
-    };
-    recorder.onstop = async () => {
-      if (dictation !== job) return;
-      releaseMic(job);
-      if (!job.confirmed) return cancelDictation();
-      try {
-        if (!chunks.length) return showToast("没有录到声音");
-        const audio = new Blob(chunks, { type: recorder.mimeType || chunks[0].type });
-        const data = await readFileAsDataUrl(audio);
-        if (dictation !== job) return;
-        const result = await apiPost("/api/voice/transcribe", {
-          audioBase64: data.slice(data.indexOf(",") + 1), audioMimeType: audio.type,
-        });
-        if (dictation !== job) return;
-        const text = String(result.text || "").trim();
-        if (!text) return showToast("没有听清，请重试");
-        const value = input.value;
-        input.value = value + (value && !/\s$/.test(value) ? " " : "") + text;
-        input.dispatchEvent(new Event("input", { bubbles: true }));
-        input.focus({ preventScroll: true });
-      } catch {
-        if (dictation === job) showToast("转写失败，原草稿已保留");
-      } finally {
-        if (dictation === job) cancelDictation();
-      }
-    };
-    recorder.start();
-    button.classList.remove("is-busy");
-    button.innerHTML = icon("mic", 21);
-    button.setAttribute("aria-pressed", "true");
-    button.setAttribute("aria-label", "停止录音并转写到草稿");
-    showToast("录音中，再点一次交给电脑转写到草稿");
-    job.limit = setTimeout(() => {
-      if (dictation === job) {
-        cancelDictation();
-        showToast("录音已达一分钟上限，已取消");
-      }
-    }, 60_000);
-  } catch {
-    if (dictation === job) {
-      cancelDictation();
-      input.focus({ preventScroll: true });
-      showToast("麦克风不可用，可以使用键盘语音输入");
-    }
-  }
-}
-
-function bindDictation() {
-  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) return;
-  for (const scope of ["chat", "new"]) {
-    const button = $(scope + "MicBtn");
-    button.hidden = false;
-    button.onclick = () => void toggleDictation(scope, button);
-  }
-  window.addEventListener("pagehide", cancelDictation);
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden) cancelDictation();
   });
 }
 
@@ -7080,6 +7364,13 @@ function updateComposerButtons() {
   const input = $("promptInput");
   const sendBtn = $("sendBtn");
   if (!input || !sendBtn) return;
+  if (showingOpening() || state.loadingThreadId) {
+    input.placeholder = "可以先写下一句…";
+    $("stopBtn").hidden = true;
+    sendBtn.hidden = false;
+    sendBtn.disabled = true;
+    return;
+  }
   const running = isThreadRunning(state.activeThread);
   const observing = running && state.activeThread?.desktopLive;
   const archived = Boolean(state.activeThread?.archived);
@@ -7230,8 +7521,35 @@ function getAttachList(target) {
 }
 
 function syncNewSend() {
+  if (unconfirmedLaunch?.matches()) showLaunchWarning();
+  else $("launchWarning").hidden = true;
   const empty = !$("newPromptInput").value.trim() && !state.newAttachments.length;
   $("submitNewTaskBtn").classList.toggle("is-empty", empty);
+}
+
+// Files already captured on the PC are references, not phone File objects.
+// Derive the strip from the same lines the sender uses, including restored drafts.
+function wxDraftRefs(target) {
+  if (target !== "chat" && target !== "new") return [];
+  const input = $(target === "chat" ? "promptInput" : "newPromptInput");
+  if (!input?.value.includes("[电脑微信采集")) return [];
+  return input.value.split("\n").flatMap((line, index) => {
+    if (!line.startsWith("[电脑微信采集")) return [];
+    const m = line.match(UPLOAD_NOTE_LINE_RE);
+    return m ? [{ index, line, name: m[1], sizeLabel: m[2] }] : [];
+  });
+}
+
+function syncWxDraftRefs(input) {
+  const target = input?.id === "newPromptInput" ? "new" : input?.id === "promptInput" ? "chat" : "";
+  if (!target) return;
+  const strip = $(target + "AttachStrip");
+  if (!strip || (!strip._wxRefs?.length && !input.value.includes("[电脑微信采集"))) return;
+  const refs = wxDraftRefs(target);
+  if (refs.length !== strip._wxRefs?.length ||
+      refs.some((ref, i) => ref.line !== strip._wxRefs[i].line || ref.index !== strip._wxRefs[i].index)) {
+    renderAttachStrip(target);
+  }
 }
 
 function renderAttachStrip(target) {
@@ -7239,14 +7557,23 @@ function renderAttachStrip(target) {
   const strip = $(target === "new" ? "newAttachStrip" : (target === "wx" ? "wxAttachStrip" : "chatAttachStrip"));
   if (!strip) return;
   const list = getAttachList(target);
-  if (!list.length) {
+  const refs = strip._wxRefs = wxDraftRefs(target);
+  if (!list.length && !refs.length) {
     strip.hidden = true;
     strip.innerHTML = "";
     if (target === "chat") updateComposerButtons();
     return;
   }
   strip.hidden = false;
-  strip.innerHTML = list.map((item) => {
+  strip.innerHTML = refs.map((ref, i) => {
+    const meta = getFileTypeMeta(ref.name);
+    return `<div class="attach-chip" title="${escapeHtml(ref.name)}">
+      <span class="file-badge is-sm tone-${escapeHtml(meta.tone)}">${escapeHtml(meta.badge)}</span>
+      <div class="attach-meta"><span class="attach-name">${escapeHtml(ref.name)}</span>
+      <span class="attach-size">电脑端 · ${escapeHtml(ref.sizeLabel)}</span></div>
+      <button type="button" class="attach-remove" data-wx-ref="${i}" aria-label="移除引用 ${escapeHtml(ref.name)}">×</button>
+    </div>`;
+  }).join("") + list.map((item) => {
     const isImg = item.isImage && item.previewUrl;
     if (isImg) {
       return `
@@ -7275,7 +7602,7 @@ function renderAttachStrip(target) {
 // pictures are presented to the model, never whether the files can be uploaded.
 const inlineImageBudget = 60 * 1024 ** 2;
 const inlineImageSize = 40 * 1024 ** 2;
-async function addAttachments(target, fileList) {
+async function addAttachments(target, fileList, { camera = false } = {}) {
   const files = Array.from(fileList || []);
   if (!files.length) return;
   const list = getAttachList(target);
@@ -7312,9 +7639,14 @@ async function addAttachments(target, fileList) {
       previewUrl,
     };
     list.push(entry);
+    // One common camera shot or screenshot can be prepared while typing.
+    // No network access here. Avoid pre-decoding a gallery of big originals.
+    if ((target === "new" || camera) && files.length === 1 && isImage && file.size > 300 * 1024) {
+      void prepareSelectedPhoto(file);
+    }
     // Each chunked upload already runs four workers. Do not launch forty
     // concurrent requests when ten movies are selected together.
-    if (target === "chat" && state.activeThreadId &&
+    if (!camera && target === "chat" && state.activeThreadId &&
         (file.size < 4 * 1024 ** 2 || !list.some(a => a._preupload && a.size >= 4 * 1024 ** 2))) {
       prewarmChatAttachment(entry, state.activeThreadId);
     }
@@ -7346,7 +7678,7 @@ function clearAttachments(target) {
   renderAttachStrip(target);
 }
 
-async function uploadAndPrepareAttachments(threadId, items) {
+async function uploadAndPrepareAttachments(threadId, items, { firstTurn = false } = {}) {
   if (!items.length) return { images: [], extraText: "", savedFiles: [] };
   const resolvedTid = threadId || "";
   const preResults = new Array(items.length).fill(null);
@@ -7379,10 +7711,15 @@ async function uploadAndPrepareAttachments(threadId, items) {
         post: apiPost,
         read: readFileAsDataUrl,
         compress: compressImageIfNeeded,
-        compressBlob: compressImageToBlob,
-        progress: bytes => {
-          if (resolvedTid && state.activeThread?.id === resolvedTid && bytes < totalSize) {
-            showToast(`正在上传附件 ${Math.floor(100 * bytes / totalSize)}%`, 1600);
+        firstTurn,
+        compressBlob: file => preparedPhotos.get(file) || compressImageToBlob(file),
+        progress: (bytes, size = totalSize) => {
+          if (firstTurn && newLaunch && !newLaunch.posted && size > 0) {
+            const pct = Math.min(99, Math.floor(100 * bytes / size));
+            setOpeningStatus("发送中 " + pct + "%");
+          }
+          if (resolvedTid && state.activeThread?.id === resolvedTid && bytes < size) {
+            showToast(`正在上传附件 ${Math.floor(100 * bytes / size)}%`, 1600);
           }
         },
       }));
@@ -7431,6 +7768,7 @@ async function uploadAndPrepareAttachments(threadId, items) {
 // engines need a measurement after a hidden draft is restored or rewrapped.
 const contentSizedInput = window.CSS?.supports?.("field-sizing", "content");
 function resizeTextarea(el) {
+  syncWxDraftRefs(el);
   if (!el || contentSizedInput || !el.clientWidth) return;
   const top = el.scrollTop;
   el.style.height = "auto";
@@ -7444,7 +7782,8 @@ function bindComposerSizing() {
   let frame = 0;
   let viewportChanged = false;
   const resize = event => {
-    if (event?.type !== "input") viewportChanged = true;
+    if (event?.type === "input") syncWxDraftRefs(event.target);
+    else viewportChanged = true;
     if (frame) return;
     frame = requestAnimationFrame(() => {
       frame = 0;
@@ -7616,6 +7955,7 @@ async function openPickerSheet(mode) {
   const list = $("pickerOptionsList");
   const frame = $("pickerSheetBackdrop");
   const permission = type === "perm";
+  if (permission) $(scope + "PermissionBtn").setAttribute("aria-expanded", "true");
   sub.hidden = type === "effort";
   if (type !== "effort") {
     frame.classList.toggle("is-speed", type === "speed");
@@ -7680,8 +8020,9 @@ function closePickerSheet(restore = true) {
     delete chip.dataset.preview;
     paintChips(controlContext(ctx.scope));
   }
+  if (ctx && mode.endsWith("-perm")) $(ctx.scope + "PermissionBtn").setAttribute("aria-expanded", "false");
   if (restore && ctx) {
-    $(ctx.scope + (mode.endsWith("-perm") ? "AttachBtn" : "ModelChip"))?.focus({ preventScroll: true });
+    $(ctx.scope + (mode.endsWith("-perm") ? "PermissionBtn" : "ModelChip"))?.focus({ preventScroll: true });
   }
 }
 
@@ -7794,7 +8135,7 @@ async function applyPickerValue(value, confirmed = false) {
   }
 }
 
-function applyLoadedThreadData(threadId, data, { forceScroll = false } = {}) {
+function applyLoadedThreadData(threadId, data, { forceScroll = false, fromCache = false } = {}) {
   if (!data || threadId !== state.activeThreadId) return;
   const threadObj = { ...(data.thread || data) };
   // Keep valid history and approval/queue updates, but never let a lagging
@@ -7848,6 +8189,7 @@ function applyLoadedThreadData(threadId, data, { forceScroll = false } = {}) {
     ensureLiveStartedAt(threadId, Number(lastTurn?.startedAt || 0));
     const actPhase = String(data.activity?.phase || "").trim();
     if (actPhase) {
+      noteReceipt(threadId, data.activity, Date.now(), fromCache);
       state.livePhaseByThread.set(threadId, formatLivePhaseLabel(actPhase, threadObj?.provider));
     } else if (!state.livePhaseByThread.has(threadId)) {
       state.livePhaseByThread.set(threadId, `${providerName(threadObj?.provider)} 正在处理…`);
@@ -7879,6 +8221,7 @@ function applyLoadedThreadData(threadId, data, { forceScroll = false } = {}) {
   chatHistory.sync(turns, data.nextCursor);
   updateHistoryControl();
   state.activeThread = threadObj;
+  loadOriginalForDisplay(threadObj);
   state.loadingThreadId = "";
   if (typeof data.activityCursor === "string" && data.activityCursor) {
     state.activityCursor = data.activityCursor;
@@ -7934,6 +8277,12 @@ function updateDraftRecovery(threadId) {
 function switchDraft(threadId) {
   const previous = state.activeThreadId;
   if (previous === threadId) return;
+  // The provisional editor is already the live one. Never write its value
+  // again while a keyboard has an active composition or selected text.
+  if (!previous && newLaunch?.handoff === threadId) {
+    updateDraftRecovery(threadId);
+    return;
+  }
   const draft = currentDraft();
   if (previous && (draft.text || draft.attachments.length)) chatDrafts.set(previous, draft);
   showDraft(chatDrafts.get(threadId));
@@ -7962,7 +8311,7 @@ function releaseDraft(draft) {
 }
 
 function selectView(threadId) {
-  cancelDictation();
+  recoveryView = null;
   closeActionSheet();
   if (!$("notifySheetBackdrop").hidden) closeNotifySheet();
   if (!$("quotaSheetBackdrop").hidden) closeQuotaSheet();
@@ -8006,7 +8355,6 @@ function selectView(threadId) {
 }
 
 function showHomeView({ pushState = false } = {}) {
-  rememberReviewedPair();
   exitAnyFullscreen();
   if ($("filePreviewModal") && !$("filePreviewModal").hidden) {
     closeFilePreviewModal({ syncHistory: false });
@@ -8014,7 +8362,22 @@ function showHomeView({ pushState = false } = {}) {
   if ($("mediaLightbox") && !$("mediaLightbox").hidden) {
     closeLightbox();
   }
+  // The outgoing transcript remains on screen for the back animation.
+  // Detach players now, but keep their space until the transcript is cleared.
+  const playerSizes = Array.from($("chatStream")?.querySelectorAll("video, audio") || [],
+    player => [player, player.offsetWidth, player.offsetHeight]);
   releaseMediaElements($("chatStream"));
+  for (const [player, width, height] of playerSizes) {
+    if (!width || !height) {
+      player.remove();
+      continue;
+    }
+    const placeholder = document.createElement("div");
+    placeholder.setAttribute("aria-hidden", "true");
+    placeholder.style.width = width + "px";
+    placeholder.style.height = height + "px";
+    player.replaceWith(placeholder);
+  }
   releaseMediaElements($("liveTurnBox"));
   selectView("");
   state.loadingThreadId = "";
@@ -8032,13 +8395,17 @@ function showHomeView({ pushState = false } = {}) {
   state.lockConflict = null;
   state.planDockExpanded = null;
   clearLiveTurnBox();
-  $("chatStream")?.replaceChildren();
   stopMobiusLoaderLoop();
   renderTaskPlanDock();
   renderLockConflictDock();
+  const transition = motion?.prepareView(false);
   $("chatView").hidden = true;
   $("homeView").hidden = false;
+  const clearStream = () => { if (!state.activeThreadId && !showingOpening()) $("chatStream")?.replaceChildren(); };
+  if (transition) transition(clearStream);
+  else clearStream();
   renderThreadList();
+  deferUiCheck();
   if (pushState) {
     sheetNavigation.visit({ view: "home" }, connectionBase + "/m");
   }
@@ -8046,6 +8413,7 @@ function showHomeView({ pushState = false } = {}) {
 
 async function openThread(threadId, { pushState = true, seedThread = null } = {}) {
   if (!threadId) return;
+  focusDesk?.close();
   exitAnyFullscreen();
   if ($("filePreviewModal") && !$("filePreviewModal").hidden) {
     closeFilePreviewModal({ syncHistory: false });
@@ -8082,10 +8450,14 @@ async function openThread(threadId, { pushState = true, seedThread = null } = {}
       void refreshQuotas();
     }
   }
-  const hasSeedWithPending = Boolean(seedThread && state.pendingUserMessages.get(threadId)?.length);
+  const hasPending = Boolean(state.pendingUserMessages.get(threadId)?.length);
+  if (!seedThread && hasPending && summary) seedThread = summary;
+  const hasSeedWithPending = Boolean(seedThread && hasPending);
 
+  const transition = motion?.prepareView(true);
   $("homeView").hidden = true;
   $("chatView").hidden = false;
+  transition?.();
   resizeTextarea($("promptInput"));
 
   if (pushState) {
@@ -8101,7 +8473,7 @@ async function openThread(threadId, { pushState = true, seedThread = null } = {}
     // 命中内存缓存：0ms 秒开历史对话，随后静默后台同步最新 turn
     state.loadingThreadId = "";
     clearLiveTurnBox();
-    applyLoadedThreadData(threadId, { ...cached, pendingRequests: undefined }, { forceScroll: true });
+    applyLoadedThreadData(threadId, { ...cached, pendingRequests: undefined }, { forceScroll: true, fromCache: true });
     renderLockConflictDock();
     void loadActiveThread(threadId, { forceScroll: false, silent: true });
     return;
@@ -8110,7 +8482,7 @@ async function openThread(threadId, { pushState = true, seedThread = null } = {}
   if (hasSeedWithPending) {
     // 新建/分叉任务：立刻渲染用户刚发的消息气泡和运行状态，无需干等接口往返
     state.loadingThreadId = "";
-    state.activeThread = { ...seedThread, live: true, turns: Array.isArray(seedThread.turns) ? seedThread.turns : [] };
+    state.activeThread = { ...seedThread, live: seedThread.live ?? true, turns: Array.isArray(seedThread.turns) ? seedThread.turns : [] };
     clearLiveTurnBox();
     renderChatHeader();
     renderChatStream({ forceDom: true });
@@ -8131,8 +8503,7 @@ async function openThread(threadId, { pushState = true, seedThread = null } = {}
   renderChatHeader();
   clearLiveTurnBox();
   renderTaskPlanDock();
-  $("chatStream").innerHTML = renderMobiusLoader("正在加载会话…");
-  ensureMobiusLoaderLoop();
+  showHistoryWait();
   renderApprovalDock();
   renderLockConflictDock();
   renderQueuedStrip();
@@ -8178,8 +8549,7 @@ async function loadActiveThread(threadId, { forceScroll = false, silent = false 
             btn.addEventListener("click", () => {
               state.loadingThreadId = threadId;
               clearLiveTurnBox();
-              stream.innerHTML = renderMobiusLoader("正在加载会话…");
-              ensureMobiusLoaderLoop();
+              showHistoryWait();
               void loadActiveThread(threadId, { forceScroll: true });
             });
           }
@@ -8221,7 +8591,7 @@ function hydrateCachedThreads() {
     if (!raw) return false;
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed) && parsed.length) {
-      state.threads = parsed.filter((t) => ALLOWED_PROVIDERS.has(t.provider));
+      state.threads = parsed.filter((t) => isHomeConversation(t) && ALLOWED_PROVIDERS.has(t.provider));
       if (state.threads.length) {
         renderThreadList();
         return true;
@@ -8252,21 +8622,39 @@ async function readThreadList(silent) {
     const titleVersion = threadTitles.version();
     const version = listRevision;
     const thData = await apiGet("/api/threads?limit=80");
+    const rows = Array.isArray(thData.threads) ? [...thData.threads] : [];
+    const ids = new Set(rows.map(t => t.id));
+    const unseen = [...recentRestores].filter(([id, at]) => Date.now() - at < idleArchiveMs && !ids.has(id));
+    if (unseen.length) {
+      let known = new Map([...olderConversations, ...state.threads].map(t => [t.id, t]));
+      if (!restoredIndexLoaded && unseen.some(([id]) => !known.has(id))) {
+        const restored = await readConversationIndex(apiGet, () => version !== listRevision).catch(() => null);
+        if (restored && version === listRevision) {
+          known = new Map(restored.map(t => [t.id, t]));
+          restoredIndexLoaded = true;
+        }
+      }
+      for (const [id] of unseen) {
+        const row = known.get(id);
+        if (row && !row.archived && !state.archivedThreads.some(t => t.id === id)) rows.push(row);
+      }
+    }
     if (version !== listRevision) {
       listReadPending = true;
       return;
     }
     connectedAt = Date.now();
     if (!$("connSheetBackdrop").hidden) renderConnection();
-    state.threads = (Array.isArray(thData.threads) ? thData.threads : [])
-      .filter((t) => ALLOWED_PROVIDERS.has(t.provider));
+    projectAliases = thData.projectsMeta || {};
+    state.threads = rows.filter(t => isHomeConversation(t) && (ALLOWED_PROVIDERS.has(t.provider) || recentRestores.has(t.id)));
     for (const thread of state.threads) {
       threadTitles.apply(thread, titleVersion);
       desktopSessions.apply(thread);
     }
     if (!listReadPending) syncRunningThreadsFromList(state.threads);
+    focusSyncAt = Date.now();
+    focusDesk?.synced();
     persistThreadList();
-    stopMobiusLoaderLoop();
     renderThreadList();
     scheduleTopThreadsPrefetch();
     if (state.activeThreadId) {
@@ -8293,15 +8681,15 @@ async function readThreadList(silent) {
 let topPrefetchTimer = null;
 function scheduleTopThreadsPrefetch() {
   if (topPrefetchTimer) clearTimeout(topPrefetchTimer);
-  if (state.showArchived || state.activeThreadId || navigator.connection?.saveData) return;
+  if (state.showArchived || state.activeThreadId || newLaunch || navigator.connection?.saveData || focusDesk?.onBoard()) return;
   topPrefetchTimer = setTimeout(async () => {
     topPrefetchTimer = null;
-    if (state.activeThreadId || document.hidden || navigator.connection?.saveData) return;
-    const candidates = (state.threads || [])
+    if (state.activeThreadId || newLaunch || document.hidden || navigator.connection?.saveData) return;
+    const candidates = conversationList(false)
       .filter((t) => t?.id && !state.threadCache.has(t.id) && !state.prefetchInFlight.has(t.id))
       .slice(0, 2);
     for (const item of candidates) {
-      if (state.activeThreadId || document.hidden) break;
+      if (state.activeThreadId || newLaunch || document.hidden) break;
       await fetchThreadCompact(item.id).catch(() => {});
     }
   }, 650);
@@ -8366,11 +8754,11 @@ function renderSteerLead(entry, turns) {
     .filter(item => !item.verifyRequired || !item.probeUrl || cachedFileProbe(item.probeUrl)?.ok);
   const previews = thought ? media(thought).filter(item => item.kind === "image" || item.kind === "video") : [];
   const attachments = text ? media(text) : [];
-  const md = text && renderMarkdown(text, { isStreaming: true, promotedPaths: buildPromotedMediaPathSet(attachments) });
+  const { md, rest } = renderAgentReply(text, attachments, true);
   return `<div data-steer-lead="${escapeHtml(entry.id)}">
     ${thought ? renderClaudeThinkingHtml(thought, { label: "思考过程" }) : ""}
     ${previews.length ? renderClaudeTraceMediaBlockHtml(previews, { variant: "surface" }) : ""}
-    ${text ? `<div class="msg-agent progress-update"><div class="msg-agent-body">${md}</div>${renderMediaCardsHtml(attachments)}</div>` : ""}
+    ${text ? `<div class="msg-agent progress-update"><div class="msg-agent-body">${md}</div>${renderMediaCardsHtml(rest)}</div>` : ""}
   </div>`;
 }
 
@@ -8439,7 +8827,6 @@ function appendLocalMessage(threadId, entry) {
 }
 
 async function handleSendPrompt() {
-  cancelDictation();
   const input = $("promptInput");
   const draft = currentDraft();
   const rawText = draft.text.trim();
@@ -8559,6 +8946,7 @@ async function handleSendPrompt() {
       return;
     }
     if (pending && result.turn?.id) pending.turnId = result.turn.id;
+    if (pending && running && result.steered) pending.steerAcceptedAt = Date.now();
     const nextId = result.redirectedThreadId || result.thread?.id || result.threadId;
     if (nextId && nextId !== tid) {
       if (pending) removePendingUserMessage(tid, pending.id);
@@ -8703,35 +9091,249 @@ function renderWsBaseChips() {
 }
 
 let newTaskVersion = 0;
-async function openNewSheet() {
-  cancelDictation();
-  const version = ++newTaskVersion;
-  syncNewSend();
+let newLaunch = null;
+let unconfirmedLaunch = null;
+let workspaceRead = null;
+
+function showLaunchWarning(message = "尚未收到回执，草稿已保留。点发送可核对结果。", allowRepeat = false) {
+  $("launchMessage").textContent = message;
+  $("launchAgain").hidden = !allowRepeat;
+  $("launchWarning").hidden = false;
+}
+
+// A provisional conversation lives in the existing chat view. There is
+// deliberately no thread id until the host acknowledges this exact command.
+let savedOpeningNote = null;
+function showingOpening() {
+  return Boolean(newLaunch?.visible);
+}
+
+function setOpeningStatus(text) {
+  if (!newLaunch || newLaunch.status === text) return;
+  newLaunch.status = text;
+  if (showingOpening()) setPhase($("launchStatus"), text);
+}
+
+function updateOpeningClock() {
+  if (!showingOpening()) return;
+  const ms = Date.now() - newLaunch.started;
+  const clock = $("launchTime");
+  clock.textContent = formatElapsedCompact(ms);
+  if (ms >= 10000 && !newLaunch.slow) {
+    newLaunch.slow = true;
+    setOpeningStatus(newLaunch.posted
+      ? (newLaunch.received ? "正在启动，可先返回" : "等待确认，可先返回")
+      : "发送中，可先返回");
+  }
+}
+
+function paintOpening() {
+  const launch = newLaunch;
+  if (!launch || launch.visible || state.activeThreadId || $("newSheetBackdrop").hidden) return;
+  launch.visible = true;
+  const chat = $("chatView");
+  const sheet = $("newSheetBackdrop");
+  const input = $("promptInput");
+  // Keep ownership of the native Back action on the creation sheet until
+  // its entry can be replaced by the confirmed URL. No temporary URL or id.
+  sheet.classList.add("showing-conversation");
+  sheet.inert = true;
+  $("homeView").hidden = true;
+  chat.classList.add("is-opening");
+  chat.hidden = false;
+  chat.inert = false;
+  $("chatTitle").textContent = launch.title;
+  $("chatMeta").innerHTML = brandIconHtml(launch.provider, "is-xs") +
+    "<span>" + escapeHtml([providerName(launch.provider), shortDirName(launch.cwd)].filter(Boolean).join(" · ")) + "</span>";
+  $("chatStateBadge").hidden = true;
+  renderQuotaTrigger();
+  $("returnToOpening").hidden = true;
+  $("activeThreadMenu").setAttribute("aria-label", launch.title);
+  $("chatContextRing").hidden = true;
+  $("earlierMessages").hidden = true;
+  $("chatStream").innerHTML = renderOptimisticBubbleHtml({
+    id: "opening", displayText: launch.text, media: launch.media,
+  });
+  clearLiveTurnBox();
+  $("chatStream").querySelectorAll(".user-file-tile").forEach(el => { el.disabled = true; });
+  $("newLaunch").hidden = false;
+  $("launchEngine").textContent = providerName(launch.provider);
+  setPhase($("launchStatus"), launch.status, true);
+  ensureMobiusLoaderLoop();
+  const ctx = controlContext("new");
+  if (ctx) paintChips({ ...ctx, scope: "chat" });
+  for (const id of openingControls) $(id).disabled = true;
+  input.value = launch.note;
+  input.placeholder = "可以先写下一句…";
+  resizeTextarea(input);
+  updateComposerButtons();
+  updateOpeningClock();
+  launch.timer = setInterval(updateOpeningClock, 1000);
+  const scroll = $("chatScroll");
+  scroll.scrollTop = scroll.scrollHeight;
+  if (document.documentElement.dataset.motion !== "reduce") {
+    $("chatStream").animate?.([{ transform: "translateY(6px)", opacity: .3 }, { transform: "none", opacity: 1 }],
+      { duration: 190, easing: "cubic-bezier(.2,.8,.24,1)" });
+  }
+}
+
+const openingControls = ["activeThreadMenu", "chatMore", "chatAttachBtn", "chatModelChip", "chatPermissionBtn", "chatQuotaBtn"];
+
+function leaveOpening(handoff = false) {
+  const launch = newLaunch;
+  if (!launch?.visible) return;
+  launch.visible = false;
+  clearInterval(launch.timer);
+  launch.note = $("promptInput").value;
+  if (!handoff) $("promptInput").blur();
+  clearPhase($("launchStatus"));
+  $("newLaunch").hidden = true;
+  stopMobiusLoaderLoop();
+  $("newSheetBackdrop").classList.remove("showing-conversation");
+  $("newSheetBackdrop").inert = false;
+  $("chatView").classList.remove("is-opening");
+  for (const id of openingControls) $(id).disabled = false;
+  if (handoff) return;
+  $("chatStream").getAnimations?.().forEach(a => a.cancel());
+  $("promptInput").value = "";
+  $("chatStream").replaceChildren();
+  $("chatView").hidden = true;
+  $("homeView").hidden = false;
+  const pending = $("returnToOpening");
+  $("openingBrand").innerHTML = brandIconHtml(launch.provider, "list-engine");
+  pending.querySelector(".thread-title").textContent = launch.title;
+  pending.setAttribute("aria-label", "返回正在创建的会话 · " + launch.title);
+  pending.hidden = false;
+  syncRunningIcons(pending);
+  renderThreadList();
+}
+
+function showLaunch(text, items, provider, cwd, matches) {
+  clearTimeout(toastTimer);
+  $("toast").hidden = true;
+  const media = items.map(item => ({
+    kind: item.isImage ? "image" : "file", name: item.name, sizeLabel: formatAttachBytes(item.size),
+    previewUrl: item.previewUrl || "",
+  }));
+  const title = namingEnabled && makeTitle(text, { images: items.some(item => item.isImage) });
+  newLaunch = { text, provider, cwd, media, matches, title: title || "新会话",
+    status: "发送中…", note: "", posted: false,
+    visible: false, started: Date.now(), timer: 0 };
+  // Preserve an unsent follow-up across an explicit retry of the same draft.
+  if (savedOpeningNote?.matches() && !$("openingNoteBox").hidden) {
+    newLaunch.note = $("openingNote").value;
+    $("openingNote").value = "";
+    $("openingNoteBox").hidden = true;
+    savedOpeningNote = null;
+  }
+  $("newPromptInput").blur();
+  paintOpening();
+}
+
+function updateLaunchProgress(stage) {
+  if (!newLaunch?.posted) return;
+  if (stage === "pending") newLaunch.received = true;
+  const label = newLaunch.received ? "正在启动" : "等待确认";
+  setOpeningStatus(label + (newLaunch.slow ? "，可先返回" : "…"));
+}
+
+function finishLaunch() {
+  leaveOpening();
+  const note = newLaunch?.note || "";
+  if (note.trim() && !newLaunch?.noteSaved) {
+    // No automatic merge into the original prompt, especially on ambiguous
+    // delivery. Only the user can choose to add this separate text.
+    $("openingNote").value = [$("openingNote").value, note].filter(Boolean).join("\n\n");
+    savedOpeningNote = $("openingNote").value === note ? { matches: newLaunch.matches } : null;
+    $("openingNoteBox").hidden = false;
+  }
+  newLaunch = null;
+  $("launchStatus").textContent = "";
+  $("launchTime").textContent = "";
+  $("returnToOpening").hidden = true;
+}
+
+function openingMedia(id, { images, savedFiles }) {
+  return [
+    ...images.map(img => ({
+      kind: "image", name: img.name || "image.jpg", previewUrl: img.dataUrl, downloadUrl: img.dataUrl,
+    })),
+    ...savedFiles.map(sf => buildMediaUrls(sf.path, id, { name: sf.name, sizeLabel: sf.sizeLabel })).filter(Boolean),
+  ];
+}
+
+function saveOpeningNote(id, launch) {
+  if (!launch || !id || !launch.note.trim() || launch.noteSaved) return;
+  restoreUnsentDraft(id, { text: launch.note, attachments: [] });
+  launch.noteSaved = true;
+}
+
+function clearSubmittedDraft() {
+  $("newPromptInput").value = "";
+  titleHint?.();
+  resizeTextarea($("newPromptInput"));
+  state.newServiceTier = "";
+  clearAttachments("new");
+}
+
+function openNewSheet(focusInput = false) {
+  if (state.activeThreadId) showHomeView({ pushState: true });
+  const sheet = $("newSheetBackdrop");
+  const input = $("newPromptInput");
   $("createWsBox").hidden = true;
-  $("newSheetBackdrop").hidden = false;
+  sheet.hidden = false;
+  if (newLaunch) {
+    paintOpening();
+    return;
+  }
+  const version = ++newTaskVersion;
+  // Keep focus in the original tap, including on mobile browsers that
+  // won't open the keyboard from an async callback. Shares don't steal it.
+  if (focusInput) input.focus({ preventScroll: true });
+  syncNewSend();
+  titleHint?.();
+  resizeTextarea(input);
+  paintChips(controlContext("new"));
   renderRecentDirChips();
-  if (!state.profiles.length) await refreshProfiles();
-  if (version !== newTaskVersion) return;
-  await ensureModelsLoaded(state.newProvider, { profileId: activeProfile(state.newProvider, null) });
-  renderNewControlChips();
-  if (!state.workspacesInfo) {
-    apiGet("/api/fs/workspaces").then((info) => {
+
+  // None of these independent reads should gate typing or workspace choice.
+  const provider = state.newProvider;
+  const current = () => version === newTaskVersion && !sheet.hidden && !newLaunch;
+  void apiGet("/api/settings").then(data => {
+    if (!current()) return;
+    namingEnabled = data?.settings?.agentAutoTitle !== false;
+    titleHint?.();
+  }).catch(() => {});
+  if (state.workspacesInfo) renderWsBaseChips();
+  else {
+    workspaceRead ??= apiGet("/api/fs/workspaces").then(info => {
       state.workspacesInfo = info;
-      state.selectedWsParent = info?.defaultBaseDir || "";
+      if (!state.selectedWsParent) state.selectedWsParent = info?.defaultBaseDir || "";
+    }).catch(() => {}).finally(() => { workspaceRead = null; });
+    void workspaceRead.then(() => {
+      if (!current()) return;
       renderWsBaseChips();
       renderRecentDirChips();
-    }).catch(() => {});
-  } else {
-    renderWsBaseChips();
+    });
   }
-  setTimeout(() => {
-    if (version === newTaskVersion && !$("newSheetBackdrop").hidden && !state.pickerMode && !actionScope) resizeTextarea($("newPromptInput"));
-  }, 80);
+  void (async () => {
+    if (!state.profiles.length) await refreshProfiles();
+    if (!current() || provider !== state.newProvider) return;
+    const profileId = activeProfile(provider, null);
+    await ensureModelsLoaded(provider, { profileId });
+    if (current() && provider === state.newProvider && profileId === activeProfile(provider, null)) {
+      if (unconfirmedLaunch?.matches()) paintChips(controlContext("new"));
+      else renderNewControlChips();
+    }
+  })();
 }
 
 function closeNewSheet() {
-  cancelDictation();
-  newTaskVersion++;
+  if (showingOpening()) {
+    $("newSheetBackdrop").dataset.fromOpening = "true";
+    leaveOpening();
+  }
+  if (!newLaunch) newTaskVersion++;
   if (actionScope === "new") closeActionSheet();
   if (state.pickerMode?.startsWith("new-")) closePickerSheet();
   $("newSheetBackdrop").hidden = true;
@@ -8768,8 +9370,7 @@ async function handleCreateWorkspace() {
   }
 }
 
-async function submitNewTask() {
-  cancelDictation();
+async function submitNewTask({ sendAgain = false } = {}) {
   const btn = $("submitNewTaskBtn");
   if (!btn || btn.disabled || $("newSheetBackdrop").hidden) return;
   const version = newTaskVersion;
@@ -8787,26 +9388,63 @@ async function submitNewTask() {
   const serviceTier = state.newServiceTier;
   const permission = state.newPermissionMode;
   const draft = { text: rawPrompt, attachments: attachSnapshot };
-  const unchanged = () => version === newTaskVersion && view === viewVersion &&
-    provider === state.newProvider && !$("newSheetBackdrop").hidden &&
+  const sameContents = () => provider === state.newProvider &&
     model === state.newModel && effort === state.newEffort && serviceTier === state.newServiceTier && permission === state.newPermissionMode &&
     cwd === $("newCwdInput").value.trim() &&
     sameDraft(draft, $("newPromptInput").value.trim(), state.newAttachments);
+  const unchanged = () => version === newTaskVersion && view === viewVersion &&
+    !$("newSheetBackdrop").hidden && sameContents();
 
+  // Check the exact earlier command before allowing a second copy of the
+  // same draft. A changed draft is a separate user action.
+  const previous = unconfirmedLaunch;
+  if (previous?.matches() && !sendAgain) {
+    btn.disabled = true;
+    previous.current = unchanged;
+    showLaunchWarning("正在核对上次发送的结果…");
+    try {
+      const pending = await recoverPendingCommands();
+      if (previous === unconfirmedLaunch && unchanged()) {
+        if (pending.has(previous.id)) showLaunchWarning("电脑已收到，正在创建会话。可以先返回列表。");
+        else showLaunchWarning("未确认是否送达，再发可能重复。", true);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+    return;
+  }
+  if (sendAgain && ($("launchWarning").hidden || $("launchAgain").hidden || !previous?.matches())) return;
+  $("launchWarning").hidden = true;
   btn.disabled = true;
-  btn.setAttribute("aria-label", attachSnapshot.length ? "上传并启动中…" : "启动中…");
+  btn.setAttribute("aria-label", "发送中…");
   btn.classList.add("is-busy");
+  let profileId;
   try {
-    if (!state.profiles.length) await refreshProfiles();
-    const profileId = activeProfile(provider, null);
+    showLaunch(rawPrompt, attachSnapshot, provider, cwd, sameContents);
+    const painted = attachSnapshot.length ? afterChatPaint() : null;
+    if (!state.profiles.length) {
+      setOpeningStatus("确认账号…");
+      await refreshProfiles();
+    }
+    profileId = activeProfile(provider, null);
     if (!profileId) throw new Error("未确认可用账号，请刷新后再试");
-    const { images, extraText, savedFiles } = await uploadAndPrepareAttachments("", attachSnapshot);
-    if (!unchanged() || profileId !== activeProfile(provider, null)) {
+    if (painted) await painted;
+    if (!sameContents() || profileId !== activeProfile(provider, null)) {
+      showToast("任务内容或账号已变化，本次未发送");
+      return;
+    }
+    setOpeningStatus("发送中…");
+    const { images, extraText, savedFiles } = await uploadAndPrepareAttachments("", attachSnapshot, { firstTurn: true });
+    if (!sameContents() || profileId !== activeProfile(provider, null)) {
       showToast("任务内容或账号已变化，本次未启动，请核对后重试");
       return;
     }
     const basePrompt = rawPrompt || (images.length && !extraText ? "请查看我上传的图片。" : "请查看我上传的附件。");
     const prompt = `${basePrompt}${extraText}`.trim();
+    setOpeningStatus("发送中…");
+    unconfirmedLaunch = null;
+    newLaunch.posted = true;
+    newLaunch.prepared = { images, savedFiles };
     const res = await apiPost("/api/thread/new", {
       provider,
       profileId,
@@ -8817,47 +9455,67 @@ async function submitNewTask() {
       effort: effort || "",
       ...(provider === "codex" && serviceTier ? { serviceTier } : {}),
       permissionMode: permission || "workspace",
-    });
-    if (!unchanged()) {
-      scheduleRefreshThreads(50);
-      showToast("已按提交时的内容启动，保留当前草稿");
-      return;
-    }
+    }, updateLaunchProgress);
+    void nameCreatedThread((path,body)=>apiPost("/"+path,body),res,basePrompt,images.length>0);
     const newThread = res?.thread || null;
     const newId = newThread?.id || res?.threadId || res?.id || "";
-    $("newPromptInput").value = "";
-    resizeTextarea($("newPromptInput"));
-    state.newServiceTier = "";
-    clearAttachments("new");
+    if (!unchanged()) {
+      leaveOpening();
+      if (newId && newId !== state.activeThreadId) {
+        // Keep a cold reopen off the blocking history loader. Use only the
+        // confirmed ID and local text, never a guess from the latest title.
+        if (!state.pendingUserMessages.has(newId)) {
+          addPendingUserMessage(newId, basePrompt, [], {
+            displayText: rawPrompt,
+            media: attachSnapshot.map(item => ({
+              kind: "file", name: item.name, sizeLabel: formatAttachBytes(item.size),
+            })),
+          });
+        }
+        if (!state.threads.some(t => t.id === newId)) {
+          const opened = newThread || {};
+          state.threads.unshift({
+            id: newId, provider, profileId, cwd: opened.cwd || cwd,
+            name: opened.name || newLaunch.title, model, reasoningEffort: effort,
+            updatedAt: opened.updatedAt || Math.floor(Date.now() / 1000),
+            live: opened.live ?? true,
+          });
+          renderThreadList();
+        }
+      }
+      saveOpeningNote(newId, newLaunch);
+      scheduleRefreshThreads(50);
+      if (sameContents()) {
+        clearSubmittedDraft();
+        showToast("新会话已创建，可从会话列表打开");
+      } else showToast("已按提交时的内容启动，保留当前草稿");
+      return;
+    }
+    if (newId && showingOpening()) {
+      newLaunch.handoff = newId;
+      newLaunch.noteSaved = true;
+      leaveOpening(true);
+    }
+    clearSubmittedDraft();
     closeNewSheet();
-    void refreshThreads();
+    scheduleRefreshThreads(120);
     if (newId) {
-      const optimisticMedia = [
-        ...images.map((img) => ({
-          kind: "image",
-          previewUrl: img.dataUrl,
-          downloadUrl: img.dataUrl,
-          name: img.name || "image.jpg",
-        })),
-        ...savedFiles
-          .map((sf) => buildMediaUrls(sf.path, newId, { name: sf.name, sizeLabel: sf.sizeLabel }))
-          .filter(Boolean),
-      ];
+      const optimisticMedia = openingMedia(newId, newLaunch.prepared);
       addPendingUserMessage(newId, basePrompt, [], {
         displayText: rawPrompt || (optimisticMedia.length ? "" : basePrompt),
         media: optimisticMedia,
       });
       state.livePhaseByThread.set(newId, `${providerName(provider)} 正在处理…`);
       state.liveFalseStreakByThread.delete(newId);
-      state.liveStartedAtByThread.set(newId, Date.now());
-      trackRunningThread(newId, { provider, title: newThread?.name || prompt.slice(0, 42) });
+      state.liveStartedAtByThread.set(newId, newLaunch.started);
+      trackRunningThread(newId, { provider, title: newThread?.name || newLaunch.title });
       await openThread(newId, {
         seedThread: newThread || {
           id: newId,
           provider,
           profileId,
           cwd,
-          name: prompt.slice(0, 42),
+          name: newLaunch.title,
           model: model || "",
           reasoningEffort: effort || "",
           ...(serviceTier ? { serviceTier } : {}),
@@ -8870,23 +9528,69 @@ async function submitNewTask() {
       showToast("任务已发起");
     }
   } catch (err) {
+    if (newLaunch?.posted && err.uncertain && err.clientRequestId) {
+      leaveOpening();
+      unconfirmedLaunch = {
+        note: newLaunch.note, text: rawPrompt, title: newLaunch.title, prepared: newLaunch.prepared,
+        seed: { provider, profileId, cwd, model, reasoningEffort: effort, serviceTier, permissionMode: permission },
+        id: err.clientRequestId, current: unchanged,
+        matches: () => profileId === activeProfile(provider, null) && sameContents(),
+      };
+      scheduleRefreshThreads(50);
+      if (unchanged()) {
+        showLaunchWarning();
+        return;
+      }
+    }
     showToast(err.uncertain ? err.message : `发起失败：${err.message}`, 3500);
   } finally {
+    finishLaunch();
     btn.disabled = false;
+    if (!$("newSheetBackdrop").hidden) {
+      resizeTextarea($("newPromptInput"));
+      if (unconfirmedLaunch?.matches()) paintChips(controlContext("new"));
+      else renderNewControlChips();
+    }
     btn.setAttribute("aria-label", "开始任务");
     btn.classList.remove("is-busy");
   }
 }
 
 /* 额度与连接弹层 */
+let balanceCheckTimer = 0;
+let balancePanelVersion = 0;
+
+// Reopening stale data is a fresh user request even inside the background
+// cooldown. Limit failed reads to one automatic retry per visible attempt.
+async function checkBalancePanel(force = false, retried = false) {
+  const version = ++balancePanelVersion;
+  clearTimeout(balanceCheckTimer);
+  const current = () => quotaFor(state.quotas, "deepseek", activeProfile("deepseek"));
+  const due = balanceDue(current(), readOnlyRefresh);
+  const message = await refreshQuotas({ force: force || due });
+  if (version !== balancePanelVersion || $("quotaSheetBackdrop").hidden) return message;
+  const row = current();
+  const delay = nextBalanceCheck(row, readOnlyRefresh, retried);
+  if (delay) {
+    const wasStale = balanceDue(row, readOnlyRefresh);
+    balanceCheckTimer = setTimeout(() => {
+      if (version !== balancePanelVersion || document.hidden || $("quotaSheetBackdrop").hidden) return;
+      void checkBalancePanel(false, wasStale);
+    }, delay);
+  }
+  return message;
+}
+
 function openQuotaSheet() {
   $("quotaSheetBackdrop").hidden = false;
   void mobileBalance.prepare();
   renderQuotaSheet();
-  void refreshQuotas({ force: false });
+  void checkBalancePanel();
 }
 
 function closeQuotaSheet() {
+  balancePanelVersion++;
+  clearTimeout(balanceCheckTimer);
   $("balanceBackdrop").hidden = true;
   $("quotaSheetBackdrop").hidden = true;
 }
@@ -8917,7 +9621,7 @@ function showBalance(mode) {
 }
 
 
-/* 手机通知系统（原生通知桥接 + PWA Web Notification + 应用内悬浮横幅 + 电脑端直推配置） */
+/* 手机通知系统（原生通知桥接 + PWA Web Notification + 电脑端直推配置） */
 function mergeNotifyPrefs(raw = {}, base = DEFAULT_NOTIFY_PREFS) {
   const src = raw && typeof raw === "object" ? raw : {};
   const b = base && typeof base === "object" ? base : DEFAULT_NOTIFY_PREFS;
@@ -9295,42 +9999,6 @@ function vibrateNotice(kind = "task_completed") {
   } catch {}
 }
 
-function noticeKindIconSvg(kind = "") {
-  if (kind === "approval_required") {
-    return `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M12 8v4"/><circle cx="12" cy="16" r=".8" fill="currentColor"/></svg>`;
-  }
-  if (kind === "model_issue") {
-    return `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><circle cx="12" cy="17" r=".8" fill="currentColor"/></svg>`;
-  }
-  return `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
-}
-
-function showInAppNoticeBanner(notice) {
-  const el = $("noticeBanner");
-  if (!el || !notice) return;
-  state.activeBannerNotice = notice;
-  el.classList.remove("is-completed", "is-approval", "is-issue");
-  if (notice.kind === "approval_required") el.classList.add("is-approval");
-  else if (notice.kind === "model_issue") el.classList.add("is-issue");
-  else el.classList.add("is-completed");
-  $("noticeBannerIcon").innerHTML = noticeKindIconSvg(notice.kind);
-  $("noticeBannerTitle").textContent = notice.title || "Cantor 通知";
-  $("noticeBannerBody").textContent = notice.body || "";
-  el.hidden = false;
-  clearTimeout(noticeBannerTimer);
-  const autoHideMs = notice.severity === "urgent" ? 9000 : 5800;
-  noticeBannerTimer = setTimeout(() => {
-    hideInAppNoticeBanner();
-  }, autoHideMs);
-}
-
-function hideInAppNoticeBanner() {
-  clearTimeout(noticeBannerTimer);
-  const el = $("noticeBanner");
-  if (el) el.hidden = true;
-  state.activeBannerNotice = null;
-}
-
 function traceNotice(stage) {
   try { window.HarmonyBridge?.recordNoticeStage?.(stage); } catch {}
 }
@@ -9384,7 +10052,7 @@ function dispatchSystemNotification(notice, via = "local") {
   return false;
 }
 
-function deliverMobileNotice(rawNotice, { force = false, via = "local" } = {}) {
+function deliverMobileNotice(rawNotice, { force = false, via = "local", inboxOnly = false } = {}) {
   if (!rawNotice || typeof rawNotice !== "object") return false;
   const kind = String(rawNotice.kind || "task_completed");
   if (!force && isLegacyQuotaNotice(rawNotice)) {
@@ -9440,7 +10108,8 @@ function deliverMobileNotice(rawNotice, { force = false, via = "local" } = {}) {
   renderNotifyTrigger();
   if (!$("notifySheetBackdrop")?.hidden) renderNotifyRecentList();
 
-  if (suppressForActiveChat) return false;
+  if (suppressForActiveChat || (!force && focusDesk?.quiet(notice))) return false;
+  if (inboxOnly) return true;
 
   const shouldSendSystem = force || !isVisible || !state.notifyPrefs.onlyWhenBackground || !isViewingSameThread;
   if (shouldSendSystem) {
@@ -9451,7 +10120,6 @@ function deliverMobileNotice(rawNotice, { force = false, via = "local" } = {}) {
     }
   }
   if (isVisible) {
-    showInAppNoticeBanner(notice);
     playNoticeTone(kind);
     vibrateNotice(kind);
   }
@@ -9722,7 +10390,8 @@ function renderNotifyRecentList() {
     const key = noticeKey(n);
     const unixSec = Math.floor(Number(n.createdAtMs || Date.now()) / 1000);
     const type = noticeType(n);
-    const info = n.kind === "attention" ? "置顶关注" : n.kind === "approval_required" ? "待回复" : n.kind === "task_completed" ? "已完成" :
+    const info = n.kind === "attention" ? "置顶关注" : n.kind === "local_alert" ? "电脑提醒" :
+      n.kind === "approval_required" ? "待处理" : n.kind === "task_completed" ? "已完成" :
       type === "quota" ? "额度提醒" : type === "connection" ? "设备连接" : "模型异常";
     const tag = ALLOWED_PROVIDERS.has(n.provider) ? providerName(n.provider) : "";
     const unread = unreadNotices.has(key);
@@ -9828,27 +10497,27 @@ function renderNotifySheet() {
       permBar.hidden = false;
       permBar.classList.add("is-ok");
       permBadge.textContent = hasNativeNotificationBridge()
-        ? "系统通知权限已开启 · 支持通知栏横幅提醒"
-        : "浏览器系统通知已授权 · 支持弹窗提醒";
+        ? "系统通知权限已开启，横幅由系统设置控制。"
+        : "已允许浏览器发送系统通知。";
       grantBtn.hidden = true;
     } else if (perm === "denied") {
       permBar.hidden = false;
       permBar.classList.add("is-warn");
-      permBadge.textContent = "系统通知已被禁用（请在手机系统设置中开启，当前仍保留应用内横幅提醒）";
+      permBadge.textContent = "系统通知已关闭。仍可在 Cantor 通知中心查看记录。";
       grantBtn.hidden = true;
     } else if (perm === "prompt") {
       permBar.hidden = false;
       permBar.classList.add("is-warn");
-      permBadge.textContent = "尚未授予系统通知权限，授权后可在手机通知栏弹出横幅";
+      permBadge.textContent = "允许系统通知后，可在手机通知栏查看提醒。";
       grantBtn.hidden = false;
     } else if (isLegacyNativeShell()) {
       permBar.hidden = false;
       permBar.classList.add("is-warn");
-      permBadge.textContent = "检测到旧版鸿蒙安装包，缺少系统通知栏权限：用数据线重装新版即可弹系统通知（当前仅应用内横幅生效）";
+      permBadge.textContent = "当前版本不支持系统通知，请更新 Cantor。提醒仍会保留在通知中心。";
       grantBtn.hidden = true;
     } else {
       permBar.hidden = false;
-      permBadge.textContent = "当前环境使用应用内横幅 + 提示音提醒（需要息屏推送可展开下方远程推送）";
+      permBadge.textContent = "当前环境不支持系统通知。请在 Cantor 通知中心查看提醒。";
       grantBtn.hidden = true;
     }
   }
@@ -9930,119 +10599,12 @@ function closeConnSheet() {
 }
 
 /* 导入微信需求 / 合并聊天记录（文件传输助手一键抓取 + 鸿蒙系统分享接收） */
-const WX_HEADER_RE = /^([^\r\n:：]{1,200}?)\s+((?:\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?\s+)?\d{1,2}:\d{2}(?::\d{2})?)$/;
-const WX_CN_DATE_TAIL_RE = /\s+\d{4}年\d{1,2}月\d{1,2}日\s+\d{1,2}:\d{2}(?::\d{2})?$/;
-const WX_NON_BODY_NEXT_RE = /^(?:聊天记录|【嵌套记录|【\/嵌套记录】|(?:文件|图片|视频|语音|动画表情)(?:\s|$)|未下载(?:\s|$))/;
-const WX_COLON_HEADER_RE = /^([^\r\n:：]{1,36})[：:]\s*$/;
-const WX_DATE_SEP_RE = /^[—\-–=_]{2,}\s*\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?.*\s*[—\-–=_]{0,}$/;
-const WX_MEDIA_TAG_RE = /\[(?:图片|文件|视频|语音|动画表情|链接|聊天记录|位置|小程序|音乐)(?:[^\]]{0,80})\]/g;
-
+// The desktop receipt and the mobile draft use the same parser.
 const WX_DEFAULT_PROMPT = "以下是从微信转发/导入的客户聊天记录与附带素材，请先通读文字与全部图片/文档，提炼一份清晰的结构化需求清单（项目目标、核心内容与硬性要求、交付物格式、时间节点、尚待与客户确认的模糊点）：";
 
 function parseWeChatTextClient(rawText = "") {
-  const normalized = String(rawText || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
-  if (!normalized) {
-    return { formatted: "", messages: [], senders: [], mediaCount: 0, messageCount: 0, isStructured: false };
-  }
-  const lines = normalized.split("\n");
-  const nonEmptyLines = lines.map((l) => l.trim()).filter(Boolean);
-  let isWeixin4InlineStream = false;
-  for (let i = 1; i < nonEmptyLines.length; i += 1) {
-    if (WX_CN_DATE_TAIL_RE.test(nonEmptyLines[i - 1]) && WX_CN_DATE_TAIL_RE.test(nonEmptyLines[i])) {
-      isWeixin4InlineStream = true;
-      break;
-    }
-  }
-  const messages = [];
-  const senderSet = new Set();
-  let mediaCount = 0;
-  let current = null;
-  let currentDate = "";
-
-  const flush = () => {
-    if (!current) return;
-    const body = current.lines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
-    if (body) messages.push({ sender: current.sender, time: current.time, body });
-    else if (current.sender) messages.push({ sender: "", time: current.time, body: current.sender });
-    current = null;
-  };
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const trimmed = lines[i].trim();
-    if (!trimmed) {
-      if (current && current.lines.length && current.lines[current.lines.length - 1] !== "") {
-        current.lines.push("");
-      }
-      continue;
-    }
-    const mm = trimmed.match(WX_MEDIA_TAG_RE);
-    if (mm) mediaCount += mm.length;
-    if (WX_DATE_SEP_RE.test(trimmed)) {
-      currentDate = trimmed.replace(/^[—\-–=_\s]+|[—\-–=_\s]+$/g, "");
-      continue;
-    }
-    const hm = trimmed.match(WX_HEADER_RE);
-    if (hm) {
-      let nextNonEmpty = "";
-      for (let j = i + 1; j < lines.length; j += 1) {
-        const cand = lines[j].trim();
-        if (cand) { nextNonEmpty = cand; break; }
-      }
-      const headText = hm[1].trim();
-      const rawTime = hm[2].trim();
-      const time = currentDate && !/\d{4}/.test(rawTime) ? `${currentDate} ${rawTime}` : rawTime;
-      const looksLikeInlineMsg = !nextNonEmpty
-        || (isWeixin4InlineStream && WX_CN_DATE_TAIL_RE.test(trimmed))
-        || WX_HEADER_RE.test(nextNonEmpty)
-        || WX_DATE_SEP_RE.test(nextNonEmpty)
-        || WX_NON_BODY_NEXT_RE.test(nextNonEmpty)
-        || WX_NON_BODY_NEXT_RE.test(headText)
-        || !/[\p{L}\p{N}]/u.test(headText)
-        || /[，。！？?!,]/.test(headText)
-        || headText.length > 18;
-      flush();
-      if (looksLikeInlineMsg) {
-        messages.push({ sender: "", time, body: headText });
-      } else {
-        senderSet.add(headText);
-        current = { sender: headText, time, lines: [] };
-      }
-      continue;
-    }
-    const cm = trimmed.match(WX_COLON_HEADER_RE);
-    if (cm && cm[1].length <= 24 && !/^(?:时间|地点|主题|要求|备注|说明|附件|链接|总结|结论|引用|方式[一二三四五\d])$/.test(cm[1].trim())) {
-      flush();
-      const sender = cm[1].trim();
-      senderSet.add(sender);
-      current = { sender, time: currentDate, lines: [] };
-      continue;
-    }
-    if (!current) current = { sender: "", time: "", lines: [trimmed] };
-    else current.lines.push(trimmed);
-  }
-  flush();
-
-  const structured = messages.filter((m) => m.sender);
-  const timedInlineCount = messages.filter((m) => !m.sender && m.time).length;
-  const isStructured = structured.length >= 2 || (structured.length === 1 && Boolean(structured[0].time));
-  const formatted = isStructured
-    ? messages.map((m) => {
-      if (!m.sender) return m.time ? `（${m.time}）${m.body}` : m.body;
-      const head = m.time ? `**${m.sender}**（${m.time}）` : `**${m.sender}**`;
-      return m.body.includes("\n") ? `${head}：\n${m.body}` : `${head}：${m.body}`;
-    }).join("\n\n")
-    : (timedInlineCount >= 2
-      ? messages.map((m) => (m.time ? `（${m.time}）${m.body}` : m.body)).join("\n")
-      : normalized.replace(/\n{3,}/g, "\n\n"));
-
-  return {
-    formatted,
-    messages,
-    senders: [...senderSet],
-    mediaCount,
-    messageCount: isStructured ? structured.length : (timedInlineCount >= 2 ? messages.length : lines.filter((l) => l.trim()).length),
-    isStructured: isStructured || timedInlineCount >= 2,
-  };
+  const parsed = parseWeChatChatText(rawText);
+  return { ...parsed, mediaCount: parsed.mediaMentions.length };
 }
 
 function setWxCaptureStatus(text = "", tone = "") {
@@ -10060,8 +10622,13 @@ function setWxCaptureStatus(text = "", tone = "") {
 }
 
 function syncWxReviewButton() {
-  $("wxReviewBtn").hidden = !$("wxRawTextInput").value.trim() &&
+  const empty = !$("wxRawTextInput").value.trim() &&
     !state.wxAttachments.length && !state.wxCapturedFiles.length;
+  $("wxReviewBtn").hidden = empty;
+  $("wxSubmitRow").hidden = empty;
+  $("wxClearBtn").hidden = empty;
+  $("wxFormatChip").hidden = empty;
+  $("wxTargetField").hidden = empty || !state.activeThreadId;
 }
 
 let wxReviewSnapshot;
@@ -10089,7 +10656,8 @@ function openWxReview() {
     <small>${meta.join(" · ")}</small></div></div>` + entries.map(item => `
     <article><header>${escapeHtml(item.sender || "消息")}<time>${escapeHtml(item.time || "")}</time></header>
     <p>${escapeHtml(item.body)}</p></article>`).join("") + files.map((file, idx) => {
-      const src = idx < state.wxCapturedFiles.length ? resolveWxCapturedPreviewUrl(file, 460) :
+      const src = idx < state.wxCapturedFiles.length
+      ? ((file.isImage || file.kind === "screenshot") ? resolveWxCapturedPreviewUrl(file, 460) : "") :
         file.isImage && file.previewUrl?.startsWith("blob:") ? file.previewUrl : "";
       const thumb = src && (src.startsWith("blob:") || src.startsWith(connectionBase + "/api/wechat/file?"))
         ? `<img loading="lazy" decoding="async" alt="" src="${escapeHtml(src)}" />` : icon("file");
@@ -10132,7 +10700,7 @@ function renderWxParseMeta() {
     bits.push(`共 ${parsed.messageCount} 行文本`);
   }
   if (parsed.mediaCount > 0) bits.push(`提及 ${parsed.mediaCount} 处图片/文件`);
-  metaEl.hidden = false;
+  metaEl.hidden = state.wxCapturedFiles.length > 0;
   metaEl.textContent = bits.join(" · ");
 }
 
@@ -10161,18 +10729,20 @@ function renderWxInboxList() {
   const sec = $("wxInboxSection");
   const listEl = $("wxInboxList");
   if (!sec || !listEl) return;
-  const items = state.wxInboxItems.slice(0, 8);
+  const items = state.wxInboxItems;
   if (!items.length) {
     sec.hidden = true;
     listEl.innerHTML = "";
     return;
   }
   sec.hidden = false;
+  $("wxHistoryCount").textContent = String(items.length);
   listEl.innerHTML = items.map((it) => {
     const title = it.recordTitle || it.sourceWindow || "微信转发记录";
     const preview = String(it.text || "").replace(/\s+/g, " ").trim().slice(0, 92)
       || (it.files?.length ? `包含 ${it.files.length} 个截图/文件` : "点击载入查看");
-    const fileTag = it.files?.length ? ` · ${it.files.length} 附件` : "";
+    const count = wxArchiveCount(it) || it.files?.length;
+    const fileTag = count ? ` · ${count} 附件` : "";
     const unixSec = Math.floor(Number(it.createdAtMs || Date.now()) / 1000);
     const timeLabel = formatRelativeTime(unixSec) || "刚刚";
     return `
@@ -10191,10 +10761,22 @@ function renderWxInboxList() {
 }
 
 let wxInboxVersion = 0;
+let wxInboxRead = null;
+function readCurrentWechatInbox() {
+  // Opening the sheet and immediately tapping Capture share one in-flight
+  // capability read. Never cache a result or share request-specific receipts.
+  if (wxInboxRead?.version === wxInboxVersion) return wxInboxRead.promise;
+  const read = { version: wxInboxVersion };
+  read.promise = apiGet("/api/wechat/inbox").finally(() => {
+    if (wxInboxRead === read) wxInboxRead = null;
+  });
+  wxInboxRead = read;
+  return read.promise;
+}
 async function syncWeChatInboxFromServer() {
-  const version = ++wxInboxVersion;
+  const version = wxInboxVersion;
   try {
-    const res = await apiGet("/api/wechat/inbox");
+    const res = await readCurrentWechatInbox();
     if (version !== wxInboxVersion) return;
     state.wxTargetSelection = res?.capabilities?.targetSelection === true;
     if (res?.config) state.wxConfig = { ...state.wxConfig, ...res.config };
@@ -10223,18 +10805,107 @@ async function updateWeChatWatchConfig(patch = {}) {
   }
 }
 
-function loadWeChatInboxEntry(itemId) {
-  const item = state.wxInboxItems.find((x) => x.id === itemId);
-  if (!item) return;
+// A running older host can list only ten files. New receipts use a batch-local
+// index of originals. Keep the previous ZIP reader for existing history.
+function wxArchiveCount(item) {
+  if (item?.files?.length !== 10) return 0;
+  const indexed = wxOriginalIndexNote(item);
+  if (indexed) return indexed.count;
+  const zip = item.files[9];
+  const match = /^微信原件_10-(\d+)_[0-9a-f]{16}\.zip$/.exec(zip?.name || "");
+  const count = Number(match?.[1]);
+  return Number.isSafeInteger(count) && count > 10 &&
+    item.warning?.includes("已收齐 " + count + " 个原件，第 10 个起另有 ZIP 备份。") ? count : 0;
+}
+
+function wxOriginalIndexNote(item) {
+  const match = /已收齐 (\d+) 个原件，若只看到前 10 个，请刷新手机页面并重新载入这条记录。/.exec(item?.warning || "");
+  const count = Number(match?.[1]);
+  return Number.isSafeInteger(count) && count > 10 ? { count, note: match[0] } : null;
+}
+
+async function expandWxArchive(item) {
+  const indexed = wxOriginalIndexNote(item);
+  const count = wxArchiveCount(item);
+  // Never replace a draft with just the first ten files. Historical ZIP
+  // receipts already include the remaining bytes and still work offline.
+  const failed = () => indexed ? { ...item, ok: false, incomplete: true, files: [],
+    warning: "整批 " + indexed.count + " 个原件尚未载入，已保留草稿。请从抓取记录重新载入。" } : item;
+  if (!count) return failed();
+  const last = item.files[9];
+  const batch = String(last?.batchId || "");
+  const path = String(last?.path || "");
+  if (!/^[0-9a-zA-Z_-]{10,48}$/.test(batch) ||
+      !path.replaceAll("\\", "/").endsWith("/" + batch + "/" + last.name)) return failed();
+  const base = path.slice(0, -last.name.length);
+  const url = name => "/api/wechat/file?batch=" + encodeURIComponent(batch) + "&name=" + encodeURIComponent(name);
+  try {
+    const indexUrl = url(indexed ? "wechat-originals-" + batch + ".json" : last.name + ".json");
+    let data;
+    try {
+      data = await apiGet(indexUrl);
+    } catch (error) {
+      // A dropped index request must not trigger another desktop capture.
+      if (!indexed || !isWeChatCaptureNetworkError(error)) throw error;
+      await new Promise(resolve => setTimeout(resolve, 400));
+      data = await apiGet(indexUrl);
+    }
+    if (data?.version !== (indexed ? 2 : 1) || data.batch !== batch || !Array.isArray(data.files) ||
+        data.files.length !== (indexed ? count : count - 9)) return failed();
+    const files = indexed ? [] : item.files.slice(0, 9);
+    const seen = new Set(indexed ? [] : item.files.map(file => file.name.toLowerCase()));
+    for (const row of data.files) {
+      const { name, size } = row || {};
+      if (typeof name !== "string" || !name || name.trim() !== name || name.endsWith(".")
+          || /[<>:"/\\|?*\u0000-\u001f]/.test(name) || seen.has(name.toLowerCase())
+          || !Number.isSafeInteger(size) || size <= 0) return failed();
+      if (indexed && files.length < 10) {
+        const original = item.files[files.length];
+        if (original.batchId !== batch || original.path !== base + name ||
+            original.name !== name || original.size !== size || original.kind !== "file") return failed();
+      }
+      seen.add(name.toLowerCase());
+      files.push({ name, size, sizeLabel: formatAttachBytes(size), path: base + name,
+        kind: "file", isImage: /\.(png|jpe?g|webp|gif|bmp)$/i.test(name), batchId: batch, previewUrl: url(name) });
+    }
+    const note = indexed?.note || "已收齐 " + count + " 个原件，第 10 个起另有 ZIP 备份。";
+    return { ...item, files, warning: item.warning.replace(note, "").trim() };
+  } catch {
+    return failed();
+  }
+}
+
+let wxHistoryLoad = 0;
+async function loadWeChatInboxEntry(itemId) {
+  const ticket = ++wxHistoryLoad;
+  const version = wxDraftVersion;
+  let item = state.wxInboxItems.find((x) => x.id === itemId);
+  if (!item || wxCaptureRequestId) return;
+  if (wxArchiveCount(item) || wxOriginalIndexNote(item)) {
+    setWxCaptureStatus("正在读取整批原件…");
+    item = await expandWxArchive(item);
+    if (ticket !== wxHistoryLoad || wxCaptureRequestId || $("wechatImportBackdrop").hidden ||
+        !state.wxInboxItems.some(row => row.id === itemId)) return;
+    if (item.incomplete || item.ok === false) {
+      setWxCaptureStatus(item.warning || "未读取到完整原件，已保留草稿。", "warn");
+      return;
+    }
+    if (version !== wxDraftVersion) {
+      setWxCaptureStatus("已保留刚编辑的内容，如需载入请重新选择记录。", "warn");
+      return;
+    }
+  }
   const textarea = $("wxRawTextInput");
   ++wxDraftVersion;
   if (textarea) textarea.value = String(item.text || "").trim();
-  state.wxCapturedFiles = Array.isArray(item.files) ? item.files.slice(0, 10) : [];
+  state.wxCapturedFiles = Array.isArray(item.files) ? item.files.slice() : [];
   renderWxCapturedFiles();
   renderWxParseMeta();
   const title = item.recordTitle || item.sourceWindow || "文件传输助手";
-  setWxCaptureStatus(`已载入：${title}${item.files?.length ? `（含 ${item.files.length} 个截图/文件）` : ""}`, "ok");
+  setWxCaptureStatus(item.warning || `已载入：${title}`, item.warning ? "warn" : "ok");
+  $("wxInboxSection").open = false;
   state.wxPendingAckId = !item.imported ? item.id : "";
+  revealWxFiles();
 }
 
 function resolveWxCapturedPreviewUrl(file, width = 720) {
@@ -10251,7 +10922,27 @@ function syncWxMediaFieldVisibility() {
   syncWxReviewButton();
   const field = $("wxMediaField");
   if (!field) return;
-  field.hidden = !state.wxAttachments.length && !state.wxCapturedFiles.length;
+  const count = state.wxAttachments.length + state.wxCapturedFiles.length;
+  field.hidden = !count;
+  const shots = state.wxCapturedFiles.filter(f => f.kind === "screenshot").length;
+  $("wxMediaSummary").textContent = shots
+    ? `本次附件 · ${count > shots ? (count - shots) + " 个原件、" : ""}${shots} 张截屏`
+    : `本次附件 · ${count} 个`;
+}
+
+function revealWxFiles() {
+  if (!state.wxCapturedFiles.length) return;
+  requestAnimationFrame(() => {
+    const panel = $("wechatImportBackdrop").querySelector(".sheet-panel");
+    const field = $("wxMediaField");
+    if (field.hidden || !panel.clientHeight) return;
+    const top = panel.getBoundingClientRect().top;
+    const end = field.getBoundingClientRect().bottom;
+    const start = $("wxCaptureStatus").getBoundingClientRect().top;
+    if (end > top + panel.clientHeight - 8 || start < top) {
+      panel.scrollTop += start - top - 18;
+    }
+  });
 }
 
 function renderWxCapturedFiles() {
@@ -10266,6 +10957,7 @@ function renderWxCapturedFiles() {
   listEl.hidden = false;
   listEl.innerHTML = state.wxCapturedFiles.map((f, idx) => {
     const isImg = Boolean(f.isImage || f.kind === "screenshot");
+    const meta = getFileTypeMeta(f.name || "");
     const isVid = /\.(?:mp4|mov|mkv|avi|webm|m4v)$/i.test(f.name || "");
     const isAud = /\.(?:mp3|m4a|wav|aac|flac|ogg)$/i.test(f.name || "");
     const kindLabel = f.kind === "screenshot"
@@ -10274,7 +10966,7 @@ function renderWxCapturedFiles() {
     const resolvedThumb = isImg ? resolveWxCapturedPreviewUrl(f, 720) : "";
     const thumbHtml = isImg && resolvedThumb
       ? `<img class="wx-captured-thumb" src="${escapeHtml(resolvedThumb)}" alt="${escapeHtml(f.name || "截屏")}" data-preview-wx-img="${idx}" />`
-      : "";
+      : `<span class="file-badge is-sm tone-${escapeHtml(meta.tone)}">${escapeHtml(meta.badge)}</span>`;
     return `
       <div class="wx-captured-item">
         <div class="wx-captured-left">
@@ -10333,13 +11025,21 @@ function openWechatImportSheet({ preferredTarget = "" } = {}) {
     state.wxTarget = state.activeThreadId ? "chat" : "new";
   }
   state.wxTargetThread = state.wxTarget === "chat" ? state.activeThreadId : "";
+  if (!wxCaptureRequestId) {
+    state.wxSelection = "latest";
+    $("wxTargetKeyword").value = "";
+    $("wxOptions").open = false;
+    $("wxInboxSection").open = false;
+  }
   renderCaptureOptions();
   renderWxImportControls();
   $("wechatImportBackdrop").hidden = false;
+  $("wechatImportBackdrop").querySelector(".sheet-panel").scrollTop = 0;
   void syncWeChatInboxFromServer();
 }
 
 function closeWechatImportSheet() {
+  ++wxHistoryLoad;
   closeWxReview();
   $("wechatImportBackdrop").hidden = true;
 }
@@ -10401,16 +11101,16 @@ async function handleWxAddLocalFiles(fileList) {
   }
 }
 
-let wxProgressCreepTimer = null;
+let wxProgressLabelBase = "";
 let wxProgressHideTimer = null;
 let wxCurrentProgressPct = 0;
-let wxHasRealServerProgress = false;
-let wxLastServerProgressAt = 0;
+let wxPhaseAt = 0;
+let wxProgressTick = null;
 
 function stopWxProgressTimers() {
-  clearInterval(wxProgressCreepTimer);
+  clearInterval(wxProgressTick);
   clearTimeout(wxProgressHideTimer);
-  wxProgressCreepTimer = null;
+  wxProgressTick = null;
   wxProgressHideTimer = null;
 }
 
@@ -10422,23 +11122,30 @@ function renderWxProgressBar(pct, label = "", { error = false, monotonic = false
   if (!wrap || !fill || !pctEl || !lblEl) return;
   const clamped = Math.max(0, Math.min(100, Math.round(Number(pct || 0))));
   const nextPct = monotonic ? Math.max(wxCurrentProgressPct, clamped) : clamped;
+  if (nextPct !== wxCurrentProgressPct || !wxPhaseAt) wxPhaseAt = Date.now();
   wxCurrentProgressPct = nextPct;
   wrap.hidden = false;
   wrap.classList.toggle("is-error", Boolean(error));
   wrap.setAttribute("aria-valuenow", String(nextPct));
   fill.style.width = `${nextPct}%`;
-  pctEl.textContent = `${nextPct}%`;
-  if (label) lblEl.textContent = label;
+  pctEl.textContent = nextPct ? `${nextPct}%` : "";
+  if (label) {
+    wxProgressLabelBase = label;
+    lblEl.textContent = wxProgressText();
+  }
+}
+
+function wxProgressText() {
+  const seconds = Math.floor((Date.now() - wxPhaseAt) / 1000);
+  if (seconds < 5 || !wxProgressTick) return wxProgressLabelBase;
+  return wxProgressLabelBase.replace(/[…。.]+$/, "") + " · 已等 " + seconds + " 秒";
 }
 
 function applyServerWxProgress(prog) {
   if (!prog || !prog.active) return;
-  wxHasRealServerProgress = true;
-  wxLastServerProgressAt = Date.now();
-  if (wxProgressCreepTimer) {
-    clearInterval(wxProgressCreepTimer);
-    wxProgressCreepTimer = null;
-  }
+  if (wxCaptureRequestId && prog.captureRequestId !== wxCaptureRequestId) return;
+  // Older hosts sent this staging event even when the worker had failed.
+  if (prog.pct === 96 && !prog.stage && prog.label === "正在整理聊天文本与附件…") return;
   const allowDown = prog.stage === "downloading";
   renderWxProgressBar(prog.pct, prog.label || "正在抓取…", { error: false, monotonic: !allowDown });
   const btn = $("wxCaptureTransferBtn");
@@ -10454,24 +11161,31 @@ function applyServerWxProgress(prog) {
 function startWxProgressBar(initialLabel = "正在启动「文件传输助手」采集…") {
   stopWxProgressTimers();
   wxCurrentProgressPct = 0;
-  wxHasRealServerProgress = false;
-  wxLastServerProgressAt = 0;
-  renderWxProgressBar(6, initialLabel, { error: false, monotonic: false });
-  // Only creep gently up to 20% before real PC progress arrives; never hijack real download %!
-  wxProgressCreepTimer = setInterval(() => {
-    if (wxHasRealServerProgress || wxCurrentProgressPct >= 20) {
-      clearInterval(wxProgressCreepTimer);
-      wxProgressCreepTimer = null;
-      return;
-    }
-    renderWxProgressBar(Math.min(20, wxCurrentProgressPct + 2), "", { monotonic: true });
-  }, 750);
+  wxProgressLabelBase = "";
+  wxPhaseAt = Date.now();
+  renderWxProgressBar(0, initialLabel);
+  // Count waiting time honestly. Only the host may advance a percentage.
+  wxProgressTick = setInterval(() => {
+    const label = $("wxProgressLabel");
+    const text = wxProgressText();
+    if (label) setPhase(label,text);
+  }, 1000);
 }
 
 function finishWxProgressBar({ ok = true, label = "" } = {}) {
   stopWxProgressTimers();
-  wxHasRealServerProgress = false;
-  renderWxProgressBar(ok ? 100 : Math.max(12, wxCurrentProgressPct), label || (ok ? "抓取完成" : "抓取未完成"), { error: !ok, monotonic: false });
+  if (!ok) {
+    wxCurrentProgressPct = 0;
+    const wrap = $("wxProgressWrap");
+    if (wrap) {
+      wrap.hidden = true;
+      wrap.removeAttribute("aria-valuenow");
+    }
+    if ($("wxProgressPct")) $("wxProgressPct").textContent = "";
+    if ($("wxProgressFill")) $("wxProgressFill").style.width = "0%";
+    return;
+  }
+  renderWxProgressBar(100, label || "抓取完成");
   wxProgressHideTimer = setTimeout(() => {
     const wrap = $("wxProgressWrap");
     if (wrap) wrap.hidden = true;
@@ -10498,7 +11212,7 @@ function renderCaptureOptions() {
   }
   const keyword = Boolean(input?.value.trim());
   const label = choice === "record" ? (keyword ? "抓取匹配的合并记录" : "一键抓取最新合并记录")
-    : keyword ? "抓取最近匹配的一条" : choice === "latest" ? "一键抓取最新一条消息" : "抓取最近一组消息";
+    : keyword ? "抓取最近匹配的一条" : choice === "latest" ? "抓取最新一条" : "抓取最近一组消息";
   const button = $("wxCaptureTransferBtn");
   if (button) button.textContent = busy ? "正在抓取…" : label;
   for (const id of ["wxCaptureTransferBtn", "wxShotToggleChip", "wxSubmitBtn", "wxFillDraftBtn", "wxReviewBtn", "wxReviewConfirm", "wxClearInboxBtn"]) {
@@ -10537,36 +11251,29 @@ function applyWeChatCaptureResult(res, { recovered = false, initialDraft } = {})
     }
     if (textarea) textarea.value = incomingText;
     state.wxPendingAckId = "";
-    state.wxCapturedFiles = incomingFiles.slice(0, 10);
+    $("wxOptions").open = false;
+    state.wxCapturedFiles = incomingFiles.slice();
   }
   renderWxCapturedFiles();
   renderWxParseMeta();
   const parts = [];
-  if (recovered) parts.push("公网抖动已自动回查恢复");
+  if (recovered) parts.push("已核对本次抓取记录");
   if (res.recordTitle) parts.push(res.recordTitle);
   else if (res.sourceWindow) parts.push(res.sourceWindow);
-  if (res?.isMergedRecord) parts.push("已展开合并聊天记录");
-  if (incomingText) {
-    const clientParsed = parseWeChatTextClient(incomingText);
-    parts.push(`已获取 ${clientParsed.messageCount || res.messageCount || 1} 段文本`);
-  }
-  if (incomingFiles.length) {
-    const shots = incomingFiles.filter((f) => f.kind === "screenshot").length;
-    const docs = incomingFiles.length - shots;
-    const fBits = [];
-    if (shots) fBits.push(`${shots} 张截屏`);
-    if (docs) fBits.push(`${docs} 个文件`);
-    parts.push(`附 ${fBits.join(" + ")}`);
-  }
+  if (!incomingFiles.length && !parts.length && incomingText) parts.push("已抓取文字");
   const hasData = Boolean(incomingText || incomingFiles.length);
   finishWxProgressBar({
     ok: hasData,
     label: hasData ? (recovered ? "已自动回查并载入结果" : "抓取完成") : "未获取到新内容",
   });
+  if (incomingFiles.length) {
+    $("wxProgressWrap").hidden = true;
+    revealWxFiles();
+  }
   if (res?.warning) {
     setWxCaptureStatus(parts.length ? `${parts.join(" · ")}。${res.warning}` : res.warning, "warn");
-  } else if (parts.length) {
-    setWxCaptureStatus(parts.join(" · "), "ok");
+  } else if (hasData) {
+    setWxCaptureStatus(parts.join(" · ") || "抓取完成", "ok");
   } else {
     setWxCaptureStatus("未获取到新内容，请先在手机微信转发到「文件传输助手」后再试。", "warn");
   }
@@ -10574,7 +11281,9 @@ function applyWeChatCaptureResult(res, { recovered = false, initialDraft } = {})
 
 async function triggerPcWeChatCapture() {
   if (wxCaptureRequestId) return;
+  ++wxHistoryLoad;
   wxCaptureRequestId = createId();
+  $("wxInboxSection").open = false;
   const initialDraft = { text: $("wxRawTextInput")?.value, files: [...state.wxCapturedFiles],
     attachments: [...state.wxAttachments], version: wxDraftVersion, selection: state.wxSelection };
   renderCaptureOptions();
@@ -10590,56 +11299,29 @@ async function triggerPcWeChatCapture() {
   };
   try {
     if (!state.wxTargetSelection) {
-      const check = await apiGet("/api/wechat/inbox");
+      const check = await readCurrentWechatInbox();
       if (!check?.capabilities?.targetSelection) throw new Error("电脑端尚未启用精准抓取，请先更新电脑服务");
       state.wxTargetSelection = true;
     }
-    let res = null;
-    try {
-      res = await apiPost("/api/wechat/capture", payload);
-    } catch (firstErr) {
-      if (!isWeChatCaptureNetworkError(firstErr)) throw firstErr;
-      // A broken response does not tell us whether desktop capture started.
-      // Never activate the desktop twice. Look up only this exact request.
-      if (!res) {
-        const recentReal = (Date.now() - wxLastServerProgressAt) < 6_000;
-        if (!recentReal) {
-          renderWxProgressBar(Math.max(wxCurrentProgressPct, 48), "电脑端仍在处理大文件或公网切换，正在同步实时进度…", { monotonic: true });
-        }
-        setWxCaptureStatus("电脑端仍在采集/下载附件，正在持续同步进度…", "warn");
-        const recovered = await recoverWeChatCaptureResult({
-          captureRequestId: payload.captureRequestId,
-          fetchInbox: () => apiGet("/api/wechat/inbox?captureRequestId=" + encodeURIComponent(payload.captureRequestId)),
-          maxWaitMs: 580_000,
-          intervalMs: 1_500,
-          onProgress: (prog) => applyServerWxProgress(prog),
-          onPoll: (attempt) => {
-            if ((Date.now() - wxLastServerProgressAt) >= 6_000) {
-              renderWxProgressBar(Math.min(94, Math.max(wxCurrentProgressPct, 50)), `正在同步电脑抓取与下载进度（第 ${attempt} 次）…`, { monotonic: true });
-            }
-          },
-        });
-        if (recovered.recovered && recovered.res) {
-          applyWeChatCaptureResult(recovered.res, { recovered: true, initialDraft });
-          return;
-        }
-        if (recovered.lastInbox) {
-          if (recovered.lastInbox.config) state.wxConfig = { ...state.wxConfig, ...recovered.lastInbox.config };
-          if (Array.isArray(recovered.lastInbox.items)) state.wxInboxItems = recovered.lastInbox.items;
-          renderWxConfigUi();
-          renderWxInboxList();
-        }
-        throw Object.assign(new Error("公网连接中断且暂未查到新批次；若电脑刚抓完，点下方记录即可直接载入或稍后重试"), {
-          isRecoveredTimeout: true,
-        });
-      }
-    }
+    const { res, recovered } = await watchWeChatCapture({
+      captureRequestId: payload.captureRequestId,
+      send: () => apiPost("/api/wechat/capture", payload),
+      fetchInbox: () => apiGet("/api/wechat/inbox?captureRequestId=" + encodeURIComponent(payload.captureRequestId)),
+      onProgress: applyServerWxProgress,
+      currentPercent: () => wxCurrentProgressPct,
+      onWaiting: ({ live, pending, launched }) => {
+        const label = live ? "电脑正在初始化采集程序" : pending
+          ? "电脑已接收，正在核对这批记录"
+          : launched ? "正在核对电脑端进度" : "等待电脑确认请求";
+        renderWxProgressBar(wxCurrentProgressPct, label);
+      },
+    });
     if (res?.captureRequestId && res.captureRequestId !== payload.captureRequestId) {
       throw new Error("批次不匹配，已保留原内容，请核对抓取记录");
     }
-    applyWeChatCaptureResult(res, { recovered: false, initialDraft });
+    applyWeChatCaptureResult(await expandWxArchive(res), { recovered, initialDraft });
   } catch (err) {
-    finishWxProgressBar({ ok: false, label: err?.isRecoveredTimeout ? "等待回查超时" : "抓取失败" });
+    finishWxProgressBar({ ok: false, label: err?.isRecoveredTimeout ? "已停止等待" : "抓取失败" });
     if (Number(err?.status) === 404) {
       setWxCaptureStatus("电脑端暂未提供微信采集接口，请检查电脑端版本。", "warn");
     } else if (err?.isRecoveredTimeout) {
@@ -10740,11 +11422,12 @@ async function applyWeChatImport({ autoSend = true } = {}) {
 // including drafts on other threads and detached answer cards retained by the UI.
 window.LoomaCanSwitchLine = (manual = false) => {
   if (dotPage?.protected()) return false;
+  if (focusDesk?.protected()) return false;
   if (manual !== true && state.sseConnected) return false;
-  if (mobileApi.hasOutstanding?.() !== false || draftOperations || dictation || wxCaptureRequestId ||
+  if (mobileApi.hasOutstanding?.() !== false || draftOperations || wxCaptureRequestId ||
       chatSends.size || approvalsInFlight.size || queueActions.size || preferenceSaves.size ||
       $("submitNewTaskBtn")?.disabled) return false;
-  if (chatDrafts.size || heldDrafts.size || state.lockConflict || wxReviewSnapshot ||
+  if ($("openingNote").value || chatDrafts.size || heldDrafts.size || state.lockConflict || wxReviewSnapshot ||
       state.chatAttachments.length || state.newAttachments.length ||
       state.wxAttachments.length || state.wxCapturedFiles.length) return false;
   if ($("promptInput")?.value !== "" || $("newPromptInput")?.value !== "" || $("wxRawTextInput")?.value !== "" ||
@@ -10812,6 +11495,8 @@ function startLiveActivityPolling() {
         node.textContent = formatElapsedCompact(Date.now() - Number(node.dataset.start));
       });
     }
+    // Keep the timer moving even when an activity read is still in flight.
+    if (state.receipt?.threadId === state.activeThreadId) updateWorkingElapsedDom();
     if (activityPollInFlight) return;
     activityPollInFlight = true;
     activityPollTick += 1;
@@ -10851,6 +11536,7 @@ function startLiveActivityPolling() {
                 provider: state.activeThread?.provider,
                 title: state.activeThread?.name,
               });
+              if (raw) noteReceipt(targetId, act.activity);
               const rawPhaseText = String(act.activity?.phase || "").trim();
               const phaseText = rawPhaseText ? formatLivePhaseLabel(rawPhaseText, state.activeThread?.provider) : "";
               const prevPhase = state.livePhaseByThread.get(targetId) || "";
@@ -10991,10 +11677,13 @@ function refreshAfterServerRestart() {
 
 /* SSE 实时流监听 */
 function bindSseEvents(listen, pollAttention) {
+  listen("focus_review", () => focusDesk?.reviewChanged());
   listen("ready", (ev) => {
     recoverPendingCommands();
     try {
       const data = JSON.parse(ev.data || "{}");
+      if (data.instanceId) focusInstance = data.instanceId;
+      focusDesk?.ready();
       if (pollAttention) traceNotice(data.mobileNoticeVersion === 2 ? "ready2" :
         data.attentionStream ? "ready1" : "ready0");
       if (Array.isArray(data.pendingRequests)) {
@@ -11075,6 +11764,7 @@ function bindSseEvents(listen, pollAttention) {
         applyServerWxProgress(prog);
       } else if (prog.active === false && !wxCaptureRequestId && wxCurrentProgressPct > 0) {
         finishWxProgressBar({ ok: !prog.error, label: prog.label || "" });
+        if (prog.error && prog.label) setWxCaptureStatus(prog.label, "warn");
       }
     } catch {}
   });
@@ -11121,7 +11811,9 @@ function bindSseEvents(listen, pollAttention) {
     let nextProfiles;
     try { nextProfiles = JSON.parse(ev.data).profiles; } catch {}
     retainModelCatalogs(state.modelsByProvider, state.modelsFetchedAt, state.profiles, nextProfiles);
-    void refreshProfiles().then(() => {
+    const received = Array.isArray(nextProfiles) && nextProfiles.every(p => p && p.provider && p.id);
+    if (received) state.profiles = nextProfiles.filter(p => ALLOWED_PROVIDERS.has(p.provider));
+    void (received ? Promise.resolve() : refreshProfiles()).then(() => {
       void refreshQuotas();
       if (state.activeThreadId) scheduleActiveThreadReload(120, { force: true });
     });
@@ -11283,6 +11975,11 @@ function bindSseEvents(listen, pollAttention) {
         renderThreadList();
       } else if (method === "item/started") {
         const it = params?.item || {};
+        // A user input is not a tool invocation, including a turn/steer echo.
+        if (it.type === "userMessage") {
+          if (isActive) scheduleActiveThreadReload(350);
+          return;
+        }
         if (isActive && it.type === "agentMessage") {
           if (!it.id || it.id !== state.streamingItemId) state.streamingText = "";
           state.streamingItemId = it.id || "";
@@ -11491,18 +12188,123 @@ function bindSseEvents(listen, pollAttention) {
 }
 
 /* 事件绑定 */
-let sheetNavigation, dotPage;
+let sheetNavigation, dotPage, motion;
 let openMobileDot, dotOpening;
+
+// Load this optional home only after selection. The classic tree, drafts,
+// filters, approval DOM and socket remain mounted on both sides of a switch.
+let focusDesk, focusLoading, focusInstance = "", focusSyncAt = 0;
+const focusModeKey = "cantor-focus-mode-v1:" + connectionBase;
+function bindFocusMode() {
+  const toggle = $("focusToggle");
+  const leave = () => {
+    try { focusDesk?.disable(); } finally {
+      delete $("app").dataset.cantorUi;
+      $("homeView").inert = false;
+      $("homeView").classList.remove("focus-mode", "focus-all");
+      for (const id of ["focusClassic", "focusSwitch", "focusBoard", "focusSheet"]) $(id).hidden = true;
+      if (!state.showArchived) $("homeSessions").setAttribute("aria-current", "page");
+      $("focusLabel").textContent = "专注模式";
+      if (!state.showArchived) $("conversationHeading").textContent = "Cantor";
+      $("focusHint").textContent = "Cantor 2.0";
+      try { localStorage.removeItem(focusModeKey); } catch {}
+    }
+  };
+  const enter = async () => {
+    if (toggle.disabled) return;
+    toggle.disabled = true;
+    try {
+      if (!focusDesk) {
+        focusLoading ??= import("./mobile-focus.js?v=3393cf06c468");
+        const { createFocusDesk } = await focusLoading;
+        focusDesk = await createFocusDesk({
+          syncRunningIcons,
+          $, state, createId, base: connectionBase, instance: () => focusInstance, syncedAt: () => focusSyncAt,
+          get: apiGet, post: apiPost, toast: showToast, icon, escape: escapeHtml,
+          brand: brandIconHtml, providerName, time: formatRelativeTime, isLive: isThreadRunning,
+          openThread, leave, refresh: () => refreshThreads({ silent: true }),
+          inspect: async id => {
+            const data = await apiGet("/api/thread?id=" + encodeURIComponent(id) + "&compact=1&limit=2&trace=lazy");
+            if (data?.thread?.id !== id) throw new Error("会话已更新，请重新核对");
+            desktopSessions.apply(data.thread, data);
+            return data;
+          },
+          pending: id => chatSends.has(id) || preferenceSaves.has(id) || modelSync.pending(id),
+          turns: currentTurnId, changed: id => { invalidateSnapshot(id); scheduleRefreshThreads(100); },
+          plan: t => {
+            const latest = state.livePlanByThread.get(t.id);
+            const steps = latest && (!latest.turnId || latest.turnId === t.turns?.at(-1)?.id) ? latest.steps
+              : extractLatestPlanFromThread(t)?.steps;
+            return summarizePlanSteps(steps);
+          },
+          media: extractMediaFromText, preview: openFilePreviewModal,
+          approvalKey, card: mobileApprovalCard, answering: key => approvalsInFlight.has(key), answer: answerMobileRequest,
+        });
+      }
+      focusDesk.enable();
+      $("app").dataset.cantorUi = "2.0";
+      if (!state.showArchived) $("conversationHeading").textContent = "Cantor";
+      $("focusLabel").textContent = "专注设置";
+      $("focusHint").textContent = "提醒与监督";
+      try { localStorage.setItem(focusModeKey, "on"); } catch {}
+    } catch {
+      focusLoading = null;
+      leave();
+      showToast("专注模式暂时无法加载，已保留会话列表");
+    } finally { toggle.disabled = false; }
+  };
+  toggle.onclick = () => focusDesk?.enabled() ? focusDesk.settings() : void enter();
+  $("focusClassic").onclick = () => focusDesk?.exit();
+  try {
+    const mode = new URLSearchParams(location.search).get("mode");
+    if (mode === "classic") localStorage.removeItem(focusModeKey);
+    else if (mode === "focus" || localStorage.getItem(focusModeKey) === "on") void enter();
+  } catch {}
+}
+
 function openDotNotice(id) {
   if (!openMobileDot) return false;
   if (id) readNotice("attention:"+id);
   closeNotifySheet();
-  hideInAppNoticeBanner();
   void openMobileDot(id);
   return true;
 }
+// Upgrade an idle retained home page only. A receipt, draft, picker, tap
+// or active chat always wins; version checks never sit on the send path.
+function safeToApplyUi(manual) {
+  if (document.hidden || !state.sseConnected || state.activeThreadId || state.loadingThreadId ||
+      state.showArchived || newLaunch || unconfirmedLaunch || $("homeView").hidden ||
+      !$("homeSearch").hidden || state.pendingRequests.length || state.queuedTurns.length ||
+      document.querySelector("dialog[open], [data-motion-out]") ||
+      !window.LoomaCanSwitchLine?.(true)) return false;
+  if (!manual && (history.state?.modal || $("threadListScroll").scrollTop > 0)) return false;
+  return [...document.querySelectorAll(".sheet-backdrop:not([hidden])")].every(panel =>
+    panel.closest("[hidden]") || (manual && panel.id === "connSheetBackdrop"));
+}
+
+const uiRevision = createRevisionCheck({
+  base: connectionBase,
+  current: new URL(import.meta.url).searchParams.get("v"),
+  safe: safeToApplyUi,
+  replace: target => location.replace(target),
+});
+let revisionTimer = 0;
+function deferUiCheck() {
+  clearTimeout(revisionTimer);
+  revisionTimer = setTimeout(() => { void uiRevision.check(); }, 900);
+}
+function retainMobilePage() {
+  clearTimeout(revisionTimer);
+  uiRevision.touched();
+}
+
 function bindEvents() {
   bindPressFeedback(document, window);
+  // Visual enhancements must not block chat on a weak connection.
+  void import("./mobile-motion.js?v=6983f6e1fda2").then(({ bindMobileMotion }) => {
+    motion = bindMobileMotion();
+  }).catch(() => {});
+  bindFocusMode();
   // Load the optional single-tab channel separately. A missing host or module
   // must never block the existing provider list, alerts or paired sessions.
   const dotRoot = $("dotPage");
@@ -11512,7 +12314,7 @@ function bindEvents() {
       dotLaunch.disabled = true;
       try {
         if (!dotPage) {
-          dotOpening ??= import("./mobile-dot.js?v=18b5101dea76")
+          dotOpening ??= import("./mobile-dot.js?v=3b81a3c5e7f5")
             .then(({createDotPage})=>createDotPage({ root: dotRoot, launch: dotLaunch, get: apiGet, base: connectionBase }));
           dotPage = await dotOpening;
         }
@@ -11529,6 +12331,7 @@ function bindEvents() {
     [$("pickerSheetBackdrop"), closePickerSheet],
     [$("wxReview"), closeWxReview],
     [$("actionBackdrop"), closeActionSheet],
+    [$("focusSheet"), () => focusDesk?.close()],
     [$("balanceBackdrop"), () => $("balanceClose").click()],
     [$("wechatImportBackdrop"), closeWechatImportSheet],
     [$("notifySheetBackdrop"), backNotifyPage],
@@ -11554,7 +12357,9 @@ function bindEvents() {
   document.querySelector(".filter-bar")?.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-filter]");
     if (!btn) return;
+    motion?.tab(btn);
     state.filter = btn.dataset.filter || "all";
+    $("threadListScroll").scrollTop = 0;
     document.querySelectorAll(".filter-pill").forEach((el) => {
       const active = el.dataset.filter === state.filter;
       el.classList.toggle("is-active", active);
@@ -11604,6 +12409,10 @@ function bindEvents() {
       closeLightbox();
       return;
     }
+    if (showingOpening()) {
+      closeNewSheet();
+      return;
+    }
     if (history.state?.view === "chat") {
       history.back();
     } else {
@@ -11616,6 +12425,7 @@ function bindEvents() {
     const st = ev.state;
     if (sheetNavigation.consumePop(st)) return;
     if (st?.modal !== "threadMenu" && menu.close(true) && (st?.threadId || "") === (state.activeThreadId || "")) return;
+    if (st?.view === "home" && st.modal !== "filePreview" && !$("filePreviewModal").hidden) closeFilePreviewModal({ syncHistory: false });
     if (st?.view === "chat" && st.threadId) {
       if (st.modal !== "filePreview" && $("filePreviewModal") && !$("filePreviewModal").hidden) {
         closeFilePreviewModal({ syncHistory: false });
@@ -11862,19 +12672,12 @@ function bindEvents() {
     e.preventDefault();
   });
 
-  // 若某个图片或视频在电脑端已不存在/无法预览，自动隐藏破损卡片，绝不推送坏图占位
+  bindImageRecovery(connectionBase);
   const handleMediaLoadError = (e) => {
     const target = e.target;
-    if (!target || (target.tagName !== "IMG" && target.tagName !== "VIDEO")) return;
-    const card = target.closest?.(".media-card, .user-media-thumb-btn, .user-media-video-tile");
+    if (target?.tagName !== "VIDEO") return;
+    const card = target.closest?.(".media-card, .user-media-video-tile");
     if (!card) return;
-    // Keep numbering stable when a thumbnail fails. The larger preview and
-    // original file can still be opened independently.
-    if (target.tagName === "IMG" && (card.closest(".gallery") || card.querySelector("[data-lightbox-src]"))) {
-      target.alt = "点按查看原图";
-      target.classList.add("preview-missing");
-      return;
-    }
     // A failed metadata fetch or an unsupported codec doesn't mean the
     // original file is unavailable. Keep the download separate from playback.
     if (target.tagName === "VIDEO" && card.querySelector("[data-dl-url]")) {
@@ -11964,22 +12767,6 @@ function bindEvents() {
     saveSkin();
     renderSkinSheet();
   });
-  $("skinAccentGrid")?.addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-skin-accent]");
-    if (!btn) return;
-    state.skin.accent = btn.dataset.skinAccent || "terracotta";
-    applySkin();
-    saveSkin();
-    renderSkinSheet();
-  });
-  $("skinAccentGrid")?.addEventListener("input", (e) => {
-    if (e.target?.id === "skinCustomAccentInput") {
-      state.skin.accent = "custom";
-      state.skin.customAccent = e.target.value;
-      applySkin();
-      saveSkin();
-    }
-  });
   $("skinSurfaceRow")?.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-skin-surface]");
     if (!btn) return;
@@ -12051,7 +12838,7 @@ function bindEvents() {
     const btn = $("refreshQuotaBtn");
     btn.disabled = true;
     btn.textContent = "刷新中…";
-    const message = await refreshQuotas({ force: true });
+    const message = await checkBalancePanel(true);
     btn.disabled = false;
     btn.innerHTML = icon("refresh", 16) + " 刷新";
     if (message) showToast(message);
@@ -12079,6 +12866,20 @@ function bindEvents() {
     void addAttachments("new", e.target?.files);
   });
   document.addEventListener("click", (e) => {
+    const refButton = e.target.closest?.("[data-wx-ref]");
+    if (refButton) {
+      const strip = refButton.closest(".attach-strip");
+      const ref = strip?._wxRefs?.[Number(refButton.dataset.wxRef)];
+      if (!ref) return;
+      const input = $(strip.id === "chatAttachStrip" ? "promptInput" : "newPromptInput");
+      const lines = input.value.split("\n");
+      if (lines[ref.index] !== ref.line) return syncWxDraftRefs(input);
+      lines.splice(ref.index, 1);
+      input.value = lines.join("\n");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      syncWxDraftRefs(input);
+      return;
+    }
     const rmBtn = e.target.closest?.("[data-remove-attach]");
     if (!rmBtn) return;
     removeAttachment(rmBtn.dataset.attachTarget || "chat", rmBtn.dataset.removeAttach || "");
@@ -12305,8 +13106,15 @@ function bindEvents() {
   });
 
   /* 新建任务与新建工作区弹层 */
-  $("newTaskFab")?.addEventListener("click", () => void openNewSheet());
+  $("newTaskFab")?.addEventListener("click", () => openNewSheet(true));
   $("closeNewSheetBtn")?.addEventListener("click", closeNewSheet);
+  $("openingNote").addEventListener("input", () => {
+    if (!$("openingNote").value) {
+      $("openingNoteBox").hidden = true;
+      savedOpeningNote = null;
+    }
+  });
+  $("returnToOpening").onclick = () => { if (newLaunch) openNewSheet(); };
   $("newSheetBackdrop")?.addEventListener("click", (e) => {
     if (e.target === $("newSheetBackdrop")) closeNewSheet();
   });
@@ -12314,7 +13122,6 @@ function bindEvents() {
     const btn = e.target.closest("[data-provider]");
     if (!btn) return;
     if (btn.dataset.provider === state.newProvider) return;
-    cancelDictation();
     state.newProvider = btn.dataset.provider || "codex";
     state.newModel = "";
     state.newEffort = "";
@@ -12324,8 +13131,10 @@ function bindEvents() {
       el.setAttribute("aria-pressed", String(el.dataset.provider === state.newProvider));
       el.classList.toggle("is-active", el.dataset.provider === state.newProvider);
     });
-    await ensureModelsLoaded(state.newProvider, { profileId: activeProfile(state.newProvider, null) });
-    renderNewControlChips();
+    const provider = state.newProvider;
+    const version = newTaskVersion;
+    await ensureModelsLoaded(provider, { profileId: activeProfile(provider, null) });
+    if (!newLaunch && version === newTaskVersion && provider === state.newProvider) renderNewControlChips();
   });
   $("toggleCreateWsBtn")?.addEventListener("click", () => {
     const box = $("createWsBox");
@@ -12357,8 +13166,9 @@ function bindEvents() {
     });
   });
   $("submitNewTaskBtn")?.addEventListener("click", () => void submitNewTask());
+  $("launchAgain")?.addEventListener("click", () => void submitNewTask({ sendAgain: true }));
 
-  /* 手机通知设置抽屉 & 悬浮横幅 */
+  /* 手机通知设置 */
   $("notifyBtn")?.addEventListener("click", openNotifySheet);
   $("chatNotifyBtn")?.addEventListener("click", openNotifySheet);
   bindNoticePages();
@@ -12479,48 +13289,29 @@ function bindEvents() {
       btn.textContent = "测试远程推送";
     }
   });
-  const dotTest=$("notifyDotTestBtn");
+  // Local tests use the system channel only and never create inbox entries.
+  function testSystemNotice(title, body, threadId) {
+    const permission = getDeviceNotificationPermission();
+    if (permission !== "granted") {
+      showToast(permission === "in-app" ? "当前环境不支持系统通知" : "请先开启系统通知权限");
+      return;
+    }
+    if (!dispatchSystemNotification({ kind: "test", severity: "urgent", title, body, threadId })) {
+      showToast("系统通知暂不可用");
+    }
+  }
+  const dotTest = $("notifyDotTestBtn");
   if (dotTest && hasNativeNotificationBridge()) {
-    dotTest.hidden=false;
-    dotTest.addEventListener("click",()=>{
-      if (getDeviceNotificationPermission()!=="granted") {
-        showToast("请先开启 Cantor 的系统通知权限");
-        return;
-      }
-      // A local test only. No server event, webhook, model call or read receipt.
-      const ok=dispatchSystemNotification({kind:"test",severity:"urgent",threadId:"cantor-dot",
-        title:"Cantor · Dot 跳转测试",body:"点此通知打开 Dot 对话。测试不会发送聊天消息。"});
-      showToast(ok?"请点手机通知栏里的 Dot 跳转测试":"系统通知暂不可用");
+    dotTest.hidden = false;
+    dotTest.addEventListener("click", () => {
+      testSystemNotice("Cantor · Dot 跳转测试", "点此通知打开 Dot 对话。测试不会发送聊天消息。", "cantor-dot");
     });
   }
   $("notifyTestBtn")?.addEventListener("click", async () => {
     if (getDeviceNotificationPermission() === "prompt") {
       await requestDeviceNotificationPermission();
     }
-    deliverMobileNotice({
-      kind: "test",
-      severity: "urgent",
-      title: "Cantor 通知测试成功",
-      body: "任务完成、权限待审批、模型有问题时都会这样第一时间提醒你。",
-      threadId: state.activeThreadId || "",
-      dedupeKey: `test:${Date.now()}`,
-      createdAtMs: Date.now(),
-    }, { force: true });
-    const perm = getDeviceNotificationPermission();
-    if (hasNativeNotificationBridge()) {
-      showToast(
-        perm === "granted"
-          ? "已发送手机系统通知 + 应用内横幅"
-          : "已弹出应用内横幅（开启系统通知权限后可弹手机通知栏）",
-        2800,
-      );
-    } else if (isLegacyNativeShell()) {
-      showToast("已弹出应用内横幅（系统通知栏需先连数据线安装新版鸿蒙安装包）", 3400);
-    } else if (perm === "granted") {
-      showToast("已发送浏览器系统通知 + 应用内横幅", 2600);
-    } else {
-      showToast("已弹出应用内横幅", 2200);
-    }
+    testSystemNotice("Cantor 通知测试", "收到这条消息，说明系统通知已开启。", state.activeThreadId || "");
   });
   $("notifyClearRecentBtn")?.addEventListener("click", () => {
     clearedThrough = Math.max(clearedThrough, ...state.recentNotices.map(n => Number(n.createdAtMs) || 0));
@@ -12543,20 +13334,6 @@ function bindEvents() {
     if (tid && state.activeThreadId !== tid) void openThread(tid);
     else if (type === "quota") openQuotaSheet();
     else if (type === "connection") openConnSheet();
-  });
-  $("noticeBannerMain")?.addEventListener("click", () => {
-    const tid = state.activeBannerNotice?.threadId || "";
-    const notice = state.activeBannerNotice;
-    if (noticeKey(notice)) readNotice(noticeKey(notice));
-    hideInAppNoticeBanner();
-    if (notice?.kind === "attention") return openDotNotice(parseDotNotice(tid) || "");
-    if (!tid && noticeType(notice) === "quota") openQuotaSheet();
-    if (!tid && noticeType(notice) === "connection") openConnSheet();
-    if (tid) void openThread(tid);
-  });
-  $("noticeBannerCloseBtn")?.addEventListener("click", (e) => {
-    e.stopPropagation();
-    hideInAppNoticeBanner();
   });
 
   /* 导入微信需求弹层 */
@@ -12584,7 +13361,7 @@ function bindEvents() {
   });
   $("wxInboxList")?.addEventListener("click", (e) => {
     const row = e.target.closest("[data-load-wx-inbox]");
-    if (row) loadWeChatInboxEntry(row.dataset.loadWxInbox);
+    if (row) void loadWeChatInboxEntry(row.dataset.loadWxInbox);
   });
   $("wxClearInboxBtn")?.addEventListener("click", async () => {
     state.wxInboxItems = [];
@@ -12669,8 +13446,16 @@ function bindEvents() {
       showToast("请先开启手机通知");
     } else setIssueEnabled("connection", e.target.checked);
   };
+  for (const event of ["pointerdown", "keydown", "input", "compositionstart", "wheel"]) {
+    document.addEventListener(event, retainMobilePage, { capture: true, passive: true });
+  }
+  window.addEventListener("pageshow", e => { if (e.persisted) deferUiCheck(); });
+  window.addEventListener("focus", deferUiCheck);
+  window.addEventListener("pagehide", retainMobilePage);
+
   $("refreshAllBtn")?.addEventListener("click", async () => {
     const btn = $("refreshAllBtn");
+    void uiRevision.check(true);
     btn.disabled = true;
     try {
       if (!state.sseConnected) {
@@ -12691,9 +13476,10 @@ function bindEvents() {
 
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
+      deferUiCheck();
       void desktopSessions.poll();
       if (state.showArchived) void readArchivedThreads();
-      if (!state.activeThreadId && $("homeView") && $("chatView")) {
+      if (!state.activeThreadId && !showingOpening() && $("homeView") && $("chatView")) {
         $("chatView").hidden = true;
         $("homeView").hidden = false;
       }
@@ -12780,11 +13566,7 @@ function startLocalMobileNotices() {
         if (!allowed && document.visibilityState !== "visible") continue;
         const notice = { id: item.id, kind: "local_alert", severity: "urgent",
           dedupeKey: "local:" + item.id, title: item.title.slice(0, 64), body: item.body.slice(0, 140) };
-        if (allowed) {
-          if (!deliverMobileNotice(notice, { force: true })) continue;
-        } else {
-          showInAppNoticeBanner(notice);
-        }
+        if (!deliverMobileNotice(notice, { force: true, inboxOnly: !allowed })) continue;
         seen.add(item.id);
         try { localStorage.setItem(storageKey, JSON.stringify([...seen].slice(-64))); } catch {}
       }
@@ -12841,6 +13623,7 @@ async function boot() {
     bindEvents: listen => bindSseEvents(listen, pollAttention),
     onState: (status) => {
       state.sseConnected = status === "online";
+      focusDesk?.refresh();
       if (pollAttention) traceNotice(state.sseConnected ? "online" : "down");
       setConnDot(status);
     },

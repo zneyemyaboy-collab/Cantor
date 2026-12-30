@@ -122,3 +122,18 @@ export async function readQuotaSnapshot({ get, post, force, readOnlyRefresh }) {
   }
   return post("/api/quotas/refresh", {});
 }
+
+// A recently refreshed *list* can still contain a very old Harness snapshot.
+// Only hosts advertising a dedicated read-only balance may refresh automatically.
+export function balanceDue(q, readOnly, now = Date.now()) {
+  return Boolean(readOnly && q?.provider === "deepseek" && q.available !== false &&
+    q.canRefreshBalance === true && (!q.credits || isOldBalance(q, now)));
+}
+
+export function nextBalanceCheck(q, readOnly, retried, now = Date.now()) {
+  if (!readOnly || !q || q.provider !== "deepseek" || q.available === false || !q.canRefreshBalance) return 0;
+  if (balanceDue(q, readOnly, now)) return retried ? 0 : 3000;
+  const stamp = Number(q.credits?.updatedAt ?? q.updatedAt);
+  if (!(stamp > 0)) return 0;
+  return Math.max(1000, (stamp < 1e12 ? stamp * 1000 : stamp) + 301000 - now);
+}

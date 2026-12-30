@@ -640,7 +640,7 @@ export class CodexProvider {
     return { ok: true };
   }
 
-  async #maybeRecycleStaleClient(profileId = "default") {
+  async #maybeRecycleStaleClient(profileId = "default", { checkDesktopPlugin = false } = {}) {
     if (!this.#profiles.length) await this.refreshProfiles();
     const rawProfile = this.#profiles.find((item) => item.id === profileId) || null;
     const synced = rawProfile
@@ -668,7 +668,8 @@ export class CodexProvider {
     );
     const authChanged = Boolean(synced.authChanged || clientAuthChanged);
 
-    if (!execChanged && !clientAuthChanged) {
+    const pluginChanged = checkDesktopPlugin && existing.needsDesktopPluginRestart();
+    if (!execChanged && !clientAuthChanged && !pluginChanged) {
       return { recycled: false, authChanged };
     }
     if (this.#writers.hasAnyActive(profileId)) {
@@ -758,7 +759,7 @@ export class CodexProvider {
     return pending;
   }
 
-  async readRateLimits(profileId = "default", { refresh = false, timeoutMs = 3_000 } = {}) {
+  async readRateLimits(profileId = "default", { refresh = false, timeoutMs = undefined } = {}) {
     const recycleState = await this.#maybeRecycleStaleClient(profileId).catch(() => ({ recycled: false, authChanged: false }));
     const authInvalidated = Boolean(recycleState?.recycled || recycleState?.authChanged);
     if (recycleState?.busy && recycleState.authChanged) return null;
@@ -772,6 +773,7 @@ export class CodexProvider {
     const existingClient = this.#clients.get(profileId);
     const shouldQuery = Boolean(existingClient?.isConnected || effectiveRefresh);
     if (!shouldQuery) return null;
+    const effectiveTimeoutMs = Number.isFinite(timeoutMs) ? timeoutMs : (existingClient?.isConnected ? 3_000 : 8_000);
 
     const profile = await this.#getProfile(profileId).catch(() => null);
     if (!profile?.installed) return null;
@@ -788,7 +790,7 @@ export class CodexProvider {
         const res = await Promise.race([
           client.request("account/rateLimits/read", {}),
           new Promise((_, reject) => {
-            timer = setTimeout(() => reject(new Error("Codex rateLimits read timeout")), timeoutMs);
+            timer = setTimeout(() => reject(new Error("Codex rateLimits read timeout")), effectiveTimeoutMs);
             timer.unref?.();
           }),
         ]);
@@ -1183,6 +1185,7 @@ export class CodexProvider {
     serviceTier = "",
     permissionMode = "workspace",
     executionMode = "app-server",
+    teamMode = false,
   } = {}) {
     const profile = await this.#getProfile(profileId);
     const hasInitialInput = Boolean(String(text || "").trim() || (images && images.length));
@@ -1219,7 +1222,7 @@ export class CodexProvider {
       return { thread, turn };
     }
 
-    await this.#maybeRecycleStaleClient(profileId).catch(() => null);
+    await this.#maybeRecycleStaleClient(profileId, { checkDesktopPlugin: true }).catch(() => null);
     const client = await this.#getClient(profileId);
     if (!this.#writers.hasAnyActive(profileId)) await client.refreshDesktopToolsIfChanged();
     const policy = codexExecutionPolicy(permissionMode);
@@ -1230,6 +1233,7 @@ export class CodexProvider {
       sandbox: policy.sandbox,
     });
     const rawThread = created?.thread || created;
+    if (teamMode && created?.model && model && created.model !== model) throw new Error("Codex 返回的模型与指定模型不一致");
     const rawId = String(rawThread.id || "");
     this.#resumedThreads.add(`${profileId}:${rawId}`);
     const thread = this.#normalizeThread(profile, rawThread);
@@ -1250,6 +1254,7 @@ export class CodexProvider {
       return {
         thread: sent.thread || thread,
         turn: sent.turn,
+        ...(teamMode ? { teamSettingsConfirmed:true } : {}),
       };
     }
     return { thread, turn: null };
@@ -1369,7 +1374,7 @@ export class CodexProvider {
     }
 
     if (!inMemoryActive) {
-      await this.#maybeRecycleStaleClient(profileId).catch(() => null);
+      await this.#maybeRecycleStaleClient(profileId, { checkDesktopPlugin: !steer }).catch(() => null);
     }
     const client = await this.#getClient(profileId);
     const policy = codexExecutionPolicy(permissionMode);
@@ -1880,6 +1885,25 @@ export class CodexProvider {
     const client = this.#clients.get(profileId);
     if (client) {
       this.#clients.delete(profileId);
+      await client.close().catch(() => {});
+    }
+  }
+
+  async recycleIdleClients() {
+    if (this.#closed) return;
+    const profileIds = new Set([...this.#clients.keys(), ...this.#modelsCache.keys()]);
+    for (const profileId of profileIds) {
+      if (this.#writers.hasAnyActive(profileId) || this.#openingClients.has(profileId)) continue;
+      this.#modelsCache.delete(profileId);
+      this.#modelsRefreshInFlight.delete(profileId);
+      const client = this.#clients.get(profileId);
+      if (!client) continue;
+      this.#clients.delete(profileId);
+      this.#clientAuthFingerprint.delete(profileId);
+      this.#rateLimitsByProfile.delete(profileId);
+      for (const key of this.#resumedThreads) {
+        if (key.startsWith(`${profileId}:`)) this.#resumedThreads.delete(key);
+      }
       await client.close().catch(() => {});
     }
   }

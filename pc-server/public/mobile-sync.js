@@ -53,8 +53,14 @@ export function quotaFor(quotas, provider, profileId) {
 export function retainQuota(previous, next) {
   const hasValue = q => Boolean(q?.primary || q?.buckets?.length || q?.credits ||
     q?.statusTone === "exhausted" || String(q?.summaryText || "").trim());
-  if (hasValue(next)) return next;
   const prev = quotaFor(previous, next.provider, next.profileId || "default");
+  if (next.provider === "deepseek" && next.available && next.canRefreshBalance && prev?.credits &&
+      (prev.accountLabel || "") === (next.accountLabel || "") &&
+      (prev.workspaceId || "") === (next.workspaceId || "") && (prev.accountId || "") === (next.accountId || "") &&
+      Number(prev.credits.updatedAt) > Number(next.credits?.updatedAt || 0)) {
+    return { ...prev, stale: true, balanceRefreshed: false };
+  }
+  if (hasValue(next)) return next;
   if (!hasValue(prev) || (prev.workspaceId || "") !== (next.workspaceId || "") ||
       (prev.accountId || "") !== (next.accountId || "")) return next;
   if (next.provider === "deepseek" && (!next.available || next.canRefreshBalance !== true ||

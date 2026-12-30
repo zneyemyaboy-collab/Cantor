@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { bindMobileRealtime, isWeChatCaptureNetworkError, recoverWeChatCaptureResult } from "../public/mobile-realtime.js";
+import { watchWeChatCapture, bindMobileRealtime, isWeChatCaptureNetworkError, recoverWeChatCaptureResult } from "../public/mobile-realtime.js";
 
 function createHarness(backgroundEnabled) {
   let time = 0;
@@ -580,4 +580,104 @@ test("late missed-ping probes cannot override a live event or a newer connection
   assert.equal(first.closed, false);
   assert.equal(t.created.length, 1);
   assert.equal(t.states.at(-1), "online");
+});
+
+function captureHarness(reply, send) {
+  let now = 100000, next, writes = 0, reads = 0;
+  const progress = [];
+  const late = Promise.withResolvers();
+  const result = watchWeChatCapture({
+    captureRequestId: "mine", send: () => { writes++; return send ? send() : late.promise; },
+    fetchInbox: () => reply(++reads), onProgress: p => progress.push(p.pct),
+    now: () => now,
+    setTimer(fn,delay) { next = { fn, delay }; return next; },
+    clearTimer(timer) { if (next === timer) next = undefined; },
+  });
+  return { result, late, progress, writes: () => writes, reads: () => reads, async tick(ms) {
+    await new Promise(r => setImmediate(r));
+    if (!next) return;
+    const timer = next;
+    next = undefined;
+    now += ms ?? timer.delay;
+    await timer.fn();
+  }};
+}
+
+test("a stalled capture cannot sit indefinitely at startup or publish unrelated history", async () => {
+  const h = captureHarness(() => ({
+    activeProgress:{active:true,captureRequestId:"mine",pct:6},
+    captureResult:{captureRequestId:"mine",pending:true},
+    items:[{captureRequestId:"other",id:"old"}],
+  }));
+  const failure = assert.rejects(h.result,/启动超时/);
+  await h.tick(6000);
+  await h.tick(25000);
+  await failure;
+  h.late.resolve({ok:true,captureRequestId:"mine"});
+  await h.tick(30000);
+  assert.equal(h.writes(),1);
+  assert.equal(h.reads(),2);
+});
+
+test("a dead worker with a pending receipt but no stage releases the mobile button",async()=>{
+  const h=captureHarness(()=>({captureResult:{captureRequestId:"mine",pending:true}}));
+  const failure=assert.rejects(h.result,/尚未完成/);
+  await h.tick(31000);
+  await failure;
+  assert.equal(h.writes(),1);
+});
+
+test("repeating the same navigation snapshot does not keep the capture button busy", async () => {
+  const h = captureHarness(() => ({
+    activeProgress: { active: true, captureRequestId: "mine", pct: 26, at: 1234 },
+    captureResult: { captureRequestId: "mine", pending: true },
+  }));
+  const failure = assert.rejects(h.result, {isRecoveredTimeout:true,message:/定位微信/});
+  await h.tick(5_000);
+  await h.tick(29_999);
+  await h.tick(1);
+  await failure;
+  h.late.resolve({ok:true,captureRequestId:"mine"});
+  await h.tick(10_000);
+  assert.equal(h.writes(),1);
+  assert.equal(h.reads(),3);
+});
+
+test("a 26% file download and a navigation stage change are separate from stalled startup", async () => {
+  const h = captureHarness(n => n <= 4 ? {
+    activeProgress: {active:true, captureRequestId:"mine", pct:n===1?25:26, ...(n>=3?{stage:"downloading"}:{})},
+    captureResult: {captureRequestId:"mine",pending:true},
+  } : {captureResult:{captureRequestId:"mine",ok:true,text:"完成"}});
+  await h.tick(5_000);
+  await h.tick(18_000);
+  await h.tick(24_000);
+  await h.tick(80_000);
+  await h.tick(5_000);
+  assert.equal((await h.result).res.text,"完成");
+  assert.equal(h.writes(),1);
+});
+
+test("a real download can outlast startup and an unreturned POST is recovered by exact receipt",async()=>{
+  const h=captureHarness(n=> n<3 ? {
+    activeProgress:{active:true,captureRequestId:"mine",pct:65,stage:"downloading"},
+    captureResult:{captureRequestId:"mine",pending:true}
+  } : {captureResult:{captureRequestId:"mine",ok:true,text:"完成"}});
+  await h.tick(8000);await h.tick(80000);await h.tick(10000);
+  const result=await h.result;
+  assert.equal(result.res.text,"完成");
+  assert.equal(result.recovered,true);
+  assert.equal(h.writes(),1);
+  assert.deepEqual(h.progress,[65,65]);
+});
+
+test("no status traffic on a fast response and no replay after a dropped response",async()=>{
+  const fast=captureHarness(()=>assert.fail("no polling"),()=>({ok:true}));
+  assert.deepEqual(await fast.result,{res:{ok:true},recovered:false});
+  await fast.tick();
+  assert.equal(fast.reads(),0);
+  const h=captureHarness(()=>({captureResult:{captureRequestId:"mine",ok:false,warning:"终止"}}),
+    ()=>Promise.reject(new TypeError("Failed to fetch")));
+  await h.tick();
+  assert.equal((await h.result).res.warning,"终止");
+  assert.equal(h.writes(),1);
 });

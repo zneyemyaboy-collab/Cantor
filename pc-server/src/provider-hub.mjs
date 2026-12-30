@@ -1,3 +1,4 @@
+import { markdownFileTarget } from "../public/markdown-file-target.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, open, realpath, stat, writeFile } from "node:fs/promises";
@@ -54,6 +55,7 @@ import { createQueuedTurnQueue, queuedTurnsPath } from "./queued-turns.mjs";
 import { SearchIndexService, splitSearchTerms } from "./search-index.mjs";
 import { createThreadMetaStore, normalizeProjectCwd, threadMetaPath } from "./thread-meta-store.mjs";
 import { cleanFollowUpNote } from "./thread-followup.mjs";
+import { makeTitle } from "../public/opening-title.js";
 import { DEFAULT_THREAD_TOOL_TEXT_CHARS, stripPromptNoise, truncateToolTextForRead } from "./thread-display.mjs";
 import { stripCodexAgentInternalTags } from "./codex-input-clean.mjs";
 import {
@@ -101,31 +103,31 @@ function extractFileRefsFromMarkdownText(text = "") {
 
   const linkRe = /!?\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|((?:\([^()\n]*\)|(?!\]\()[^()\n])+?))(?:\s+"[^"\n]*")?\s*\)/g;
   let m;
-  while ((m = linkRe.exec(raw)) !== null) {
-    const target = String(m[1] || m[2] || "").trim();
-    if (target && !/^(?:https?:|mailto:|data:|#)/i.test(target)) {
-      refs.push(target);
-    }
-  }
+  const outsideLinks = raw.replace(linkRe, (full, angle, plain) => {
+    const target = markdownFileTarget(angle || plain);
+    if (target && !/^(?:https?:|mailto:|data:|#)/i.test(target)) refs.push(target);
+    // Do not also grant the literal %20 spelling as a second file path.
+    return " ";
+  });
 
   const fileUriWithExtRe = /\bfile:\/\/\/[^\r\n"'<>|*?)）\]】，。；！？、]+?\.(?:7z|[A-Za-z][A-Za-z0-9_-]{0,11})(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)?(?=$|[\s)）\]】"'>，。；！？、,;])/gi;
-  while ((m = fileUriWithExtRe.exec(raw)) !== null) {
+  while ((m = fileUriWithExtRe.exec(outsideLinks)) !== null) {
     refs.push(m[0]);
   }
 
   const fileUriRe = /\bfile:\/\/\/[^\s)）\]】"'>]+/gi;
-  while ((m = fileUriRe.exec(raw)) !== null) {
+  while ((m = fileUriRe.exec(outsideLinks)) !== null) {
     refs.push(m[0]);
   }
 
   const uploadNoteRe = /\[附件(?:文件|视频|音频|图片)?\]\s+.+?\([^)\n]+\)\s*->\s*([^\r\n]+)/g;
-  while ((m = uploadNoteRe.exec(raw)) !== null) {
+  while ((m = uploadNoteRe.exec(outsideLinks)) !== null) {
     const target = String(m[1] || "").trim();
     if (target) refs.push(target);
   }
 
   const codeRe = /`([^`\n]{2,400})`/g;
-  while ((m = codeRe.exec(raw)) !== null) {
+  while ((m = codeRe.exec(outsideLinks)) !== null) {
     const inner = String(m[1] || "").trim();
     if (!inner || /[;&|><$]/.test(inner)) continue;
     const isAbsWithExt = /^(?:\\\\\?\\)?(?:[A-Za-z]:[\\/]|\/(?:Users|home|tmp|var)\/).+\.[a-z0-9][a-z0-9_-]{0,11}(?:[:#].*)?$/i.test(inner);
@@ -137,7 +139,7 @@ function extractFileRefsFromMarkdownText(text = "") {
   }
 
   const bareLocalFileRe = /(?<![A-Za-z])(?:[A-Za-z]:[\\/]|\/(?:Users|home|tmp|var)\/)[^\s`"'<>|*?)）\]】，。；！？、,;]+?\.[a-z0-9][a-z0-9_-]{0,11}\b/gi;
-  while ((m = bareLocalFileRe.exec(raw)) !== null) {
+  while ((m = bareLocalFileRe.exec(outsideLinks)) !== null) {
     refs.push(m[0].trim());
   }
   return refs;
@@ -1568,24 +1570,7 @@ export class ProviderHub {
       : (!Array.isArray(providers) && env.AGENT_CONTROL_AUTO_INSTALL_CLI !== "0");
     this.#cliMaintenance = cliMaintenance || new CliMaintenanceManager({
       env,
-      onUpdated: async (provider, _executable, meta) => {
-        if (meta?.upgraded) {
-          const hasBusy = [...this.#activeTurns.keys()].some((tid) => tid.startsWith(`${provider}:`));
-          if (!hasBusy) {
-            const impl = this.#providers.get(provider);
-            if (typeof impl?.recycleIdleClients === "function") {
-              await impl.recycleIdleClients().catch(() => {});
-            } else if (provider === "codex" || provider === "zcode" || provider === "qoder") {
-              await impl?.close?.().catch(() => {});
-            }
-          }
-        }
-        await this.#broadcastProfilesUpdated().catch(() => {});
-        const cliStatus = await this.getCliStatus().catch(() => null);
-        if (cliStatus) {
-          this.#broadcast("cli_status_updated", { cliStatus });
-        }
-      },
+      onUpdated: (provider, executable, meta) => this.handleCliUpdated(provider, executable, meta),
     });
     for (const provider of list) {
       if (Array.isArray(providers)) {
@@ -2023,9 +2008,10 @@ export class ProviderHub {
     }
   }
 
-  #clearFollowUpUserInputRequestsForThread(threadId, { markResolved = false } = {}) {
+  #clearFollowUpUserInputRequestsForThread(threadId, { markResolved = false, before = null } = {}) {
     if (!threadId) return;
-    for (const entry of [...this.#pendingRequests.values()]) {
+    for (const entry of before || [...this.#pendingRequests.values()]) {
+      if (this.#pendingRequests.get(entry.publicRequest.id) !== entry) continue;
       if (entry.threadId !== threadId) continue;
       if (entry.publicRequest?.kind !== "userInput" || !entry.publicRequest?.isPromptFollowUp) continue;
       if (markResolved) {
@@ -2773,6 +2759,25 @@ export class ProviderHub {
       defaultProfileId: defaultProfile?.id || "default",
       quotasUpdatedAt: quotaResult?.updatedAt || null,
     };
+  }
+
+  async handleCliUpdated(provider, _executable = "", meta = {}) {
+    if (meta?.upgraded) {
+      const hasBusy = [...this.#activeTurns.keys()].some((tid) => tid.startsWith(`${provider}:`));
+      if (!hasBusy) {
+        const impl = this.#providers.get(provider);
+        if (typeof impl?.recycleIdleClients === "function") {
+          await impl.recycleIdleClients().catch(() => {});
+        } else if (provider === "zcode" || provider === "qoder") {
+          await impl?.close?.().catch(() => {});
+        }
+      }
+    }
+    await this.#broadcastProfilesUpdated().catch(() => {});
+    const cliStatus = await this.getCliStatus().catch(() => null);
+    if (cliStatus) {
+      this.#broadcast("cli_status_updated", { cliStatus });
+    }
   }
 
   async getCliStatus() {
@@ -4122,9 +4127,12 @@ export class ProviderHub {
     const { cleanPath } = splitFilePathAndAnchor(cleanRef);
     const ext = extname(cleanPath).toLowerCase();
     const isRaster = Boolean(ALLOWED_PREVIEW_IMAGE_MIMES[ext]);
+    // Video metadata never reads the body. Playback and download use the
+    // same scoped, range-capable stream, including for large 4K exports.
+    const streamVideo = TRACE_VIDEO_EXT_RE.test(ext);
     return this.#resolveScopedThreadFile(compositeId, rawPath, {
       imagesOnly: isRaster,
-      maxBytes: isRaster ? MAX_PREVIEW_IMAGE_BYTES : MAX_PREVIEW_OUTPUT_FILE_BYTES,
+      maxBytes: isRaster ? MAX_PREVIEW_IMAGE_BYTES : streamVideo ? Number.MAX_SAFE_INTEGER : MAX_PREVIEW_OUTPUT_FILE_BYTES,
       allowEmpty: !isRaster,
       allowDirectory: Boolean(allowDirectory) && !isRaster,
     });
@@ -4626,6 +4634,27 @@ export class ProviderHub {
     return { task: target, parent, createdIds, createdMetaLinks };
   }
 
+  // Work on the user's own request, before task instructions and memory pointers.
+  // No prompts are sent to another provider or stored as title metadata.
+  #openingTitle(text, images, created) {
+    try {
+      const clean = stripPromptNoise(String(text || "").slice(0, 8192).split(/\n(?:\[附件\]|\[电脑微信采集|\[文件\]|\[图片\])/)[0].replace(/\r?\n/g, "，"));
+      const title = makeTitle(clean, { images: Boolean(images?.length) });
+      return { created, title: title && validateAgentBaseTitle(title).ok ? title : "" };
+    } catch {
+      // A presentation problem must not fail a successfully submitted turn.
+      return { created, title: "" };
+    }
+  }
+
+  #syncOpeningTitle(id, prefs) {
+    if (prefs?.titleMeta?.source !== "opening" || !prefs.customName
+        || this.#metaStore.get(id)?.customName !== prefs.customName) return;
+    this.#setCachedThreadTitle(id, prefs.customName);
+    this.#searchIndex?.updateThreadMeta(id, { title: prefs.customName });
+    this.#broadcast("thread_renamed", { threadId: id, name: prefs.customName, auto: true, titleState: "draft" });
+  }
+
   async startThread(options = {}) {
     const { provider = "codex", profileId = "default", goalMode, runMode, text } = options;
     const useGoal = Boolean(goalMode || runMode === "goal" || /^\/goal(?:\s|$)/i.test(String(text || "").trim()));
@@ -4659,6 +4688,8 @@ export class ProviderHub {
     sourceThreadId = "",
     taskTitle = "",
     taskMode = "",
+    teamMode = false,
+    inheritedTitle = false,
   } = {}, openingGoal) {
     const impl = this.getProvider(provider);
     const cleanPerm = normalizePermissionMode(permissionMode);
@@ -4692,6 +4723,7 @@ export class ProviderHub {
         : "";
       const injectedLines = [brief, taskLine].filter(Boolean);
       res = await impl.startThread({
+        ...(teamMode ? { teamMode:true } : {}),
         profileId,
         cwd,
         // Internal workers are created idle, labelled, and only then sent a
@@ -4732,14 +4764,20 @@ export class ProviderHub {
         this.#pendingThreadTaskBindings.delete(res.thread.id);
       }
     }
-    await this.#metaStore.setThreadPrefs(res.thread.id, {
+    const visibleOpening = !internal && !inheritedTitle && !isInternalVoiceCallThread(res.thread)
+      && !isInternalAssistantThread(res.thread) && !isCanonicalDomainTitle(res.thread.name || res.thread.title)
+      && this.getSettings().agentAutoTitle !== false;
+    const taskPrompt = cleanText.match(/^【Cantor 团队[^】]*】[\s\S]*?初始目标（始终保留）\s*([\s\S]*?)\s*必须满足的验收要求/u)?.[1];
+    const opening = visibleOpening ? this.#openingTitle(taskPrompt || cleanText || taskTitle, images, true) : null;
+    const firstPrefs = await this.#metaStore.setThreadPrefs(res.thread.id, {
       ...(internal ? { internal: true } : {}),
       ...(explicitCwd ? { cwd: explicitCwd } : {}),
       ...(model || res.thread.model ? { model: model || res.thread.model } : {}),
       ...(serviceTier ? { serviceTier } : {}),
       ...(effort ? { reasoningEffort: effort } : {}),
       permissionMode: cleanPerm,
-    });
+    }, opening);
+    if (opening) this.#syncOpeningTitle(res.thread.id, firstPrefs);
     if (boundTask) {
       await this.setThreadTask(res.thread.id, boundTask.id);
       const early = this.#earlyCompletedTurns.get(res.thread.id);
@@ -4793,8 +4831,9 @@ export class ProviderHub {
       });
     }
     return {
-      thread,
+      thread: internal ? thread : { ...thread, openingTitleHandled: true },
       turn: res.turn,
+      ...(teamMode ? {teamSettingsConfirmed:res.teamSettingsConfirmed===true} : {}),
       goalState: thread.goalState,
       ...(boundTask ? { task: boundTask } : {}),
     };
@@ -5006,11 +5045,17 @@ export class ProviderHub {
     allowInterruptOnSteerFallback = false,
     isSystemResume = false,
     resumeAttempts = 0,
+    focusGuard = null,
   } = {}) {
     if (this.#closed) {
       throw Object.assign(new Error("会话中心已关闭"), { status: 409 });
     }
+    // The provider may emit its next question before the send promise settles.
+    // Bind to the exact old entries, including when a public ID is reused.
+    const priorQuestions = [...this.#pendingRequests.values()].filter(entry =>
+      entry.threadId === threadId && entry.publicRequest?.isPromptFollowUp);
     const forkDraft = this.#forkStore.get(threadId);
+    if (focusGuard && forkDraft) throw Object.assign(new Error("分支会话不支持自动返修"), { status: 409, code: "focus_review" });
     if (forkDraft?.materializedThreadId) {
       const redirected = await this.sendTurn({
         threadId: forkDraft.materializedThreadId,
@@ -5042,6 +5087,7 @@ export class ProviderHub {
         profileId: forkDraft.profileId,
         cwd: cwd || forkDraft.cwd || "",
         text: promptWithContext,
+        inheritedTitle: true,
         images,
         model: model || forkDraft.model || "",
         effort: effort || forkDraft.reasoningEffort || "",
@@ -5088,6 +5134,14 @@ export class ProviderHub {
     const savedPrefs = this.#metaStore.get(threadId);
     const effectivePermInput = permissionMode || savedPrefs?.permissionMode || "workspace";
     const cleanPerm = normalizePermissionMode(effectivePermInput);
+    // Never promote a permission level, resolve pending questions or replace a
+    // writer on behalf of an unattended review. No await between this gate
+    // and provider dispatch. Ordinary turns continue to use their own policy.
+    if (focusGuard && (cleanPerm !== "workspace" || savedPrefs?.permissionMode !== "workspace" ||
+        savedPrefs.archived || target || this.#queue.has(threadId) || this.#goalController.get(threadId)?.active ||
+        this.pendingRequestsForThread(threadId).length || !focusGuard())) {
+      throw Object.assign(new Error("会话或权限已变化，停止自动返修"), { status: 409, code: "focus_review" });
+    }
     const effectiveModel = model || savedPrefs?.model || "";
     const effectiveEffort = effort || savedPrefs?.reasoningEffort || "";
     const useGoal = Boolean(goalMode || runMode === "goal" || /^\/goal(?:\s|$)/i.test(String(text || "").trim()));
@@ -5099,15 +5153,15 @@ export class ProviderHub {
     const effectiveCwd = boundCwd || String(cwd || "").trim() || savedPrefs?.cwd || cachedCtx?.cwd || "";
     // A live steer inherits the acknowledged preferences. Do not serialize
     // the whole metadata store again to persist identical values.
-    if (!steer || !target || savedPrefs?.permissionMode !== cleanPerm ||
-        effectiveModel !== (savedPrefs?.model || "") || effectiveEffort !== (savedPrefs?.reasoningEffort || "")) {
+    if (!focusGuard && (!steer || !target || savedPrefs?.permissionMode !== cleanPerm ||
+        effectiveModel !== (savedPrefs?.model || "") || effectiveEffort !== (savedPrefs?.reasoningEffort || ""))) {
       await this.#metaStore.setThreadPrefs(threadId, {
         ...(effectiveModel ? { model: effectiveModel } : {}),
         ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
         permissionMode: cleanPerm,
       });
     }
-    if (!isSystemResume && cleanText) {
+    if (!focusGuard && !isSystemResume && cleanText) {
       await this.#metaStore.recordUserTurnForTitle(threadId);
     }
     if (isTurboPermissionMode(cleanPerm)) {
@@ -5136,7 +5190,7 @@ export class ProviderHub {
       throw Object.assign(new Error("会话中心已关闭"), { status: 409 });
     }
     this.#threadLastErrors.delete(threadId);
-    if (parsed.provider === "codex") {
+    if (!focusGuard && parsed.provider === "codex") {
       for (const [reqId, entry] of [...this.#pendingRequests.entries()]) {
         if (entry.threadId !== threadId) continue;
         const pub = entry.publicRequest;
@@ -5186,7 +5240,13 @@ export class ProviderHub {
       void this.#recordProfileFailure(parsed.provider, parsed.profileId, error);
       throw error;
     }
-    this.#clearFollowUpUserInputRequestsForThread(threadId, { markResolved: true });
+    if (savedPrefs?.awaitingTitle && !savedPrefs.internal && !savedPrefs.customName
+        && !isSystemResume && !focusGuard && !res.steered && (cleanText || images.length)) {
+      const opening = this.#openingTitle(cleanText, images, false);
+      const titlePrefs = await this.#metaStore.setThreadPrefs(threadId, {}, opening).catch(() => null);
+      this.#syncOpeningTitle(threadId, titlePrefs);
+    }
+    this.#clearFollowUpUserInputRequestsForThread(threadId, { markResolved: true, before: priorQuestions });
     if (!res.steered) this.#executionStats.context(threadId, res.turn?.id || "", {
       model: effectiveModel || res.thread?.model || "", effort: effectiveEffort || res.thread?.reasoningEffort || "",
       internal: Boolean(savedPrefs?.internal) || isInternalVoiceCallThread({ cwd: res.thread?.cwd || effectiveCwd, preview: cleanText }),
