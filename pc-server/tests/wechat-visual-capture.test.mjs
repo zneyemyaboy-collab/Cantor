@@ -209,7 +209,7 @@ with tempfile.TemporaryDirectory() as root:
          patch.object(cwv.time, "sleep"), patch.object(cwv, "matches_video", return_value=True) as match:
         wg.GetForegroundWindow.return_value = wg.GetAncestor.return_value = 5
         assert cwv.VisualWeChatCapturer.capture_transfer_video(cap, 5, rect, arrow, entry)
-        click.assert_called_once_with(rect[0]+entry["click_x"],rect[1]+entry["click_y"])
+        click.assert_called_once_with(rect[0]+entry["click_x"],rect[1]+entry["click_y"],owner=5)
         assert match.call_count == 1
     with patch.object(cwv, "video_snapshot", return_value={}), patch.object(cwv, "send_click") as click, \
          patch.object(cwv, "grab_window", return_value=(rect,tile)), patch.object(cwv, "wg") as wg:
@@ -230,4 +230,14 @@ test("WeChat visual capture strictly isolates latest/time-group messages and par
   });
   assert.equal(result.status, 0, result.stderr || result.stdout || String(result.error));
   assert.equal(result.stdout.trim(), "VISUAL_UNIT_PASS");
+});
+
+test("WeChat capture verifies attachment identity, lazy images, scrolling and incomplete batches offline", {
+  skip: process.platform !== "win32",
+}, () => {
+  const script = fileURLToPath(new URL("../../scripts/test-wechat-capture.py", import.meta.url));
+  const result = spawnSync("python", ["-B", "-X", "utf8", script], {
+    windowsHide: true, encoding: "utf8", timeout: 60000,
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout || String(result.error));
 });

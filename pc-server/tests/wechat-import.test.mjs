@@ -2,6 +2,27 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { formatByteSize, parseWeChatChatText } from "../src/wechat-import-service.mjs";
 
+test("desktop and mobile share the same parser, preserving symbol names and video durations", async () => {
+  const mobile = await import("../public/wechat-transcript.js");
+  assert.equal(mobile.parseWeChatChatText, parseWeChatChatText);
+  for (const video of ["[视频] 1:41", "[视频]（时长 1:41）", "[视频] 01:01:41"]) {
+    const sample = ["。 2026年1月2日 10:10", "[图片]", "🐰 2026年1月2日 10:11", video].join("\n");
+    const parsed = parseWeChatChatText(sample);
+    assert.equal(parsed.messageCount, 2);
+    assert.deepEqual(parsed.messages.map(m => m.body), ["[图片]",video]);
+    assert.deepEqual(parsed.senders, ["。","🐰"]);
+    assert.equal(parsed.messages.at(-1).time, "2026年1月2日 10:11");
+  }
+});
+
+test("a dated row with an unreadable sender does not swallow adjacent messages", () => {
+  const parsed = parseWeChatChatText(["2026年1月2日10:10","[图片]", "小林 2026年1月2日 10:11",
+    "两行  保留空格", "还有一行", "2026年1月2日 10:12", "[图片]"].join("\n"));
+  assert.equal(parsed.messageCount,3);
+  assert.deepEqual(parsed.messages.map(m=>m.sender), ["","小林",""]);
+  assert.deepEqual(parsed.messages.map(m=>m.body), ["[图片]","两行  保留空格\n还有一行","[图片]"]);
+});
+
 test("parseWeChatChatText parses multi-sender WeChat transcripts with dates and media mentions", () => {
   const sample = [
     "———— 2026-12-09 ————",

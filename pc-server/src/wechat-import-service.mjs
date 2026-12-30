@@ -4,14 +4,36 @@ import { constants, createReadStream } from "node:fs";
 import { copyFile, link, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseWeChatChatText } from "../public/wechat-transcript.js";
+
+export { parseWeChatChatText };
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(MODULE_DIR, "..", "..");
 const DEFAULT_SCRIPT_PATH = resolve(REPO_ROOT, "scripts", "capture-wechat-record.ps1");
 
-const MAX_CAPTURED_FILES = 10;
 const MAX_INBOX_ITEMS = 20;
 const CAPTURE_TIMEOUT_MS = 600_000;
+const STARTUP_TIMEOUT_MS = 18_000;
+const NAVIGATION_TIMEOUT_MS = 23_000;
+const STORAGE_TIMEOUT_MS = 8_000;
+
+// Never hold the desktop capture lock indefinitely behind a blocked volume.
+// A timed-out I/O operation may still finish. Callers retain ownership of
+// their own unique directory until the underlying operation has settled.
+async function boundedStorage(task, limit = STORAGE_TIMEOUT_MS) {
+  let timer;
+  try {
+    return await Promise.race([task, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Object.assign(
+        new Error("电脑文件读写超时，请检查存储设备是否正常"),
+        { status: 500, code: "wechat_storage_timeout" },
+      )), limit);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 const PROGRESS_LINE_PREFIX = "@@PROGRESS@@ ";
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp)$/i;
 const BATCH_ID_RE = /^[0-9a-zA-Z_-]{10,48}$/;
@@ -25,13 +47,6 @@ const DEFAULT_CONFIG = Object.freeze({
   recentCount: 6,
   skipIfUserActiveSec: 15,
 });
-
-const WECHAT_HEADER_RE = /^([^\r\n:：]{1,200}?)\s+((?:\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?\s+)?\d{1,2}:\d{2}(?::\d{2})?)$/;
-const WECHAT_CN_DATE_TAIL_RE = /\s+\d{4}年\d{1,2}月\d{1,2}日\s+\d{1,2}:\d{2}(?::\d{2})?$/;
-const WECHAT_NON_BODY_NEXT_RE = /^(?:聊天记录|【嵌套记录|【\/嵌套记录】|(?:文件|图片|视频|语音|动画表情)(?:\s|$)|未下载(?:\s|$))/;
-const WECHAT_COLON_HEADER_RE = /^([^\r\n:：]{1,36})[：:]\s*$/;
-const WECHAT_DATE_SEP_RE = /^[—\-–=_]{2,}\s*\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?.*\s*[—\-–=_]{0,}$/;
-const WECHAT_MEDIA_TAG_RE = /\[(?:图片|文件|视频|语音|动画表情|链接|聊天记录|位置|小程序|音乐)(?:[^\]]{0,80})\]/g;
 
 function sanitizeFileName(rawName, fallback = "wechat-file") {
   const cleaned = basename(String(rawName || "").trim())
@@ -91,148 +106,6 @@ export function formatByteSize(bytes) {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function parseWeChatChatText(rawText = "") {
-  const normalized = String(rawText || "")
-    .replace(/\r\n/g, "\n")
-    .replace(/\r/g, "\n")
-    .trim();
-  if (!normalized) {
-    return {
-      messages: [],
-      senders: [],
-      mediaMentions: [],
-      formatted: "",
-      messageCount: 0,
-      isStructured: false,
-    };
-  }
-
-  const lines = normalized.split("\n");
-  const nonEmptyLines = lines.map((l) => l.trim()).filter(Boolean);
-  let isWeixin4InlineStream = false;
-  for (let i = 1; i < nonEmptyLines.length; i += 1) {
-    if (WECHAT_CN_DATE_TAIL_RE.test(nonEmptyLines[i - 1]) && WECHAT_CN_DATE_TAIL_RE.test(nonEmptyLines[i])) {
-      isWeixin4InlineStream = true;
-      break;
-    }
-  }
-  const messages = [];
-  const senderSet = new Set();
-  const mediaMentions = [];
-  let current = null;
-  let currentDate = "";
-
-  const pushCurrent = () => {
-    if (!current) return;
-    const body = current.lines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
-    if (body) {
-      messages.push({
-        sender: current.sender,
-        time: current.time,
-        body,
-      });
-    } else if (current.sender) {
-      // 严禁丢弃微信 4.2 单行带时间戳的消息正文（如「有答题的页面呀 2026年12月9日 17:37」）
-      messages.push({
-        sender: "",
-        time: current.time,
-        body: current.sender,
-      });
-    }
-    current = null;
-  };
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const trimmed = lines[i].trim();
-    if (!trimmed) {
-      if (current && current.lines.length && current.lines[current.lines.length - 1] !== "") {
-        current.lines.push("");
-      }
-      continue;
-    }
-
-    const mediaMatches = trimmed.match(WECHAT_MEDIA_TAG_RE);
-    if (mediaMatches) {
-      for (const tag of mediaMatches) mediaMentions.push(tag);
-    }
-
-    if (WECHAT_DATE_SEP_RE.test(trimmed)) {
-      currentDate = trimmed.replace(/^[—\-–=_\s]+|[—\-–=_\s]+$/g, "");
-      continue;
-    }
-
-    const hm = trimmed.match(WECHAT_HEADER_RE);
-    if (hm) {
-      let nextNonEmpty = "";
-      for (let j = i + 1; j < lines.length; j += 1) {
-        const cand = lines[j].trim();
-        if (cand) { nextNonEmpty = cand; break; }
-      }
-      const headText = hm[1].trim();
-      const rawTime = hm[2].trim();
-      const time = currentDate && !/\d{4}/.test(rawTime) ? `${currentDate} ${rawTime}` : rawTime;
-      const looksLikeInlineMsg = !nextNonEmpty
-        || (isWeixin4InlineStream && WECHAT_CN_DATE_TAIL_RE.test(trimmed))
-        || WECHAT_HEADER_RE.test(nextNonEmpty)
-        || WECHAT_DATE_SEP_RE.test(nextNonEmpty)
-        || WECHAT_NON_BODY_NEXT_RE.test(nextNonEmpty)
-        || WECHAT_NON_BODY_NEXT_RE.test(headText)
-        || !/[\p{L}\p{N}]/u.test(headText)
-        || /[，。！？?!,]/.test(headText)
-        || headText.length > 18;
-      pushCurrent();
-      if (looksLikeInlineMsg) {
-        messages.push({ sender: "", time, body: headText });
-      } else {
-        senderSet.add(headText);
-        current = { sender: headText, time, lines: [] };
-      }
-      continue;
-    }
-
-    const cm = trimmed.match(WECHAT_COLON_HEADER_RE);
-    if (cm && cm[1].length <= 24 && !/^(?:时间|地点|主题|要求|备注|说明|附件|链接|总结|结论|引用|方式[一二三四五\d])$/.test(cm[1].trim())) {
-      pushCurrent();
-      const sender = cm[1].trim();
-      senderSet.add(sender);
-      current = { sender, time: currentDate, lines: [] };
-      continue;
-    }
-
-    if (!current) {
-      current = { sender: "", time: "", lines: [trimmed] };
-    } else {
-      current.lines.push(trimmed);
-    }
-  }
-  pushCurrent();
-
-  const structuredMessages = messages.filter((m) => m.sender);
-  const timedInlineCount = messages.filter((m) => !m.sender && m.time).length;
-  const isStructured = structuredMessages.length >= 2 || (structuredMessages.length === 1 && Boolean(structuredMessages[0].time));
-
-  const formatted = isStructured
-    ? messages.map((m) => {
-      if (!m.sender) return m.time ? `（${m.time}）${m.body}` : m.body;
-      const head = m.time ? `**${m.sender}**（${m.time}）` : `**${m.sender}**`;
-      return m.body.includes("\n")
-        ? `${head}：\n${m.body}`
-        : `${head}：${m.body}`;
-    }).join("\n\n")
-    : (timedInlineCount >= 2
-      ? messages.map((m) => (m.time ? `（${m.time}）${m.body}` : m.body)).join("\n")
-      : normalized.replace(/\n{3,}/g, "\n\n"));
-
-  return {
-    messages,
-    senders: [...senderSet],
-    mediaMentions,
-    formatted,
-    messageCount: isStructured ? structuredMessages.length : (timedInlineCount >= 2 ? messages.length : lines.filter((l) => l.trim()).length),
-    isStructured: isStructured || timedInlineCount >= 2,
-  };
-}
-
 function runPowerShellCapture({
   scriptPath,
   mode,
@@ -247,6 +120,7 @@ function runPowerShellCapture({
   return new Promise((resolvePromise, rejectPromise) => {
     const args = [
       "-NoProfile",
+      "-NonInteractive",
       "-ExecutionPolicy",
       "Bypass",
       "-STA",
@@ -268,17 +142,40 @@ function runPowerShellCapture({
     const child = spawn("powershell.exe", args, {
       windowsHide: true,
       // Keep private search text out of command-line arguments and logs.
-      env: { ...process.env, CANTOR_WECHAT_TARGET_KEYWORD: targetKeyword },
+      env: { ...process.env, CANTOR_WECHAT_TARGET_KEYWORD: targetKeyword, CANTOR_WECHAT_DIRECT_FILES: "1" },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let lineBuf = "";
     const payloadLines = [];
     let stderrBuf = "";
     let settled = false;
+    // These deadlines cover only initialization and window discovery.
+    // Before the first input/download, the script signals that it's ready.
+    let locating = false;
+    let navigating = false;
+    let ready = false;
+    const stopChild = () => {
+      try { child.kill(); } catch {}
+      // A blocked native call in a descendant can keep inherited pipe
+      // handles open after PowerShell exits. Release our end on cancellation.
+      child.stdout.destroy();
+      child.stderr.destroy();
+    };
+    const stopStartup = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      stopChild();
+      resolvePromise({ ok: false, incomplete: true, selection,
+        warning: locating ? "电脑微信窗口长时间未响应，已停止等待，当前草稿已保留。"
+          : "电脑采集程序在 18 秒内没有完成初始化。请检查电脑和存储设备，当前草稿已保留。" });
+    };
+    let startup = setTimeout(stopStartup, STARTUP_TIMEOUT_MS);
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      try { child.kill(); } catch {}
+      clearTimeout(startup);
+      stopChild();
       rejectPromise(Object.assign(new Error("电脑微信采集超时（请确认微信未被弹窗阻塞）"), { status: 504 }));
     }, CAPTURE_TIMEOUT_MS);
 
@@ -289,11 +186,26 @@ function runPowerShellCapture({
         try {
           const prog = JSON.parse(line.slice(PROGRESS_LINE_PREFIX.length));
           if (typeof prog?.pct === "number" || prog?.label) {
+            if (Number(prog.pct) >= 34 || prog.stage === "ready" || prog.stage === "downloading") {
+              ready = true;
+              clearTimeout(startup);
+            } else if (Number(prog.pct) >= 25 && !ready && !navigating) {
+              locating = navigating = true;
+              clearTimeout(startup);
+              startup = setTimeout(stopStartup, NAVIGATION_TIMEOUT_MS);
+            } else if (Number(prog.pct) >= 12 && !ready && !locating) {
+              locating = true;
+              clearTimeout(startup);
+              startup = setTimeout(stopStartup, 25_000);
+            }
             onProgress({
               active: true,
               pct: Math.max(0, Math.min(100, Math.round(Number(prog.pct || 0)))),
               label: String(prog.label || "").trim(),
               ...(prog.stage ? { stage: String(prog.stage) } : {}),
+              ...(Number.isSafeInteger(prog.recordIndex) ? { recordIndex: prog.recordIndex } : {}),
+              ...(Number.isSafeInteger(prog.recordOffset) ? { recordOffset: prog.recordOffset } : {}),
+              ...(Number.isSafeInteger(prog.scanPage) ? { scanPage: prog.scanPage } : {}),
               ...(prog.fileName ? { fileName: String(prog.fileName) } : {}),
               ...(Number.isFinite(Number(prog.downloadedBytes)) ? { downloadedBytes: Number(prog.downloadedBytes) } : {}),
               ...(Number.isFinite(Number(prog.totalBytes)) ? { totalBytes: Number(prog.totalBytes) } : {}),
@@ -324,12 +236,25 @@ function runPowerShellCapture({
       if (stderrBuf.length < 4000) stderrBuf += chunk;
     });
     child.on("error", (err) => {
+      clearTimeout(startup);
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       rejectPromise(Object.assign(new Error(`无法启动微信采集脚本：${err.message}`), { status: 500 }));
     });
+    // 'close' normally follows 'exit' immediately. Bound the delay if an
+    // orphan still holds an inherited pipe, while allowing buffered output
+    // to drain. Never re-run the action to recover a missing receipt.
+    let drain;
+    child.once("exit", () => {
+      if (!settled) drain = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }, 1_000);
+    });
     child.on("close", () => {
+      clearTimeout(drain);
+      clearTimeout(startup);
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -464,11 +389,11 @@ export class WeChatImportService {
     if (typeof captureRequestId !== "string" || !REQUEST_ID_RE.test(captureRequestId)) {
       throw Object.assign(new Error("无效的抓取编号"), { status: 400 });
     }
-    if (captureRequestId === this.#inFlightId) return { captureRequestId, pending: true };
     const item = this.#items.find(it => it.captureRequestId === captureRequestId);
     if (item) return { ...item };
     const receipt = this.#receipts.get(captureRequestId);
-    if (!receipt) return null;
+    if (!receipt) return captureRequestId === this.#inFlightId
+      ? { captureRequestId, pending: true } : null;
     return {
       captureRequestId, ok: false, text: "", files: [],
       incomplete: Boolean(receipt.incomplete),
@@ -657,11 +582,18 @@ export class WeChatImportService {
     if (!BATCH_ID_RE.test(batchId) || dirname(batchDir) !== root || basename(batchDir) !== batchId) {
       throw new Error("无效的微信暂存目录");
     }
-    await mkdir(root, { recursive: true });
-    await mkdir(batchDir);
     let retained = false;
+    let created = false;
+    let diskTask;
     try {
-      emitProg({ active: true, pct: 6, label: "正在启动「文件传输助手」采集…" });
+      emitProg({ active: true, pct: 2, stage: "preparing", label: "正在准备微信暂存目录…" });
+      diskTask = (async () => {
+        await mkdir(root, { recursive: true });
+        await mkdir(batchDir);
+        created = true;
+      })();
+      await boundedStorage(diskTask);
+      emitProg({ active: true, pct: 6, stage: "starting", label: "正在启动电脑采集程序…" });
       const raw = await this.#captureRunner({
         scriptPath: this.#scriptPath,
         mode: "transfer",
@@ -679,22 +611,23 @@ export class WeChatImportService {
         return { ok: true, skipped: true, skipReason: String(raw.skipReason || "skipped") };
       }
 
-      emitProg({ active: true, pct: 96, label: "正在整理聊天文本与附件…" });
-      const entry = await this.#buildEntry(raw, options);
+      diskTask = this.#buildEntry(raw, options);
+      const entry = await boundedStorage(diskTask, 90_000);
       if (!entry.ok) {
         this.#lastPollNote = entry.warning.slice(0, 80);
         this.#rememberResult(captureRequestId, key, entry);
-        if (captureRequestId) await this.#saveState();
+        if (captureRequestId) await boundedStorage(this.#saveState(), 1_500).catch(() => {});
         emitProg({ active: false, pct: 0, label: entry.warning, error: true });
         return { ...entry, config: this.getPublicConfig(), items: this.listItems() };
       }
 
+      emitProg({ active: true, pct: 96, stage: "verified", label: "正在保存已核实的抓取记录…" });
       if (fromWatcher && (!this.#lastSeenSignature || this.#lastSeenSignature === entry.signature)) {
         const seeded = !this.#lastSeenSignature;
         this.#lastPollNote = seeded ? "已建立基线，等待你转发下一条新需求" : "监听正常，暂无新消息";
         if (seeded) {
           this.#lastSeenSignature = entry.signature;
-          await this.#saveState();
+          await boundedStorage(this.#saveState());
         }
         return { ok: true, [seeded ? "seeded" : "unchanged"]: true };
       }
@@ -707,7 +640,9 @@ export class WeChatImportService {
       this.#rememberResult(captureRequestId, key, entry);
       retained = entry.files.length > 0;
       this.#lastPollNote = (fromWatcher ? "已自动抓回：" : "手动抓回：") + (entry.recordTitle || entry.sourceWindow || "新内容");
-      await this.#saveState();
+      await boundedStorage(this.#saveState()).catch(() => {
+        entry.warning = [entry.warning, "结果已载入，电脑暂未确认保存抓取记录。"].filter(Boolean).join(" ");
+      });
       if (fromWatcher) {
         this.#onNewItem(entry);
         return { ...entry, isNew: true };
@@ -715,17 +650,25 @@ export class WeChatImportService {
       emitProg({ active: false, pct: 100, label: "抓取完成" });
       return { ...entry, config: this.getPublicConfig(), items: this.listItems() };
     } catch (err) {
-      const warning = err?.status === 504 ? "电脑微信采集超时，请检查微信窗口后重试。" : "电脑微信采集未完成，请检查微信窗口后重试。";
+      const warning = err?.code === "wechat_storage_timeout" ? err.message
+        : err?.status === 504 ? "电脑微信采集超时，请检查微信窗口后重试。" : "电脑微信采集未完成，请检查微信窗口后重试。";
       emitProg({ active: false, pct: 0, label: warning, error: true });
       if (captureRequestId && !this.#items.some(it => it.captureRequestId === captureRequestId)) {
         this.#rememberResult(captureRequestId, key, { ok: false, warning });
-        await this.#saveState().catch(() => {});
+        // Make the exact failure observable even if the disk has stopped responding.
+        const saved = this.#saveState();
+        if (err?.code === "wechat_storage_timeout") void saved.catch(() => {});
+        else await boundedStorage(saved, 1_500).catch(() => {});
       }
       throw err;
     } finally {
       // Only remove the unique staging folder created above. Never remove a
       // source file, a previous batch, or a path referenced by a chat prompt.
-      if (!retained) await rm(batchDir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+      if (!retained && diskTask) {
+        const cleanup = diskTask.catch(() => {}).then(() => created
+          ? rm(batchDir, { recursive: true, force: true, maxRetries: 3 }) : undefined);
+        await boundedStorage(cleanup, 1_000).catch(() => {});
+      }
     }
   }
 
@@ -750,12 +693,17 @@ export class WeChatImportService {
     const stagedFiles = [];
     const usedNames = new Set();
     let unavailable = 0;
-    let excess = 0;
+    const requireOriginals = selection === "record" || raw.isMergedRecord === true;
     for (const item of rawFiles) {
-      if (stagedFiles.length >= MAX_CAPTURED_FILES) { excess++; continue; }
       const srcPath = typeof item === "string" ? item : String(item?.path || "").trim();
       const st = srcPath && await stat(srcPath).catch(() => null);
-      if (!st || !st.isFile() || st.size <= 0) { unavailable++; continue; }
+      if (!st || !st.isFile() || st.size <= 0 || (item?.size > 0 && st.size !== item.size)) {
+        if (requireOriginals && item?.kind !== "screenshot") {
+          return failed("合并记录中的原件已缺失或大小发生改变，没有用部分结果覆盖草稿。", true);
+        }
+        unavailable++;
+        continue;
+      }
 
       const preferred = sanitizeFileName(item?.name || basename(srcPath), `file-${stagedFiles.length + 1}`);
       const ext = extname(preferred);
@@ -798,7 +746,6 @@ export class WeChatImportService {
     }
 
     if (unavailable) warnings.push(`${unavailable} 个附件未找到或为空。`);
-    if (excess) warnings.push(`${excess} 个附件超出本次 ${MAX_CAPTURED_FILES} 个附件上限。`);
     if (!rawText && !stagedFiles.length) return failed(warnings.join(" ") || "文件传输助手暂无可读取的内容。");
     const recordTitle = String(raw.recordTitle || "").trim();
     const parsed = parseWeChatChatText(rawText);
