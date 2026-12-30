@@ -53,6 +53,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.FileProvider
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -92,6 +93,9 @@ class LoomaJsBridge(
 
     @JavascriptInterface
     fun reloadPage() = onReload()
+
+    @JavascriptInterface
+    fun supportsCameraCapture(): Boolean = true
 
     @JavascriptInterface
     fun getActiveLabel(): String = onLabel()
@@ -332,6 +336,59 @@ class MainActivity : AppCompatActivity() {
         notifyWebNotificationPermission(if (granted) "granted" else "denied")
     }
 
+    // A capture is single-use. Keep its output separate from the document
+    // picker, and accept only the URI created by this activity.
+    private var cameraFile: File? = null
+    private var cameraUri: Uri? = null
+
+    private fun finishCapture(saved: Boolean) {
+        val file = cameraFile
+        val uri = cameraUri
+        val cb = pendingFileCallback
+        cameraFile = null
+        cameraUri = null
+        pendingFileCallback = null
+        if (uri != null) runCatching {
+            revokeUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        }
+        if (saved && uri != null && file != null && file.length() > 0L &&
+            pendingFileGeneration == pageGeneration && pairedPage() && cb != null) {
+            cb.onReceiveValue(arrayOf(uri))
+        } else {
+            file?.delete()
+            cb?.onReceiveValue(null)
+        }
+    }
+
+    private val takePhoto = registerForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
+        finishCapture(saved)
+    }
+
+    private fun openCamera() {
+        if (pendingFileCallback == null || pendingFileGeneration != pageGeneration || !pairedPage()) {
+            finishCapture(false)
+            return
+        }
+        try {
+            val dir = File(cacheDir, "camera").apply { mkdirs() }
+            val image = File.createTempFile("photo-", ".jpg", dir)
+            cameraFile = image
+            val uri = FileProvider.getUriForFile(this, "$packageName.camera", image)
+            cameraUri = uri
+            takePhoto.launch(uri)
+        } catch (_: Exception) {
+            finishCapture(false)
+            Toast.makeText(this, "无法打开相机，请重试或从照片中选择", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private val capturePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) openCamera() else {
+            finishCapture(false)
+            Toast.makeText(this, "未获得相机权限，可以从照片中选择", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -363,6 +420,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        shareExecutor.execute {
+            val expiry = System.currentTimeMillis() - 86_400_000L
+            File(cacheDir, "camera").listFiles()?.forEach { file ->
+                if (file.isFile && file.name.startsWith("photo-") && file.name.endsWith(".jpg")
+                    && file.lastModified() < expiry) file.delete()
+            }
+        }
         store = ConnectionStore(this)
         ensureNotificationChannels()
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -431,6 +495,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        finishCapture(false)
         exitFullScreenCustomView()
         cancelExport()
         exportWorker.shutdownNow()
@@ -757,7 +822,11 @@ class MainActivity : AppCompatActivity() {
                 filePathCallback: ValueCallback<Array<Uri>>?,
                 fileChooserParams: FileChooserParams?
             ): Boolean {
-                pendingFileCallback?.onReceiveValue(null)
+                if (filePathCallback == null) return false
+                if (pendingFileCallback != null) {
+                    filePathCallback.onReceiveValue(null)
+                    return true
+                }
                 pendingFileCallback = filePathCallback
                 pendingFileGeneration = pageGeneration
                 val acceptTypes = fileChooserParams?.acceptTypes
@@ -765,6 +834,21 @@ class MainActivity : AppCompatActivity() {
                     ?.filter { it.isNotEmpty() }
                     ?: emptyList()
                 val isImageOnly = acceptTypes.isNotEmpty() && acceptTypes.all { it.startsWith("image/") }
+                if (fileChooserParams?.isCaptureEnabled == true && isImageOnly) {
+                    if (!pairedPage()) {
+                        finishCapture(false)
+                    } else if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA)
+                        == PackageManager.PERMISSION_GRANTED) {
+                        openCamera()
+                    } else {
+                        try {
+                            capturePermission.launch(Manifest.permission.CAMERA)
+                        } catch (_: Exception) {
+                            finishCapture(false)
+                        }
+                    }
+                    return true
+                }
                 val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = if (isImageOnly) "image/*" else "*/*"

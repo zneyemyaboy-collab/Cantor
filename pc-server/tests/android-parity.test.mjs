@@ -5,21 +5,41 @@ import { readFile } from "node:fs/promises";
 const root = new URL("../../", import.meta.url);
 const readRepo = (rel) => readFile(new URL(rel, root), "utf8");
 
-test("Coordinated mobile releases keep Android v1.2.0 packaging and HarmonyOS v1.2.0 metadata consistent", async () => {
+test("Coordinated mobile releases keep Android v1.2.1 packaging and HarmonyOS v1.2.1 metadata consistent", async () => {
   const gradle = await readRepo("android-app/app/build.gradle.kts");
   const harmony = JSON.parse(await readRepo("harmony-app/AppScope/app.json5"));
   const ps1 = await readRepo("android-app/build-and-install.ps1");
   const sh = await readRepo("android-app/build-and-install.sh");
 
-  assert.match(gradle, /versionCode\s*=\s*10200\b/);
-  assert.match(gradle, /versionName\s*=\s*"1\.2\.0"/);
-  assert.equal(harmony.app.versionName, "1.2.0");
-  assert.equal(harmony.app.versionCode, 1000200);
+  assert.match(gradle, /versionCode\s*=\s*10201\b/);
+  assert.match(gradle, /versionName\s*=\s*"1\.2\.1"/);
+  assert.equal(harmony.app.versionName, "1.2.1");
+  assert.equal(harmony.app.versionCode, 1000201);
   assert.equal(harmony.app.bundleName, "com.agentremote.cantor");
-  assert.match(ps1, /Cantor-android-v1\.2\.0\.apk/);
+  assert.match(ps1, /Cantor-android-v1\.2\.1\.apk/);
   assert.match(ps1, /\$BuildOnly -and \$InstallOnly/);
-  assert.match(sh, /Cantor-android-v1\.2\.0\.apk/);
+  assert.match(sh, /Cantor-android-v1\.2\.1\.apk/);
   assert.match(sh, /--build-only.*--install-only/);
+});
+
+test("phone camera selection is independent of gallery, document and QR pickers", async () => {
+  const main = await readRepo("android-app/app/src/main/java/com/looma/remote/MainActivity.kt");
+  const manifest = await readRepo("android-app/app/src/main/AndroidManifest.xml");
+  const paths = await readRepo("android-app/app/src/main/res/xml/camera_paths.xml");
+  const ark = await readRepo("harmony-app/entry/src/main/ets/pages/Index.ets");
+  assert.match(main, /isCaptureEnabled == true && isImageOnly/);
+  assert.match(main, /ActivityResultContracts\.TakePicture\(\)/);
+  assert.match(main, /pendingFileGeneration == pageGeneration && pairedPage\(\)/);
+  assert.match(manifest, /androidx\.core\.content\.FileProvider[\s\S]*?android:exported="false"/);
+  assert.match(paths, /cache-path name="photos" path="camera\/"/);
+  assert.doesNotMatch(paths, /root-path|external-path|path="\."/);
+  assert.match(ark, /fileSelector\.isCapture\(\)/);
+  assert.match(ark, /cameraPicker\.pick\(context, \[cameraPicker\.PickerMediaType\.PHOTO\], profile\)/);
+  assert.match(ark, /saveUri: uri/);
+  assert.match(ark, /generation !== this\.pageGeneration \|\| result\.resultCode !== 0/);
+  assert.match(ark, /new picker\.DocumentViewPicker/);
+  assert.match(ark, /if \(this\.photoPending\) return '1'/);
+  for (const code of [main, ark]) assert.match(code, /supportsCameraCapture\(\)/);
 });
 
 test("Android manifest registers single/multi share and content open-with intents", async () => {

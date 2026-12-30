@@ -3,7 +3,8 @@ import { util } from '@kit.ArkTS';
 import { window } from '@kit.ArkUI';
 import { webview } from '@kit.ArkWeb';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { fileIo, picker } from '@kit.CoreFileKit';
+import { fileIo, picker, fileUri } from '@kit.CoreFileKit';
+import { camera, cameraPicker } from '@kit.CameraKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
@@ -91,6 +92,10 @@ class HarmonyBridgeProxy {
     this.onReload();
   }
 
+  supportsCameraCapture(): boolean {
+    return true;
+  }
+
   getActiveLabel(): string {
     return this.onLabel();
   }
@@ -165,6 +170,7 @@ struct Index {
   private exportSize: number = 0;
   private exportName: string = '';
   private exportTimer: number = -1;
+  private photoPending: boolean = false;
   private pickerPending: boolean = false;
   private downloadPickerQueue: Promise<void> = Promise.resolve();
   private pageGeneration: number = 0;
@@ -247,6 +253,58 @@ struct Index {
     (token: string, offset: number, length: number) => { return this.readStagedSharedFileChunk(token, offset, length); },
     (tokensJson: string) => { this.releaseStagedSharedFiles(tokensJson); }
   );
+
+  // Keep the original in an app-only cache. ArkWeb may still be reading
+  // the returned URI after the file selection callback has completed.
+  private async capturePhoto(generation: number): Promise<string[]> {
+    if (this.photoPending || this.isLoading || this.activeProfile === null ||
+      !matchesProfile(this.activeProfile, this.currentPageUrl)) return [];
+    this.photoPending = true;
+    let path = '';
+    let keep = false;
+    try {
+      const context = this.getAbilityContext();
+      const folder = context.cacheDir + '/cantor-camera';
+      if (!fileIo.accessSync(folder)) fileIo.mkdirSync(folder);
+      path = folder + '/photo-' + util.generateRandomUUID(true) + '.jpg';
+      const file = fileIo.openSync(path, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE);
+      fileIo.closeSync(file);
+      const uri = fileUri.getUriFromPath(path);
+      const profile: cameraPicker.PickerProfile = {
+        cameraPosition: camera.CameraPosition.CAMERA_POSITION_BACK,
+        saveUri: uri
+      };
+      const result = await cameraPicker.pick(context, [cameraPicker.PickerMediaType.PHOTO], profile);
+      if (generation !== this.pageGeneration || result.resultCode !== 0) return [];
+      if (result.mediaType !== cameraPicker.PickerMediaType.PHOTO || fileIo.statSync(path).size <= 0) {
+        this.showTip('没有读到照片，请重新拍摄');
+        return [];
+      }
+      keep = true;
+      return [uri];
+    } catch (_) {
+      if (generation === this.pageGeneration) this.showTip('无法打开相机，请重试或从照片中选择');
+      return [];
+    } finally {
+      this.photoPending = false;
+      if (path && !keep) {
+        try { fileIo.unlinkSync(path); } catch (_) {}
+      }
+    }
+  }
+
+  private clearExpiredPhotos(): void {
+    const dir = this.getAbilityContext().cacheDir + '/cantor-camera';
+    fileIo.listFile(dir).then((names: string[]) => {
+      for (const name of names) {
+        if (!/^photo-[a-f0-9-]+\.jpg$/i.test(name)) continue;
+        const path = dir + '/' + name;
+        try {
+          if (fileIo.statSync(path).mtime < Date.now() / 1000 - 86400) fileIo.unlinkSync(path);
+        } catch (_) {}
+      }
+    }).catch(() => {});
+  }
 
   private getAbilityContext(): common.UIAbilityContext {
     return this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -829,6 +887,7 @@ struct Index {
   // Inspect only readiness and a boolean; never transfer any draft contents.
   // 0 = no app yet, 1 = retain this page, 2 = safe to replace.
   private async pageSwitchState(manual: boolean = false): Promise<string> {
+    if (this.photoPending) return '1';
     if (!this.webAttached) return this.pageLoaded ? '1' : '0';
     const fallback = this.pageLoaded ? '1' : '0';
     const script = "typeof window.LoomaCanSwitchLine === 'function' ? " +
@@ -1007,6 +1066,7 @@ struct Index {
   }
 
   aboutToAppear(): void {
+    this.clearExpiredPhotos();
     const context = this.getAbilityContext();
     this.refreshPush();
     this.store.init(context);
@@ -1448,6 +1508,7 @@ struct Index {
                   'openScanner',
                   'openLineManager',
                   'reloadPage',
+                  'supportsCameraCapture',
                   'getActiveLabel',
                   'syncTheme',
                   'syncPalette',
@@ -1630,6 +1691,13 @@ struct Index {
                 }
                 const context = this.getAbilityContext();
                 const generation = this.pageGeneration;
+                if (event.fileSelector.isCapture() &&
+                  event.fileSelector.getAcceptType().some((type: string) => type.toLowerCase().startsWith('image/'))) {
+                  this.capturePhoto(generation).then((uris: string[]) => {
+                    event.result.handleFileList(generation === this.pageGeneration ? uris : []);
+                  }, () => { event.result.handleFileList([]); });
+                  return true;
+                }
                 const docPicker = new picker.DocumentViewPicker(context);
                 const opts = new picker.DocumentSelectOptions();
                 opts.maxSelectNumber = 10;
