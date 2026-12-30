@@ -1,7 +1,8 @@
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { dotTrust } from "./dot-trust.mjs";
 import { mkdir, writeFile, readFile, unlink } from "node:fs/promises";
 import { newDotSession } from "./dot-session.mjs";
 
@@ -48,10 +49,11 @@ async function register(file, value) {
     await write();
   }
 }
-export async function serveDot({ appsDir, instanceId, write, end, waitMs, lookup }) {
+export async function serveDot({ appsDir, instanceId, write, end, waitMs, lookup, scope }) {
   if (!appsDir || !instanceId || !write || !end) throw new Error("Invalid Cantor binding");
-  const id = "cantor-dot-" + randomBytes(12).toString("hex");
-  const session = newDotSession({ id, instanceId, write, end, waitMs, lookup });
+  const trust=scope ? dotTrust(join(dirname(appsDir),"dot-trust"),instanceId,scope) : null;
+  const id = trust?.saved?.id ?? ("cantor-dot-" + randomBytes(12).toString("hex"));
+  const session = newDotSession({ id, instanceId, write, end, waitMs, lookup, trust });
   let requests = 0, windowStart = Date.now();
   const server = createServer(async (req, res) => {
     function send(status, data = {}) {
@@ -92,7 +94,8 @@ export async function serveDot({ appsDir, instanceId, write, end, waitMs, lookup
   const file = join(appsDir, "cantor-dot.json");
   const record = JSON.stringify({
     cantorDot: 1, pid: process.pid, id, origin, enabledInstanceIds: [instanceId],
-    capabilities: ["dot-v1:" + session.publicKey,"dot-device-v1",...(lookup?["dot-preview-v1"]:[])], name: "Dot（仅限本人）",
+    capabilities: ["dot-v1:" + session.publicKey,"dot-device-v1",...(lookup?["dot-preview-v1"]:[]),
+      ...(trust?["dot-trust-v1"]:[]),...(trust?.saved?["dot-bound-v1"]:[])], name: "Dot（仅限本人）",
     description: "从 Cantor 首页进入。此连接绑定单个浏览器标签页，不支持分享。"
   });
   try {

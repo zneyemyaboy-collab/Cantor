@@ -35,13 +35,13 @@ async function readLocal(path) {
   if (!res.ok) throw new Error("No Cantor host");
   return res.json();
 }
-async function init() {
+async function init(scope) {
   const { instanceId } = JSON.parse(await readFile(instanceIdentityPath(dir), "utf8"));
   const health = await readLocal("/health?lite=1");
   if (!instanceId || instanceId !== health.instanceId || !health.bootId || health.service !== "agent-control")
     throw new Error("Wrong Cantor instance");
   if (ended) return;
-  host = await serveDot({ appsDir: join(dir, "apps"), instanceId, write, end: stop,
+  host = await serveDot({ appsDir: join(dir, "apps"), instanceId, write, end: stop, scope,
     lookup(query) {
       if (!existsSync(join(dir,"attention","inbox.sqlite"))) return {error:"missing"};
       const store=new AttentionStore(dir, Date.now, {readOnly:true});
@@ -78,7 +78,8 @@ const read = nativeReader(event => {
     if (reservedUntil && Date.now() >= reservedUntil) return void finish("expired");
     clearTimeout(first);
     clearTimeout(timer);
-    initializing = init();
+    if (event.scope!==undefined && (typeof event.scope!=="string" || !/^[a-f0-9]{64}$/.test(event.scope))) return void finish("host");
+    initializing = init(event.scope);
     initializing.catch(() => void finish("host"));
   } else host?.receive(event);
 });

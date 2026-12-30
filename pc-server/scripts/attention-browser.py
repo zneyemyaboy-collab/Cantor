@@ -29,7 +29,7 @@ const wx=db.inbox().find(i=>i.source==='wechat');
 db.decide({...wx,action:'notify',summary:'明早九点开会，请核对新的时间。'});
 let demoCode="";
 let sends=0;
-const dot=await serveDot({appsDir:join(dataDir,"apps"),instanceId:server.identity.instanceId,
+const launchDot=()=>serveDot({appsDir:join(dataDir,"apps"),instanceId:server.identity.instanceId,scope:"a".repeat(64),
   lookup:q=>db.lookupPreview(q),end:()=>{},write:message=>{
     if (message.kind==="pairing") demoCode=message.pin;
     if (message.kind==="send") {
@@ -50,13 +50,26 @@ const dot=await serveDot({appsDir:join(dataDir,"apps"),instanceId:server.identit
         ]}));
     }
   }});
+let dot=await launchDot();
 dot.announce();
 dot.receive({kind:"view",state:"ready"});
 const beat=setInterval(()=>dot.receive({kind:"view",state:"ready"}),10000);
 await fetch(server.url+'/api/notifications/config',{method:'POST',headers:{'Content-Type':'application/json'},body:'{"enabled":true}'});
 console.log('READY='+server.url);
 console.log('FIXTURE='+demoCode);
-process.stdin.once('data',async()=>{
+const lines=(await import("node:readline")).createInterface({input:process.stdin});
+lines.on("line",async op=>{
+  if (op==="restart") {
+    await dot.close();
+    demoCode="";
+    dot=await launchDot();
+    dot.announce();
+    dot.receive({kind:"view",state:"ready"});
+    if (demoCode) throw Error("unexpected second pairing code");
+    console.log("RESTARTED");
+    return;
+  }
+  lines.close();
   clearInterval(beat);await dot.close();db.close();await server.close();
   console.log("MOCK_SENDS="+sends);
 });
@@ -134,7 +147,7 @@ def run():
                     page.wait_for_function("window.sent.some(n=>n.kind==='attention')")
                     assert "明早" not in str(page.evaluate("window.sent"))
                     page.evaluate("window.dispatchEvent(new Event('online'))")
-                    page.locator("#noticeBannerCloseBtn").evaluate("(b)=>b.click()")
+                    assert page.locator("#noticeBanner, .notice-banner").count() == 0
                     page.locator("#notifyBtn").click()
                     page.locator("#openAttention").click()
                     page.locator(".att-card").first.wait_for()
@@ -167,6 +180,9 @@ def run():
                     page.locator("#noticeInbox").wait_for()
                     if width==390:
                         page.locator('#noticeManage').click()
+                        page.locator('#notifyTestBtn').click()
+                        assert page.evaluate("window.sent.filter(n=>n.kind==='test').length") == 1
+                        assert page.locator('#noticeBanner, .notice-banner, #toast:visible').count() == 0
                         page.locator('#notifyDotTestBtn').click()
                         assert page.evaluate("window.sent.some(n=>n.kind==='test' && n.threadId==='cantor-dot')")
                         # The native Want may arrive while the webview is still in the background.
@@ -186,6 +202,25 @@ def run():
                         page.locator('#cantorDotCode').wait_for()
                         page.locator('[data-cd=back]').click()
                         print("PASS local notification and deferred Dot launch")
+                    else:
+                        # Without system permission the foreground reminder stays in the inbox.
+                        page.route("**/mobile-local-notices.json", lambda route: route.fulfill(json={
+                            "notices":[{"id":"local-test","title":"本机测试","body":"请查看导出文件。"}]
+                        }))
+                        page.evaluate("""() => {
+                          window.HarmonyBridge.getNotificationPermission = () => 'denied';
+                          window.dispatchEvent(new Event('online'));
+                        }""")
+                        entry = page.locator('[data-notice-key="local:local-test"]')
+                        entry.locator('[aria-label="未读"]').wait_for()
+                        assert "请查看导出文件。" in entry.inner_text()
+                        assert not page.evaluate("window.sent.some(n => n.kind === 'local_alert')")
+                        assert page.locator("#noticeBanner, .notice-banner").count() == 0
+                        page.locator("#noticeManage").click()
+                        assert "通知中心" in page.locator("#notifyPermBadge").inner_text()
+                        page.locator("#notifyTestBtn").click()
+                        assert not page.evaluate("window.sent.some(n => n.kind === 'test')")
+                        print("PASS denied permission keeps the local reminder in the inbox only")
                     assert not errors,errors
                     page.close()
                     print("PASS",width,theme)
@@ -207,7 +242,8 @@ def run():
                 assert page.evaluate("(id)=>window.LoomaOpenThread(id)",route)
                 page.locator('#cantorDotCode').wait_for()
                 assert page.locator('[data-cd=remember]').is_visible()
-                page.locator('[data-cd=remember]').check()
+                assert page.locator('[data-cd=remember]').is_checked()
+                assert page.locator('[data-cd=rememberText]').inner_text()=="长期信任此手机"
                 page.wait_for_function("document.querySelector('[data-cd=welcome] img').naturalWidth>0")
                 snapshot("dot-connect")
                 page.locator('#cantorDotCode').fill("00000000" if demo!="00000000" else "11111111")
@@ -276,6 +312,7 @@ def run():
                 page.set_viewport_size({"width":390,"height":844})
                 page.locator('[data-cd=more]').click()
                 page.locator('[data-cd=connection]').get_by_text("已连接",exact=False).wait_for()
+                assert "长期配对" in page.locator('[data-cd=mode]').inner_text()
                 snapshot("dot-options")
                 page.keyboard.press("Escape")
                 page.locator('[data-cd=menu]').wait_for(state="hidden")
@@ -283,6 +320,30 @@ def run():
                 page.locator('[data-cd=more]').click()
                 page.locator('[data-cd=end]').click()
                 page.locator('[data-cd=cancel]').click()
+                page.locator('[data-cd=back]').click()
+                proc.stdin.write("restart\n")
+                proc.stdin.flush()
+                assert proc.stdout.readline().strip()=="RESTARTED"
+                page.reload()
+                page.locator('#dotLaunch').click()
+                page.locator('[data-cd=draft]').wait_for()
+                assert not page.locator('#cantorDotCode').is_visible()
+                print("PASS saved phone key after mobile reload and host restart without PIN")
+                page.locator('[data-cd=draft]').fill("留在本机的草稿")
+                recovered=[]
+                def on_response(response):
+                    if response.url.endswith("/api/dot") and response.status==200:
+                        recovered.append(True)
+                page.on("response",on_response)
+                with page.expect_response(lambda r: r.url.endswith("/api/dot") and r.status==200 and len(recovered)>=2,timeout=22000):
+                    proc.stdin.write("restart\n")
+                    proc.stdin.flush()
+                    assert proc.stdout.readline().strip()=="RESTARTED"
+                page.remove_listener("response",on_response)
+                page.wait_for_function("document.querySelector('[data-cd=send]').disabled===false")
+                assert page.locator('[data-cd=draft]').input_value()=="留在本机的草稿"
+                page.locator('[data-cd=draft]').fill("")
+                print("PASS open view restored without resending draft")
                 page.locator('[data-cd=more]').click()
                 page.locator('[data-cd=end]').click()
                 page.locator('[data-cd=confirm]').click()

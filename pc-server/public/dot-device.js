@@ -36,14 +36,14 @@ export function deviceRecord(id, change, indexedDB = globalThis.indexedDB) {
           const current=cursor.result;
           if (current) {
             const value=current.value;
-            if (!Number.isFinite(value?.until) || value.until<=Date.now()) current.delete();
+            if (value?.permanent!==true && (!Number.isFinite(value?.until) || value.until<=Date.now())) current.delete();
             else if (current.key===id) saved=value;
             current.continue();
           } else if (change===null) store.delete(id);
           else if (change) {
             if (change.privateKey?.extractable!==false || change.privateKey.type!=="private" ||
                 change.privateKey.algorithm?.name!=="ECDSA") return tx.abort();
-            store.add({privateKey:change.privateKey,until:Date.now()+duration},id);
+            store.add({privateKey:change.privateKey,...(change.permanent===true ? {permanent:true} : {until:Date.now()+duration})},id);
           }
         };
         tx.oncomplete=()=>{clearTimeout(timer);db.close();resolve(saved);};

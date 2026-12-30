@@ -1,6 +1,48 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createDesktopGuard } from "../src/attention-desktop.mjs";
+import { createDesktopGuard, createDesktopProbe } from "../src/attention-desktop.mjs";
+
+test("continuous monitoring checks liveness every 30s and revalidates identity every 10 minutes",async()=>{
+  let at=0, full=0, fast=0;
+  const check=createDesktopProbe({now:()=>at,inspect:async action=>{
+    assert.equal(action,"Probe");
+    return {state:"running",pid:100+(++full)};
+  },alive:pid=>{assert.equal(pid,100+full); fast++; return true;}});
+  for (let i=0;i<120;i++,at+=30000) assert.equal(await check("Probe"),"running");
+  assert.equal(full,6);
+  assert.equal(fast,114);
+  at+=120000;
+  await check("Probe");
+  assert.equal(full,7,"revalidate on wake");
+  at-=30000;
+  await check("Probe");
+  assert.equal(full,8,"revalidate when the clock moves backwards");
+});
+
+test("lost access, exit and invalid PIDs never imply that ChatGPT should be started",async()=>{
+  const reports=[{state:"running",pid:88},{state:"unknown"},{state:"running",pid:0},
+    {state:"running",pid:91},{state:"missing"},{state:"missing"},{state:"started"}];
+  const calls=[],seen=[];
+  let at=0;
+  const check=createDesktopProbe({now:()=>at,inspect:async action=>{calls.push(action);return reports.shift();},
+    alive:pid=>{seen.push(pid);if(pid===88)throw Error("access changed");return false;}});
+  const guard=createDesktopGuard({probe:check,load:async()=>null,save:async()=>{},stillEnabled:async()=>true,now:()=>at});
+  for (const state of ["running","unknown","running","running","waiting","started"]) {
+    at+=30000;
+    assert.equal((await guard(true)).state,state);
+  }
+  assert.deepEqual(seen,[88,91]);
+  assert.deepEqual(calls,[...Array(6).fill("Probe"),"Start"]);
+});
+
+test("never reuse an earlier liveness check for a launch or after a launch",async()=>{
+  const calls=[];
+  const check=createDesktopProbe({now:()=>123,alive:()=>true,inspect:async action=>{
+    calls.push(action);return {state:"running",pid:4};
+  }});
+  for(const action of ["Probe","Probe","Start","Probe"]) await check(action);
+  assert.deepEqual(calls,["Probe","Start","Probe"]);
+});
 
 // No real desktop, prompts, network or credentials in these tests.
 function fixture() {

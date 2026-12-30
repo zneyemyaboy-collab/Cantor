@@ -92,12 +92,24 @@ def bands(frame, source, scale):
     return "ambiguous", []
 
 
-def read_rows(frame, boxes, scale, engine, source=None):
+def region_signature(region):
+    # Source and selection mode are part of the key. Never retain screenshot pixels.
+    return (region.shape, region.dtype.str, hashlib.sha256(region.tobytes()).digest())
+
+
+def read_rows(frame, boxes, scale, engine, source=None, cache=None):
     result = []
+    accepted = {}
     for left, top, right, end, selected in boxes:
         # Drop avatars, time and right-side UI. Never OCR the conversation pane.
         mid = (top + end)//2
         def read(region, is_preview=False):
+            key = (source, scale, selected, is_preview, region_signature(region)) if cache is not None else None
+            if key in accepted:
+                return accepted[key]
+            if cache is not None and key in cache:
+                accepted[key] = cache[key]
+                return cache[key]
             if selected:
                 region = 255 - region
             gray = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY)
@@ -118,6 +130,8 @@ def read_rows(frame, boxes, scale, engine, source=None):
                 edge = re.fullmatch(r"(.{9,}[\u3400-\u9fff])[，,：:]\s*(?:[…][.…]*|\.{2,})", text)
                 if edge:
                     text = edge.group(1) + "..."
+            if key and text and all(float(score) >= .65 for _, score in records):
+                accepted[key] = text
             return text
         name = read(frame[top+round(5*scale):mid, left:right-round(48*scale)])
         preview = read(frame[mid:end-round(4*scale), left:right], is_preview=True)
@@ -126,7 +140,13 @@ def read_rows(frame, boxes, scale, engine, source=None):
         preview = re.sub(r"^[\[【]\d+条[\]】]\s*", "", preview)
         result.append({"name":name[:80], "preview":preview[:300] or "[预览无法辨认]", "uncertain":not preview})
     # Truncated or identical names are unsafe to correlate.
-    return [r for r in result if sum(q["name"] == r["name"] for q in result) == 1]
+    unique = [r for r in result if sum(q["name"] == r["name"] for q in result) == 1]
+    if cache is not None:
+        cache.clear()
+        # Re-evaluate any ambiguous, missing, or unreadable rows on the next poll.
+        if len(unique) == len(boxes) and not any(r["uncertain"] for r in unique):
+            cache.update(accepted)
+    return unique
 
 
 def idle_for_tray(minimum_ms=30000):
@@ -157,19 +177,25 @@ def wechat_candidate(g, c, hwnd):
 
 
 def restore_wechat(g, c, hwnd):
+    # A Qt window closed to the tray is not minimized. Forcing WS_VISIBLE
+    # displays the previous frame without reactivating Weixin's renderer.
+    # Only an explicit foreground import may use the app's own show action.
+    if not g.IsWindowVisible(hwnd):
+        return False
     # A normal window might be the owner's active chat. Never move it.
-    if g.IsWindowVisible(hwnd) and not g.IsIconic(hwnd):
+    if not g.IsIconic(hwnd):
         return True
     if (not g.IsWindowEnabled(hwnd) or g.GetForegroundWindow() == hwnd or
             g.GetWindowLong(hwnd, c.GWL_EXSTYLE) & c.WS_EX_TOPMOST):
         return False
     flags = c.SWP_NOACTIVATE | c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOOWNERZORDER
     g.SetWindowPos(hwnd, c.HWND_BOTTOM, 0, 0, 0, 0, flags)
-    if g.IsIconic(hwnd):
-        g.ShowWindow(hwnd, c.SW_SHOWNOACTIVATE)
-    if g.GetForegroundWindow() == hwnd:
+    if not g.IsWindowVisible(hwnd) or not g.IsIconic(hwnd):
         return False
-    g.SetWindowPos(hwnd, c.HWND_BOTTOM, 0, 0, 0, 0, flags | c.SWP_SHOWWINDOW)
+    g.ShowWindow(hwnd, c.SW_SHOWNOACTIVATE)
+    if not g.IsWindowVisible(hwnd) or g.GetForegroundWindow() == hwnd:
+        return False
+    g.SetWindowPos(hwnd, c.HWND_BOTTOM, 0, 0, 0, 0, flags)
     return bool(g.IsWindowVisible(hwnd) and not g.IsIconic(hwnd))
 
 
@@ -286,10 +312,13 @@ def window_frame(source, allow_tray, wechat_keep_open=False, ref=None):
         yield "multiple_windows", None, 1
         return
     visible, _, hwnd = max(candidates)
-    if source == "wechat" and (not visible or g.IsIconic(hwnd)):
+    if source == "wechat" and not visible:
+        yield "hidden", None, 1
+        return
+    if source == "wechat" and g.IsIconic(hwnd):
         enabled = paired_window_setting() if wechat_keep_open is None else wechat_keep_open
         if not enabled:
-            yield "minimized" if g.IsIconic(hwnd) else "hidden", None, 1
+            yield "minimized", None, 1
             return
         if (proc.GetWindowThreadProcessId(hwnd)[1] not in ids or not wechat_candidate(g,c,hwnd)
                 or not restore_wechat(g,c,hwnd)):
@@ -302,6 +331,9 @@ def window_frame(source, allow_tray, wechat_keep_open=False, ref=None):
             return
     if g.IsIconic(hwnd):
         yield "minimized", None, 1
+        return
+    if source=="wechat" and not g.IsWindowVisible(hwnd):
+        yield "hidden", None, 1
         return
     if source=="wechat" and ref is not None:
         ref.update(hwnd=hwnd,ids=ids)
@@ -378,6 +410,7 @@ def capture(sources, allow_tray, include_rows, previous, engines=None, wechat_ke
                     # invalidate its old baseline or archive its pending events.
                     item["count"] += 1
                     digest.update(b"unconfirmed-boundary")
+                digest.update(repr((source, scale, boxes)).encode("ascii"))
                 for left,top,right,end,_ in boxes:
                     # Ignore the timestamp, just like the two read_rows crops.
                     mid = (top + end)//2
@@ -390,14 +423,15 @@ def capture(sources, allow_tray, include_rows, previous, engines=None, wechat_ke
                 if "ocr" not in engines:
                     from rapidocr_onnxruntime import RapidOCR
                     engines["ocr"] = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
-                rows = read_rows(frame, boxes, scale, engines["ocr"], source)
+                cache = engines.setdefault("wechat_lines", {}) if source == "wechat" else None
+                rows = read_rows(frame, boxes, scale, engines["ocr"], source, cache)
                 item["recognized"] = len(rows)
                 item["readable"] = sum(not r["uncertain"] for r in rows)
                 if item["readable"] != len(boxes):
                     item["status"] = "partial" if rows else "ocr"
                 if include_rows:
                     item["rows"] = rows
-                    if len(rows) == len(boxes):
+                    if item["readable"] == len(boxes):
                         item["signature"] = signature
         except Exception:
             report[source] = {"status":"unavailable"}

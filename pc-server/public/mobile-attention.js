@@ -124,7 +124,7 @@ export function createAttentionPage({root, get, post, escape, toast, active, ena
       button("refresh","刷新")+'</div>'+
       '<div class="att-group">'+Object.keys(labels).map(key=>toggle(key,labels[key],describeSource(config[key],health[key]),config[key])).join("")+
       (config.wechat && typeof config.wechatKeepOpen==="boolean" ?
-        toggle("wechatKeepOpen","保持微信展开","最小化或收起后恢复到其他窗口下方，桌面可能显示微信内容",config.wechatKeepOpen) : "")+
+        toggle("wechatKeepOpen","保持微信展开","最小化后恢复到其他窗口下方。收进托盘时暂停预览，主动抓取可唤醒微信。",config.wechatKeepOpen) : "")+
       (config.wechat && typeof config.wechatReturnTop==="boolean" ?
         toggle("wechatReturnTop","后台恢复置顶列表","微信不在前台且停止输入后，尝试将左侧会话列表滚回顶部",config.wechatReturnTop) : "")+
       (config.qq ? toggle("tray","QQ 托盘采集","空闲 30 秒后可能短暂显示 QQ 窗口",config.tray) : "")+'</div>'+

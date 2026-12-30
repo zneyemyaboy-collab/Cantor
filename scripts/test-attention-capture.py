@@ -94,13 +94,21 @@ class CaptureTests(unittest.TestCase):
             w=self.window()
             getattr(w,fn).return_value=result
             self.assertIsNone(a.wechat_candidate(w,self.Win,42))
-    def test_hidden_wechat_goes_to_bottom_without_activation(self):
+    def test_hidden_wechat_is_never_forced_visible_with_a_stale_frame(self):
+        for iconic in (True,False):
+            w=self.window()
+            w.IsIconic.return_value=iconic
+            w.IsWindowVisible.return_value=False
+            self.assertFalse(a.restore_wechat(w,self.Win,42))
+            w.ShowWindow.assert_not_called()
+            w.SetWindowPos.assert_not_called()
+
+    def test_wechat_closed_during_restore_does_not_reappear(self):
         w=self.window()
-        w.IsIconic.return_value=False
-        w.IsWindowVisible.side_effect=[False, True]
-        self.assertTrue(a.restore_wechat(w,self.Win,42))
+        w.IsWindowVisible.side_effect=[True,False]
+        self.assertFalse(a.restore_wechat(w,self.Win,42))
         w.ShowWindow.assert_not_called()
-        self.assertTrue(w.SetWindowPos.call_args.args[-1] & self.Win.SWP_SHOWWINDOW)
+        self.assertFalse(w.SetWindowPos.call_args.args[-1] & self.Win.SWP_SHOWWINDOW)
         self.assertTrue(w.SetWindowPos.call_args.args[-1] & self.Win.SWP_NOACTIVATE)
     def test_wechat_scrolled_strip_requires_real_geometry(self):
         for scale in (1,1.25,1.5):
@@ -232,6 +240,37 @@ class CaptureTests(unittest.TestCase):
             self.assertNotEqual(capture("请各位确认明天的安排， …."),capture("请各位确认后天的安排：…."))
             self.assertNotEqual(capture("请各位确认时间为下午15：…."),capture("请各位确认时间为下午15，…."))
 
+
+    def test_cache_is_text_exact_and_no_cached_negative(self):
+        image=frame()
+        _,boxes=a.bands(image,"wechat",1.25)
+        cache={}
+        engine=Mock(side_effect=[([["甲",.99]],None),([["预览一",.99]],None),([["预览二",.99]],None)])
+        def read():
+            return a.read_rows(image,boxes[:1],1.25,engine,"wechat",cache)
+        first=read()
+        self.assertEqual(read(),first)
+        self.assertEqual(engine.call_count,2)
+        left,top,right,end,_=boxes[0]
+        image[(top+end)//2+4,left+3,1]^=1
+        self.assertEqual(read()[0]["preview"],"预览二")
+        self.assertEqual(engine.call_count,3)
+        engine.side_effect=None
+        engine.return_value=([],None)
+        image[(top+end)//2+4,left+3,1]^=1
+        self.assertTrue(read()[0]["uncertain"])
+        self.assertFalse(cache)
+        self.assertEqual(read(),[])
+        self.assertEqual(engine.call_count,6)
+
+    def test_uncertain_row_does_not_freeze_next_poll(self):
+        img=frame()
+        rows=[dict(name=str(n),preview="暂时无法读取",uncertain=True) for n in range(3)]
+        with patch.object(a,"window_frame",return_value=nullcontext(("ok",img,1.25))), \
+             patch.object(a,"read_rows",return_value=rows):
+            got=a.capture(["wechat"],False,True,{},{"ocr":object()})["wechat"]
+            self.assertNotIn("signature",got)
+            self.assertEqual(got["readable"],0)
 
 if __name__=="__main__":
     unittest.main()

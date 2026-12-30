@@ -1,7 +1,10 @@
 # Start only the installed Microsoft Store desktop app for this logged-in user.
 # No COM/UI input, no control of a running process, no browser or account data.
 [CmdletBinding()]
-param([ValidateSet('Probe','Start')][string]$Action='Probe')
+param(
+  [ValidateSet('Probe','Start')][string]$Action='Probe',
+  [switch]$IncludeProcessId
+)
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 $sessionId=[System.Diagnostics.Process]::GetCurrentProcess().SessionId
@@ -10,7 +13,10 @@ function Get-CantorDesktopPresence {
   if ($apps.Count -eq 0) {return 'missing'}
   # A minimized or tray-only process is still running. Never force-close it.
   foreach ($p in $apps) {
-    if ($p.Path -and $p.Path -match '[\\/]OpenAI\.Codex_[^\\/]+__2p2nqsd0c76g0[\\/]app[\\/]ChatGPT\.exe$') {return 'running'}
+    if ($p.Path -and $p.Path -match '[\\/]OpenAI\.Codex_[^\\/]+__2p2nqsd0c76g0[\\/]app[\\/]ChatGPT\.exe$') {
+      if ($IncludeProcessId -and $Action -eq 'Probe') {return "running:$($p.Id)"}
+      return 'running'
+    }
   }
   return 'unknown'
 }

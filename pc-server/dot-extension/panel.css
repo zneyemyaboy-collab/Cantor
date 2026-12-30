@@ -19,5 +19,6 @@ strong { display:block; font:600 29px/1.5 ui-monospace,Consolas,monospace; lette
 button { color:var(--surface); background:var(--ink); font:inherit; font-weight:600; width:100%; border-radius:22px; min-height:42px; border:0; cursor:pointer }
 button:hover { opacity:.85 }
 #reserve, #issue:not([hidden]) + #hide, #hide:not([hidden]) + #local { margin-top:9px; color:var(--ink); background:var(--plate) }
+#forget { color:var(--brand); background:var(--plate); margin-top:10px }
 #stop { color:var(--brand); background:transparent; margin:9px 0 -6px; font-size:13px }
 footer { border-top:1px solid var(--line); padding:13px 20px 17px; color:var(--sub); font-size:12px }

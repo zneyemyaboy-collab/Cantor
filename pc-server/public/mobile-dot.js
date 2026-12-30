@@ -1,5 +1,5 @@
 import { makeDotClient, newDotRequestId } from "./dot-wire.js?v=b3bd20f8f778";
-import { canRememberDevice, createDevice, deviceRecord, normalizeDotPin, pairDot, reconnectDot } from "./dot-device.js?v=50ec44bc91e0";
+import { canRememberDevice, createDevice, deviceRecord, normalizeDotPin, pairDot, reconnectDot } from "./dot-device.js?v=741b17235f28";
 import { parseDotPreview, previewCard, withDotSummary } from "./dot-preview.js?v=e0d76c334e01";
 
 const conditions = {
@@ -67,7 +67,7 @@ function template() {
         <label class="cd-sr" for="cantorDotCode">一次性配对码</label>
         <input id="cantorDotCode" data-cd="pin" type="text" inputmode="numeric" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" maxlength="32" placeholder="8 位配对码" />
         <label data-cd="rememberRow" class="cd-option" hidden>
-          <span data-cd="rememberText">保持配对 24 小时</span><input type="checkbox" data-cd="remember" role="switch">
+          <span data-cd="rememberText">长期信任此手机</span><input type="checkbox" data-cd="remember" role="switch">
         </label>
         <small data-cd="keepHint" hidden></small>
         <button data-cd="link" class="cd-action" type="submit" disabled>连接 Dot</button>
@@ -129,6 +129,9 @@ export function createDotPage({ root, launch, base, get }) {
   let finding=false, source="wechat", openQueued=false;
   let resumable=false, noticeId="", localCard=null, cardVersion=0;
   const supportsKeep=()=>!!target?.capabilities?.includes("dot-device-v1");
+  const supportsTrust=()=>supportsKeep() && canRememberDevice() && target.capabilities.includes("dot-trust-v1");
+  let permanent=false;
+  let missingSince=0;
   const active = () => root.open && !root.hidden && !document.hidden && !cover;
   const draft = el("draft"), log = el("log"), pin = el("pin");
   const contact=el("contact");
@@ -264,6 +267,8 @@ export function createDotPage({ root, launch, base, get }) {
     localCard=null;
     cardVersion++;
     resumable=false;
+    permanent=false;
+    missingSince=0;
     noticeId="";
     openQueued=false;
     client = target = view = awaiting = null;
@@ -345,11 +350,41 @@ export function createDotPage({ root, launch, base, get }) {
       while (current === client && active() && !abort.signal.aborted) {
         const next = await current.call("watch", { rev }, abort.signal);
         if (current !== client || abort.signal.aborted) return;
+        missingSince=0;
         paint(next);
       }
     } catch (err) {
       if (current !== client || abort.signal.aborted) return;
       online = false;
+      if (permanent && !awaiting && !sending && [403,404,410,502,503].includes(err.status)) {
+        const old=target;
+        try {
+          const entries=dotEntries(await get("/api/apps"));
+          if (current!==client || abort.signal.aborted || !active()) return;
+          // The old registration can disappear before the new host starts.
+          // Only retry a view. Never replay a send or carry a draft to another Dot.
+          if (!entries.length) {
+            missingSince ||= Date.now();
+            if (Date.now()-missingSince<60000) {
+              showState("等待电脑重新连接原 Dot…");
+              updateComposer();
+              retryTimer=setTimeout(()=>void watch(),3000);
+              return;
+            }
+          }
+          if (entries.length===1 && entries[0].id===old.id &&
+              entries[0].enabledInstanceIds?.[0]===old.enabledInstanceIds?.[0] &&
+              entries[0].capabilities.includes("dot-bound-v1") &&
+              entries[0].capabilities.find(x=>x.startsWith("dot-v1:"))!==old.capabilities.find(x=>x.startsWith("dot-v1:"))) {
+            current.close();
+            client=view=null;
+            rev=-1;
+            watching=null;
+            return void discover(entries[0]);
+          }
+        } catch { /* Keep the current session across transient network errors. */ }
+        if (current!==client || abort.signal.aborted) return;
+      }
       if ([401,403,404,410].includes(err.status)) {
         const uncertain = !!awaiting;
         reset();
@@ -380,8 +415,11 @@ export function createDotPage({ root, launch, base, get }) {
   function accept(candidate,data) {
     if (!Number.isSafeInteger(data?.rev)) throw new Error("bad session");
     client=candidate;
+    missingSince=0;
     resumable=!!data.resumable;
-    el("mode").textContent=resumable?"这台手机保持配对 24 小时":data.remembered?"本页保持配对 24 小时":"仅此会话";
+    permanent=data.permanent===true && resumable;
+    el("mode").textContent=permanent?"长期配对 · 直到解除":resumable?"这台手机保持配对 24 小时":data.remembered?"本页保持配对 24 小时":"仅此会话";
+    el("end").textContent=permanent?"解除长期配对":"断开连接";
     launch.dataset.linked="true";
     paint(data);
     void watch();
@@ -390,23 +428,28 @@ export function createDotPage({ root, launch, base, get }) {
   function rememberHelp() {
     el("rememberRow").hidden=!supportsKeep();
     el("keepHint").hidden=!supportsKeep();
+    if (supportsTrust()) {
+      el("rememberText").textContent="长期信任此手机";
+      el("keepHint").textContent="仅限这台电脑上的当前 Dot。可随时在手机或电脑解除配对。";
+      return;
+    }
     el("rememberText").textContent=canRememberDevice()?"在这台手机保持配对 24 小时":"在本页保持配对 24 小时";
     el("keepHint").textContent=canRememberDevice()?
       "仅用于恢复同一标签页。关闭电脑标签页或断开后失效。" :
       "当前环境不支持安全保存。可离开聊天，重新加载手机页面后仍要配对。";
   }
-  async function discover() {
+  async function discover(recoveryTarget=null) {
     if (!active() || pairBusy || client) return;
     const check = ++checking;
     target = null;
     phase("连接你的 Dot", "正在检查电脑上的连接…", false, false);
     try {
-      const data = await get("/api/apps");
+      const data = recoveryTarget ? {apps:[recoveryTarget]} : await get("/api/apps");
       if (!active() || checking !== check) return;
       const entries = dotEntries(data);
       if (entries?.length === 1) {
         target = entries[0];
-        el("remember").checked=false;
+        el("remember").checked=supportsTrust();
         rememberHelp();
         if (supportsKeep() && canRememberDevice()) {
           const saved=await deviceRecord(target.id).catch(()=>null);
@@ -426,12 +469,14 @@ export function createDotPage({ root, launch, base, get }) {
               accept(candidate,state);
             } catch {
               candidate.close();
-              if (checking===check) phase("未能恢复连接","先点「重新检查」。如果电脑上已断开，请在 Chrome 的 Dot 原页面重新绑定，再检查一次。");
+              if (active() && check === checking) phase("未能恢复连接","请先重新检查。换手机或丢失配对时，在原 Dot 的电脑扩展中解除长期配对，再重新连接。");
             }
             return;
           }
         }
-        phase("连接 Dot", "输入电脑上 Cantor · Dot 扩展显示的 8 位配对码，3 分钟内有效。", true);
+        if (target.capabilities.includes("dot-bound-v1")) {
+          phase("此 Dot 已有长期配对","请使用原手机和原连接线路。换手机或清除数据后，请在电脑扩展中解除长期配对，再重新连接。");
+        } else phase("连接 Dot", "输入电脑上 Cantor · Dot 扩展显示的 8 位配对码，3 分钟内有效。", true);
       } else {
         phase("等待电脑配对", "在电脑 Chrome 打开 Dot，点击 Cantor · Dot 扩展，选择「只连接这个标签页」。已绑定时选「显示手机配对码」。");
       }
@@ -462,7 +507,8 @@ export function createDotPage({ root, launch, base, get }) {
       if (remember && canRememberDevice()) {
         try {
           const pair=await createDevice();
-          await deviceRecord(selected.id,pair);
+          fields.permanent=supportsTrust();
+          await deviceRecord(selected.id,{...pair,permanent:fields.permanent});
           saved=true;
           fields.device=pair.device;
         } catch {
@@ -538,9 +584,13 @@ export function createDotPage({ root, launch, base, get }) {
     menu(false);
     lookupMode(false);
     el("cover").hidden = false;
-    el("coverTitle").textContent = kind === "end" ? "断开与 Dot 的连接？" : "对话已隐藏";
+    el("coverTitle").textContent = kind === "end" ? (permanent?"解除长期配对？":"断开与 Dot 的连接？") : "对话已隐藏";
     el("coverHint").textContent = kind === "end" ? "手机上的临时消息和草稿将被清除。电脑上的对话仍会保留。" : "继续查看时会同步最新消息。";
     el("confirm").textContent = kind === "end" ? "确认断开" : "继续查看";
+    if (kind==="end" && permanent) {
+      el("coverHint").textContent="将清除本次手机对话和草稿。下次连接需要新的配对码。";
+      el("confirm").textContent="解除配对";
+    }
     el("cancel").hidden = kind !== "end";
     if (kind === "hide") {
       // Revoke automatic window handling immediately. If connectivity is lost,
@@ -620,10 +670,18 @@ export function createDotPage({ root, launch, base, get }) {
   el("back").addEventListener("click", back);
   el("end").addEventListener("click", () => conceal("end"));
   el("cancel").addEventListener("click", resume);
-  el("confirm").addEventListener("click", () => {
+  el("confirm").addEventListener("click", async () => {
     if (cover === "end") {
+      if (permanent) {
+        el("confirm").disabled=true;
+        try {
+          if (!(await client.call("end"))?.ended) throw Error("unconfirmed");
+        } catch {
+          el("coverHint").textContent="未确认解绑，请在电脑扩展中核对或解除长期配对。";
+          return;
+        } finally { el("confirm").disabled=false; }
+      } else if (client) void client.call("end").catch(() => {});
       if (resumable && target) void deviceRecord(target.id,null).catch(()=>{});
-      if (client) void client.call("end").catch(() => {});
       reset();
       cover = "";
       back();

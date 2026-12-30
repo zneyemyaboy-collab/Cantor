@@ -1,4 +1,5 @@
-import { createHash, createPublicKey, randomBytes, randomInt, timingSafeEqual, verify } from "node:crypto";
+import { createHash, randomBytes, randomInt, timingSafeEqual, verify } from "node:crypto";
+import { phoneKey } from "./dot-trust.mjs";
 import { dotKey, dotResumeProof } from "../public/dot-wire.js";
 
 const states = new Set(["ready", "foreground", "draft", "dialog", "busy", "uncertain", "unavailable", "attachment", "changed", "local", "manual"]);
@@ -13,13 +14,14 @@ const codeMatches = (value, code) => typeof value === "string" && /^[0-9]{8}$/.t
 
 // A single local native host belongs to one explicit Chrome document and one phone.
 // Operations from mobile clients are never passed through as native/browser commands.
-export function newDotSession({ id, instanceId, write, end, lookup, now = Date.now, waitMs = 12000 }) {
+export function newDotSession({ id, instanceId, write, end, lookup, trust, now = Date.now, waitMs = 12000 }) {
   const key = dotKey();
   const start = now();
   const pairUntil = start + 180000;
-  let pin = String(randomInt(100000000)).padStart(8, "0");
+  let permanent=!!trust?.saved;
+  let pin = permanent ? "" : String(randomInt(100000000)).padStart(8, "0");
   let peer = null, attempts = 0, lastUse = start, closed = false;
-  let device = null, rememberUntil = 0;
+  let device = permanent ? phoneKey(trust.saved.device) : null, rememberUntil = 0;
   const challenges = new Map(), denied = new Set();
   let rev = 1, state = "unavailable", lastSeen = start, lastSend = null;
   let messages = [], pending = null, wait = null, highest = 0;
@@ -27,14 +29,18 @@ export function newDotSession({ id, instanceId, write, end, lookup, now = Date.n
   const used = new Set(), recentSequences = new Set();
   const publish = () => { rev++; wait?.(); };
   const snapshot = () => ({ rev, state, messages, lastSend });
-  const isExpired = () => closed || (rememberUntil ? now() >= rememberUntil :
-    now() >= start + 12 * 3600000 || (peer ? now() - lastUse >= 30 * 60000 : now() >= pairUntil));
-  const connected = () => ({ ...snapshot(), remembered: !!rememberUntil, resumable: !!device });
+  const isExpired = () => closed || (!permanent && (rememberUntil ? now() >= rememberUntil :
+    now() >= start + 12 * 3600000 || (peer ? now() - lastUse >= 30 * 60000 : now() >= pairUntil)));
+  const connected = () => ({ ...snapshot(), remembered: permanent || !!rememberUntil, resumable: !!device, permanent });
+  function revoke(){
+    if (permanent) trust.revoke();
+    permanent=false;
+  }
 
   // Reconnection requires the key enrolled with the original PIN. A previous
   // transport, even if it races a long poll, cannot keep using the new channel.
   function restore(data, pub, reply) {
-    if (!device || !peer || peer===pub || isExpired()) return null;
+    if (!device || peer===pub || isExpired()) return null;
     const at=now();
     for (const [k,v] of challenges) if (v.expires<=at) challenges.delete(k);
     if (data.op==="challenge") {
@@ -51,6 +57,7 @@ export function newDotSession({ id, instanceId, write, end, lookup, now = Date.n
     if (!verify("sha256",proof,{key:device,dsaEncoding:"ieee-p1363"},Buffer.from(data.signature,"base64"))) return null;
     if (liveUntil) write({kind:"mobile",until:0});
     challenges.clear();
+    if (!peer) write({kind:"paired",permanent});
     peer=pub;
     highest=data.seq;
     recentSequences.clear();
@@ -113,6 +120,10 @@ export function newDotSession({ id, instanceId, write, end, lookup, now = Date.n
   }
   function fromBrowser(event) {
     if (closed) return;
+    if (event?.kind==="revoke") {
+      try { revoke(); } catch { return write({kind:"revokeFailed"}); }
+      return stop("closed");
+    }
     if (event?.kind === "bye") return stop("closed");
     if (event?.kind !== "view" || !states.has(event.state)) return;
     lastSeen = now();
@@ -166,7 +177,7 @@ export function newDotSession({ id, instanceId, write, end, lookup, now = Date.n
     try { data = key.open(packet, device ? null : peer); } catch { return null; }
     if (data?.id !== id || data.instanceId !== instanceId || !Number.isSafeInteger(data.seq) || data.seq < 1) return null;
     const reply = result => closed ? null : key.seal(packet.pub, { id, request: packet.nonce, data: result });
-    if (peer && packet.pub!==peer) return restore(data,packet.pub,reply);
+    if ((peer || permanent) && packet.pub!==peer) return restore(data,packet.pub,reply);
     if (!peer) {
       // A mobile reload can interrupt the first pairing before the request
       // leaves the phone. A signed negative receipt lets it discard only
@@ -184,20 +195,22 @@ export function newDotSession({ id, instanceId, write, end, lookup, now = Date.n
         }
         return reply({ error: "pin", remaining:5-attempts });
       }
+      if (data.permanent===true && (!trust || data.remember!==true || !data.device)) return reply({error:"device"});
       if (data.remember===true && data.device!==undefined) {
-        if (typeof data.device!=="string" || !/^[A-Za-z0-9+/]{122}==$/.test(data.device)) return reply({error:"device"});
         try {
-          const candidate=createPublicKey({key:Buffer.from(data.device,"base64"),format:"der",type:"spki"});
-          if (candidate.asymmetricKeyType!=="ec" || candidate.asymmetricKeyDetails?.namedCurve!=="prime256v1" ||
-              candidate.export({type:"spki",format:"der"}).toString("base64")!==data.device) return reply({error:"device"});
+          const candidate=phoneKey(data.device);
+          if (data.permanent===true) {
+            trust.enroll(id,data.device);
+            permanent=true;
+          }
           device=candidate;
         } catch { return reply({error:"device"}); }
       }
-      if (data.remember===true) rememberUntil=now()+86400000;
+      if (data.remember===true && !permanent) rememberUntil=now()+86400000;
       denied.clear();
       pin = "";
       peer = packet.pub;
-      write({ kind: "paired" });
+      write({ kind: "paired", ...(permanent?{permanent:true}:{}) });
     } else if (data.op === "pair") return null;
     // A watch and a send can arrive out of order. No signed envelope can run twice.
     if (data.seq <= highest - 16 || recentSequences.has(data.seq)) return null;
@@ -239,6 +252,7 @@ export function newDotSession({ id, instanceId, write, end, lookup, now = Date.n
         return reply(snapshot());
       }
       case "end": {
+        try { revoke(); } catch { return reply({error:"revoke"}); }
         const result = reply({ ended: true });
         stop("closed");
         return result;
@@ -248,6 +262,6 @@ export function newDotSession({ id, instanceId, write, end, lookup, now = Date.n
   }
   return {
     publicKey: key.pub, handle, tick, close, fromBrowser,
-    announce() { if (!closed && !peer) write({ kind: "pairing", pin, pairUntil }); }
+    announce() { if (!closed && !peer) write(permanent ? {kind:"trusted"} : { kind: "pairing", pin, pairUntil }); }
   };
 }

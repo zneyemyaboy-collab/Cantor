@@ -23,10 +23,18 @@ async function stop(b, why = "") {
 }
 const mobileLive = b => b === active && b.paired && Date.now() < b.liveUntil;
 const status = () => active ? {
-  bound: true, label: active.label, state: active.state, pin: active.pin, panelVersion: 4,
+  bound: true, label: active.label, state: active.state, pin: active.pin, panelVersion: 5,
+  permanent: !!active.permanent, revokeFailed: !!active.revokeFailed,
   local: active.local, mobile: mobileLive(active), manual: active.manual,
   pairUntil: active.pairUntil, paired: active.paired, reservedUntil: active.reservedUntil
-} : { bound: false, starting, problem, panelVersion: 4 };
+} : { bound: false, starting, problem, panelVersion: 5 };
+
+async function bindPhone(b) {
+  const hash=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(b.url));
+  if (active!==b) return;
+  const scope=Array.from(new Uint8Array(hash),v=>v.toString(16).padStart(2,"0")).join("");
+  b.native.postMessage({kind:"bind",scope});
+}
 
 function forward(b, view) {
   if (active !== b || !view || view.kind !== "view") return;
@@ -152,7 +160,14 @@ async function start(tabId, reserving = false) {
         b.pairUntil = msg.pairUntil;
         void badge("…");
         void probe(b);
+      } else if (msg?.kind === "trusted") {
+        b.permanent=true;
+        void badge("…");
+        void probe(b);
+      } else if (msg?.kind === "revokeFailed") {
+        b.revokeFailed=true;
       } else if (msg?.kind === "paired") {
+        b.permanent=msg.permanent===true;
         b.pin = "";
         b.paired = true;
         void badge("ON");
@@ -173,7 +188,9 @@ async function start(tabId, reserving = false) {
         void deliver(b, msg);
       }
     });
-    b.native.postMessage({ kind: reserving ? "reserve" : "bind" });
+    if (reserving) b.native.postMessage({kind:"reserve"});
+    else await bindPhone(b);
+    if (active!==b) return;
     b.timer = setInterval(() => {
       if (active !== b) return;
       if (b.reservedUntil && Date.now() >= b.reservedUntil) return void stop(b, "expired");
@@ -202,7 +219,7 @@ async function issueCode(b) {
     if (Date.now() - b.lastSeen > 45000) return void stop(b, "lost");
     b.reserving = false;
     b.reservedUntil = 0;
-    b.native.postMessage({ kind: "bind" });
+    await bindPhone(b);
   } catch { await stop(b, "changed"); }
 }
 function cancelHide(b) {
@@ -261,6 +278,9 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
     if (msg?.action === "reserve" && Number.isInteger(msg.tabId)) await start(msg.tabId, true);
     if (msg?.action === "issue") await issueCode(active);
     if (msg?.action === "disconnect") await stop(active);
+    if (msg?.action === "revoke" && active?.permanent) {
+      active.revokeFailed=!safe(active.native,{kind:"revoke"});
+    }
     if (msg?.action === "local") takeLocal(active);
     if (msg?.action === "return" && active?.paired) {
       active.local = active.manual = false;

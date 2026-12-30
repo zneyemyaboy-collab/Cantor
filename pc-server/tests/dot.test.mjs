@@ -9,6 +9,7 @@ import { once } from "node:events";
 import { createHash } from "node:crypto";
 import { frame, nativeReader, extensionOrigin, serveDot } from "../src/dot-host.mjs";
 import { newDotSession } from "../src/dot-session.mjs";
+import { dotTrust } from "../src/dot-trust.mjs";
 import { dotKey, makeDotClient, newDotRequestId } from "../public/dot-wire.js";
 import { createDevice, normalizeDotPin, pairDot, reconnectDot } from "../public/dot-device.js";
 import { parseDotPreview, previewCard, withDotSummary } from "../public/dot-preview.js";
@@ -21,11 +22,11 @@ import { dotNoticeRoute, parseDotNotice } from "../public/mobile-attention.js";
 
 const fakeId = "cantor-dot-" + "a".repeat(24);
 const fakeInstance = "instance";
-function sample(waitMs=20) {
+function sample(waitMs=20,trust=null) {
   let now = 1;
   const events = [], ended = [];
   const s = newDotSession({ id: fakeId, instanceId: fakeInstance, write: e => events.push(e),
-    end: reason => ended.push(reason), now: () => now, waitMs });
+    end: reason => ended.push(reason), now: () => now, waitMs, trust });
   s.announce();
   const pin = events[0].pin;
   const app = { id: fakeId, enabledInstanceIds: [fakeInstance], capabilities: ["dot-v1:" + s.publicKey] };
@@ -203,7 +204,8 @@ test("Dot standby stays local, issues a code only from the popup, and rechecks t
   assert.deepEqual(native.frames,[{kind:"reserve"}]);
   // A popup in another window can request a PIN, never retarget the selection.
   await call("issue",10); await call("issue",10);
-  assert.deepEqual(native.frames,[{kind:"reserve"},{kind:"bind"}]);
+  const scope=createHash("sha256").update(tab.url).digest("hex");
+  assert.deepEqual(native.frames,[{kind:"reserve"},{kind:"bind",scope}]);
   native.onMessage.emit({kind:"pairing",pin:"12345678",pairUntil:Date.now()+10000});
   assert.equal((await call("status")).pin,"12345678");
   native.onMessage.emit({kind:"paired"});
@@ -354,6 +356,73 @@ test("a remembered device resumes after 23h, rejects other phones and expires af
   for (let i=0;i<240;i++) {a.s.fromBrowser({kind:"view",state:"ready"});a.advance(15000);}
   assert.deepEqual(a.ended,["expired"]);
   await assert.rejects(restored.call("watch",{rev:-1}),/denied/);
+});
+
+test("long-term trust survives time, binds one phone and one Dot, and ends on explicit revocation",async t=>{
+  const dir=await mkdtemp(join(tmpdir(),"cantor-trust-"));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const load=()=>dotTrust(dir,fakeInstance,"a".repeat(64));
+  const a=sample(20,load()), device=await createDevice(), p=a.phone();
+  assert.equal((await p.call("pair",{pin:a.pin,permanent:true,remember:true})).error,"device");
+  assert.equal((await p.call("pair",{pin:a.pin,permanent:true,remember:1,device:device.device})).error,"device");
+  assert.equal(load().saved,undefined);
+  const connected=await p.call("pair",{pin:a.pin,remember:true,permanent:true,device:device.device});
+  assert.ok(connected.permanent&&connected.resumable);
+  assert.equal(dotTrust(dir,"other","a".repeat(64)).saved,undefined);
+  assert.equal(dotTrust(dir,fakeInstance,"b".repeat(64)).saved,undefined);
+  assert.deepEqual(Object.keys(load().saved).sort(),["device","id","scope","v"]);
+  for(let i=0;i<3000;i++){a.s.fromBrowser({kind:"view",state:"ready"});a.advance(60000);}
+  const result=await reconnectDot(a.app,a.phone(),device.privateKey);
+  assert.ok(result.permanent);
+  const replay=a.packets.at(-1);
+  a.s.close();
+  const b=sample(20,load());
+  assert.deepEqual(b.events,[{kind:"trusted"}]);
+  assert.notEqual(a.s.publicKey,b.s.publicKey);
+  assert.equal(await b.s.handle(replay),null);
+  await assert.rejects(b.phone().call("pair",{pin:a.pin}),/denied/);
+  await assert.rejects(reconnectDot(b.app,b.phone(),(await createDevice()).privateKey),/denied/);
+  assert.equal(b.events.length,1);
+  const owner=b.phone();
+  assert.ok((await reconnectDot(b.app,owner,device.privateKey)).permanent);
+  assert.equal(b.events[1].kind,"paired");
+  assert.ok((await owner.call("end")).ended);
+  assert.equal(load().saved,undefined);
+  assert.equal((await reconnectDot(a.app,sample(20,load()).phone(),device.privateKey)).needsPin,true);
+});
+
+test("the registered Dot retains only its public phone key across restarts and PC revocation rotates the ID",async t=>{
+  const dir=await mkdtemp(join(tmpdir(),"cantor-scoped-"));
+  let live;
+  t.after(async()=>{await live?.close();await rm(dir,{recursive:true,force:true});});
+  const events=[];
+  const launch=async()=>{
+    events.length=0;
+    live=await serveDot({appsDir:join(dir,"apps"),instanceId:fakeInstance,scope:"a".repeat(64),
+      write:e=>events.push(e),end:()=>{}});
+    live.announce();
+    return JSON.parse(await readFile(join(dir,"apps","cantor-dot.json"),"utf8"));
+  };
+  const post=app=>async(_,packet)=>{
+    const res=await fetch(app.origin+"/api/dot",{method:"POST",headers:{"x-ac-proxied-app":app.id,
+      "Content-Type":"application/json"},body:JSON.stringify(packet)});
+    assert.equal(res.status,200);
+    return res.json();
+  };
+  const first=await launch(),device=await createDevice();
+  await makeDotClient(first,post(first)).call("pair",{pin:events[0].pin,permanent:true,remember:true,device:device.device});
+  await live.close();
+  const second=await launch();
+  assert.equal(first.id,second.id);
+  assert.ok(second.capabilities.includes("dot-bound-v1"));
+  assert.equal(events[0].kind,"trusted");
+  assert.ok((await reconnectDot(second,makeDotClient(second,post(second)),device.privateKey)).permanent);
+  live.receive({kind:"revoke"});
+  await live.close();
+  const third=await launch();
+  assert.notEqual(third.id,second.id);
+  assert.equal(events[0].kind,"pairing");
+  assert.equal(third.capabilities.includes("dot-bound-v1"),false);
 });
 
 test("device enrollment never accepts a malformed key or a previous tab's identity",async()=>{
@@ -509,12 +578,13 @@ test("Mock browser CLI drives actual native host through a clean Cantor proxy wi
   assert.ok(reserved.until>Date.now());
   assert.equal(reserved.pin,undefined);
   assert.equal((await (await fetch(host.url+"/api/apps")).json()).apps.some(a=>a.id.startsWith("cantor-dot-")),false);
-  child.stdin.write(frame({kind:"bind"}));
+  child.stdin.write(frame({kind:"bind",scope:"b".repeat(64)}));
   const init=await message();assert.equal(init.kind,"pairing");
   const apps=await (await fetch(host.url+"/api/apps")).json();
   const app=apps.apps.find(a=>a.id.startsWith("cantor-dot-"));
   assert.ok(app);
   assert.ok(app.capabilities.includes("dot-device-v1"));
+  assert.ok(app.capabilities.includes("dot-trust-v1"));
   assert.ok(app.capabilities.includes("dot-preview-v1"));
   const post=async(path,body)=>{
     const res=await fetch(host.url+path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
